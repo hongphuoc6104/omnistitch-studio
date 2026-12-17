@@ -1301,10 +1301,34 @@ class SRTrainer:
         val_ds = SRPairedBankDataset(a.bank_dir, split="val", augment=False) if has_val else None
 
         pin = self.dev.type == "cuda"
+        sr_sampler = None
+        if bool(getattr(a, "use_curriculum", 0)):
+            from .curriculum_sampler import (
+                CurriculumSampler,
+                CurriculumWeightConfig,
+                build_sr_curriculum_profile,
+            )
+
+            sr_profile = build_sr_curriculum_profile(
+                a.bank_dir,
+                split="train",
+                device=self.dev,
+                cache_path=Path(a.bank_dir) / "sr_curriculum_profile_train.npz",
+            )
+            sr_sampler = CurriculumSampler(
+                sr_profile,
+                cfg=CurriculumWeightConfig(),
+                seed=int(a.seed),
+                replacement=True,
+            )
+            sr_sampler.set_step(self.it, int(a.iters))
+            print(f"[sr_curriculum] enabled {json.dumps(sr_sampler.gate_stats)}", flush=True)
+
         train_loader = DataLoader(
             train_ds,
             batch_size=int(a.batch),
-            shuffle=True,
+            shuffle=(sr_sampler is None),
+            sampler=sr_sampler,
             num_workers=int(a.workers),
             pin_memory=pin,
             drop_last=(len(train_ds) >= int(a.batch)),
@@ -1332,9 +1356,12 @@ class SRTrainer:
         pair_it = _cycle(train_loader)
         real_it = _cycle(real_loader) if real_loader is not None else None
 
+        curric_every = max(1, int(getattr(a, "curriculum_update_every", 200)))
         t0 = time.time()
         it0 = self.it
         while self.it < int(a.iters):
+            if sr_sampler is not None and self.it > 0 and (self.it % curric_every == 0):
+                sr_sampler.set_step(self.it, int(a.iters))
             batch = next(pair_it)
             r10 = next(real_it) if real_it is not None else None
             vals = self.step(batch, real_10x_he=r10)
@@ -1426,6 +1453,18 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--eval-n", type=int, default=128)
     ap.add_argument("--save-every", type=int, default=1000)
     ap.add_argument("--amp", type=int, default=1)
+    ap.add_argument(
+        "--use-curriculum",
+        type=int,
+        default=0,
+        help="Enable NX8 True-Nyquist + patient-balanced GI stratified CurriculumSampler on SR bank (1/0)",
+    )
+    ap.add_argument(
+        "--curriculum-update-every",
+        type=int,
+        default=200,
+        help="Steps between curriculum phase updates when --use-curriculum=1",
+    )
     ap.add_argument("--seed", type=int, default=2026)
     return ap
 

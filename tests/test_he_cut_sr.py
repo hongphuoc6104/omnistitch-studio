@@ -1299,6 +1299,86 @@ class TestNeonXHighCriticalPatches(unittest.TestCase):
         self.assertLess(float((cmap[0, 6] - cmap[0, 8].T).abs().max().item()), 1e-6)
         self.assertLess(float((cmap[0, 7] - cmap[0, 9].T).abs().max().item()), 1e-6)
 
+    def test_sr_tho_native_only_and_curriculum_sampler_integration(self) -> None:
+        # 1) --tho-native-only skips 2688x1512 upscaled 4X_THÔ frames & writes patient hash sidecar
+        with tempfile.TemporaryDirectory(prefix="sr_curric_") as td:
+            root = Path(td)
+            data_dir = root / "slides"
+            out_dir = root / "sr_bank"
+            pdir4 = data_dir / "PAT_01" / "4X" / "THO"
+            pdir10 = data_dir / "PAT_01" / "10X" / "THO"
+            pdir4.mkdir(parents=True)
+            pdir10.mkdir(parents=True)
+
+            canvas = _make_synthetic_histology_canvas(h=1000, w=1200, seed=909)
+            im4 = np.clip(cv2.resize(canvas, (480, 400), interpolation=cv2.INTER_AREA) * 255.0 + 0.5, 0, 255).astype(np.uint8)
+            im10 = np.clip(canvas[200:600, 260:740] * 255.0 + 0.5, 0, 255).astype(np.uint8)
+            tifffile.imwrite(str(pdir4 / "native_4x.tif"), im4)
+            # Add a 2688x1512 upscaled 4X_THÔ slide (header-checked and skipped fast without full decode!)
+            from PIL import Image as _PILImage
+
+            _PILImage.new("RGB", (2688, 1512), color=(180, 180, 180)).save(str(pdir4 / "upscaled_2688.png"))
+            tifffile.imwrite(str(pdir10 / "native_10x.tif"), im10)
+
+            teacher = ResnetGenerator(ngf=8, n_blocks=2, antialias=True).eval()
+            meta = build_sr_pair_bank(
+                data_roots=[str(data_dir)],
+                out_dir=out_dir,
+                split="train",
+                teacher_model=teacher,
+                manifest_path=None,
+                crop_4x=64,
+                crop_10x=160,
+                target_pairs=4,
+                max_crops_per_pair=4,
+                tho_native_only=True,
+                min_ncc=0.40,
+                min_edge_corr=0.25,
+                min_local_ncc=0.20,
+                blur_drop_pct=0.0,
+                teacher_batch_size=4,
+                teacher_dust_lock=0,
+                device="cpu",
+                amp=False,
+                seed=2026,
+            )
+            self.assertTrue(meta["tho_native_only"])
+            self.assertEqual(meta["skipped_2688_slides"], 1)
+            self.assertEqual(meta["rescaled_2688_slides"], 0)
+            self.assertEqual(meta["n"], 4)
+            self.assertTrue((out_dir / "train_sr_patient_hashes.npy").is_file())
+            self.assertEqual(len(np.load(str(out_dir / "train_sr_patient_hashes.npy"))), 4)
+
+            # 2) SRTrainer --use-curriculum 1 builds sr_curriculum_profile_train.npz & runs cleanly
+            run_dir = root / "run_curric"
+            tr = SRTrainer(
+                build_sr_train_argparser().parse_args(
+                    [
+                        "--bank-dir", str(out_dir),
+                        "--run-dir", str(run_dir),
+                        "--sr-arch", "resnet_ps",
+                        "--ngf", "8",
+                        "--n-blocks", "2",
+                        "--ndf", "8",
+                        "--d-type", "patch",
+                        "--lambda-dists", "0.0",
+                        "--batch", "2",
+                        "--workers", "0",
+                        "--iters", "2",
+                        "--use-curriculum", "1",
+                        "--curriculum-update-every", "1",
+                        "--log-every", "1",
+                        "--panel-every", "10",
+                        "--eval-every", "10",
+                        "--save-every", "10",
+                        "--amp", "0",
+                    ]
+                )
+            )
+            tr.fit()
+            self.assertEqual(tr.it, 2)
+            self.assertTrue((out_dir / "sr_curriculum_profile_train.npz").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -39,6 +39,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import cv2
 import numpy as np
+from PIL import Image
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -909,6 +910,7 @@ def build_sr_pair_bank(
     target_pairs: int = 2000,
     max_crops_per_pair: int = 8,
     balance_patients: bool = True,
+    tho_native_only: bool = False,
     border_ratio: float = 0.20,
     scale_min: float = 2.25,
     scale_max: float = 2.75,
@@ -975,7 +977,16 @@ def build_sr_pair_bank(
     candidate_pairs = 0
     rejected_pairs = 0
     rescaled_2688 = 0
+    skipped_2688_slides = 0
     matched_patients: set[str] = set()
+
+    def _is_2688_header(path: Path) -> bool:
+        try:
+            with Image.open(path) as im:
+                w_im, h_im = im.size
+            return (w_im == 2688 and h_im == 1512) or (w_im == 1512 and h_im == 2688)
+        except Exception:
+            return False
 
     # Over-sample slightly before blur QC
     drop_frac = max(0.0, min(0.5, float(blur_drop_pct) / 100.0))
@@ -997,17 +1008,31 @@ def build_sr_pair_bank(
 
         loaded_4x: List[Tuple[SlideRecord, np.ndarray]] = []
         for s4 in slides_4x:
+            if tho_native_only and _is_2688_header(s4.path):
+                skipped_2688_slides += 1
+                continue
             img4, did_rescale = normalize_pixel_pitch(load_native_rgb_01(s4.path))
             if did_rescale:
+                if tho_native_only:
+                    skipped_2688_slides += 1
+                    continue
                 rescaled_2688 += 1
             loaded_4x.append((s4, img4))
+        if not loaded_4x:
+            continue
 
         pat_got = 0
         for s10 in slides_10x:
             if pat_got >= pat_quota or len(all_x4) >= eff_target:
                 break
+            if tho_native_only and _is_2688_header(s10.path):
+                skipped_2688_slides += 1
+                continue
             img10, did_rescale = normalize_pixel_pitch(load_native_rgb_01(s10.path))
             if did_rescale:
+                if tho_native_only:
+                    skipped_2688_slides += 1
+                    continue
                 rescaled_2688 += 1
 
             best_reg: Optional[SRPairRegistrationResult] = None
@@ -1173,6 +1198,10 @@ def build_sr_pair_bank(
     mm_mt.flush()
     mm_mg.flush()
     del mm_x4, mm_x10, mm_y10, mm_mt, mm_mg
+    np.save(
+        str(out / f"{split}_sr_patient_hashes.npy"),
+        np.asarray([all_pat_ids[int(i)] for i in keep_idx], dtype="<U64"),
+    )
 
     mean_sc = float(np.mean([p["scale_ratio"] for p in accepted_pair_logs])) if accepted_pair_logs else 0.0
     mean_ncc = float(np.mean([p["ncc"] for p in accepted_pair_logs])) if accepted_pair_logs else 0.0
@@ -1200,7 +1229,9 @@ def build_sr_pair_bank(
         "accepted_pairs": len(accepted_pair_logs),
         "rejected_pairs": rejected_pairs,
         "duplicates_removed": n_dup,
+        "tho_native_only": bool(tho_native_only),
         "rescaled_2688_slides": rescaled_2688,
+        "skipped_2688_slides": skipped_2688_slides,
         "mean_scale_ratio": round(mean_sc, 5),
         "mean_ncc": round(mean_ncc, 5),
         "mean_edge_corr": round(mean_edge, 5),
@@ -1225,6 +1256,12 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--target-pairs", type=int, default=2000)
     ap.add_argument("--max-crops-per-pair", type=int, default=8)
     ap.add_argument("--balance-patients", type=int, default=1, help="Evenly budget target_pairs across all eligible patients (1/0)")
+    ap.add_argument(
+        "--tho-native-only",
+        action="store_true",
+        default=False,
+        help="Skip 2688x1512 upscaled 4X/10X THÔ frames so 2.50x SR never trains on double-interpolated 3.57x blur",
+    )
     ap.add_argument("--border-ratio", type=float, default=0.20)
     ap.add_argument("--scale-min", type=float, default=2.25)
     ap.add_argument("--scale-max", type=float, default=2.75)
@@ -1255,6 +1292,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         target_pairs=a.target_pairs,
         max_crops_per_pair=a.max_crops_per_pair,
         balance_patients=bool(a.balance_patients),
+        tho_native_only=bool(a.tho_native_only),
         border_ratio=a.border_ratio,
         scale_min=a.scale_min,
         scale_max=a.scale_max,
