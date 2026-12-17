@@ -37,9 +37,12 @@ from __future__ import annotations
 
 import argparse
 import copy
+import io
 import json
 import math
+import os
 from pathlib import Path
+import tempfile
 import time
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -50,12 +53,14 @@ import torch
 import torch.nn as nn
 
 from .infer import load_generator
+from .model_profiler import DEFAULT_MAX_WEIGHT_BYTES, _atomic_write_bytes, _read_regular_file_bytes
 from .networks import ResnetGenerator
 from .tournament import (
     DEFAULT_LAP_VAR_RATIO_RANGE,
     DEFAULT_MAX_GLASS_LUMA_ERR,
     compute_crop_photometry,
 )
+from .wsi_stain_cli import _resolve_contained_path
 
 # Canonical Ruifrok-Johnston Beer-Lambert H&E optical density basis (normalized columns)
 _HE_MOD_MAT = np.array(
@@ -72,11 +77,52 @@ _HE_MOD_INV = np.linalg.inv(_HE_MOD_MAT)
 STAGE_NAMES = ("encoder", "res_early", "res_late", "decoder", "head")
 
 
-def classify_resnet_generator_stage(param_key: str) -> str:
+def build_resnet_stage_map(sd_keys: Iterable[str]) -> Dict[int, str]:
+    """Dynamically infer semantic stages for ANY ``(ngf, n_blocks, antialias)`` ``ResnetGenerator`` (PF-WF-01)."""
+    keys = [str(k) for k in sd_keys]
+    res_idxs = sorted(
+        {
+            int(k.split(".")[1])
+            for k in keys
+            if k.startswith("model.") and ".body." in k and k.split(".")[1].isdigit()
+        }
+    )
+    dec_idxs = sorted(
+        {
+            int(k.split(".")[1])
+            for k in keys
+            if k.startswith("model.") and ".conv." in k and k.split(".")[1].isdigit()
+        }
+    )
+    if not res_idxs or not dec_idxs:
+        return {}
+    first_res, last_dec = res_idxs[0], dec_idxs[-1]
+    split = len(res_idxs) // 2  # 4 early / 5 late for n_blocks=9; 3/3 for n_blocks=6
+    stage_by_idx: Dict[int, str] = {}
+    for pos, r_idx in enumerate(res_idxs):
+        stage_by_idx[r_idx] = "res_early" if pos < split else "res_late"
+    for d_idx in dec_idxs:
+        stage_by_idx[d_idx] = "decoder"
+    for k in keys:
+        parts = k.split(".")
+        if len(parts) >= 2 and parts[0] == "model" and parts[1].isdigit():
+            idx = int(parts[1])
+            if idx not in stage_by_idx:
+                stage_by_idx[idx] = "encoder" if idx < first_res else ("head" if idx > last_dec else "res_late")
+    return stage_by_idx
+
+
+def classify_resnet_generator_stage(
+    param_key: str,
+    *,
+    stage_map: Optional[Mapping[int, str]] = None,
+) -> str:
     """Map a ``ResnetGenerator`` state_dict key to one of 5 semantic stages."""
     parts = str(param_key).split(".")
     if len(parts) >= 2 and parts[0] == "model" and parts[1].isdigit():
         idx = int(parts[1])
+        if stage_map is not None and idx in stage_map:
+            return str(stage_map[idx])
         if idx <= 11:
             return "encoder"
         if idx <= 15:
@@ -89,26 +135,40 @@ def classify_resnet_generator_stage(param_key: str) -> str:
     return "head"
 
 
-def extract_generator_state_dict(ckpt: Union[str, Path, Mapping[str, Any]]) -> Tuple[Dict[str, torch.Tensor], Dict[str, Any]]:
-    """Load a generator checkpoint and return ``(state_dict, wrapper_metadata)``."""
+def extract_generator_state_dict(
+    ckpt: Union[str, Path, Mapping[str, Any]],
+    *,
+    allow_legacy_pickle: bool = False,
+    workspace_root: Optional[Union[str, Path]] = None,
+) -> Tuple[Dict[str, torch.Tensor], Dict[str, Any]]:
+    """Load a generator checkpoint safely (Zero-RCE ``weights_only=True`` first, PF-WF-04)."""
     raw: Any
     if isinstance(ckpt, (str, Path)):
-        raw = torch.load(str(ckpt), map_location="cpu", weights_only=False)
+        cp = _resolve_contained_path(ckpt, workspace_root=workspace_root, reject_symlinks=True)
+        raw_bytes, _, _ = _read_regular_file_bytes(
+            cp, allowed_root=workspace_root, reject_symlinks=True, max_bytes=DEFAULT_MAX_WEIGHT_BYTES
+        )
+        try:
+            raw = torch.load(io.BytesIO(raw_bytes), map_location="cpu", weights_only=True)
+        except Exception:
+            if not allow_legacy_pickle:
+                raise ValueError(
+                    f"Legacy pickle checkpoint {cp.name} blocked by Zero-RCE default; "
+                    "pass allow_legacy_pickle=True (--allow-legacy-pickle) ONLY for trusted local checkpoints."
+                )
+            raw = torch.load(io.BytesIO(raw_bytes), map_location="cpu", weights_only=False)
     else:
         raw = ckpt
 
     if isinstance(raw, Mapping) and "G_ema" in raw and isinstance(raw["G_ema"], Mapping):
         sd = {k: v.detach().cpu().clone() for k, v in raw["G_ema"].items() if isinstance(v, torch.Tensor)}
-        meta = {k: copy.deepcopy(v) for k, v in raw.items() if k != "G_ema"}
-        return sd, meta
+        return sd, {}
     if isinstance(raw, Mapping) and "G" in raw and isinstance(raw["G"], Mapping):
         sd = {k: v.detach().cpu().clone() for k, v in raw["G"].items() if isinstance(v, torch.Tensor)}
-        meta = {k: copy.deepcopy(v) for k, v in raw.items() if k != "G"}
-        return sd, meta
+        return sd, {}
     if isinstance(raw, Mapping) and "state_dict" in raw and isinstance(raw["state_dict"], Mapping):
         sd = {k: v.detach().cpu().clone() for k, v in raw["state_dict"].items() if isinstance(v, torch.Tensor)}
-        meta = {k: copy.deepcopy(v) for k, v in raw.items() if k != "state_dict"}
-        return sd, meta
+        return sd, {}
     if isinstance(raw, Mapping):
         sd = {k: v.detach().cpu().clone() for k, v in raw.items() if isinstance(v, torch.Tensor)}
         return sd, {}
@@ -137,6 +197,7 @@ def compute_basin_connectivity_stats(
 ) -> Dict[str, Any]:
     """Compute per-stage weight cosine similarity & optional displacement cosine from ``sd_base``."""
     _validate_matching_state_dicts(sd_a, sd_b, *([sd_base] if sd_base is not None else []))
+    stage_map = build_resnet_stage_map(sd_a.keys())
     by_stage: Dict[str, Dict[str, List[torch.Tensor]]] = {
         s: {"a": [], "b": [], "da": [], "db": []} for s in STAGE_NAMES
     }
@@ -152,15 +213,15 @@ def compute_basin_connectivity_stats(
             continue
         if k.endswith("running_mean") or k.endswith("running_var"):
             continue
-        va = sd_a[k].float().reshape(-1)
-        vb = sd_b[k].float().reshape(-1)
-        st = classify_resnet_generator_stage(k)
+        va = sd_a[k].detach().cpu().float().reshape(-1)
+        vb = sd_b[k].detach().cpu().float().reshape(-1)
+        st = classify_resnet_generator_stage(k, stage_map=stage_map)
         by_stage[st]["a"].append(va)
         by_stage[st]["b"].append(vb)
         all_a.append(va)
         all_b.append(vb)
         if sd_base is not None:
-            v0 = sd_base[k].float().reshape(-1)
+            v0 = sd_base[k].detach().cpu().float().reshape(-1)
             da = va - v0
             db = vb - v0
             by_stage[st]["da"].append(da)
@@ -216,30 +277,46 @@ def interpolate_state_dicts_wise_ft(
     if task_weights is not None and sd_base is None:
         raise ValueError("sd_base is required when task_weights is specified")
 
+    stage_map = build_resnet_stage_map(sd_a.keys())
     out: Dict[str, torch.Tensor] = {}
     for k in sd_a.keys():
         ta = sd_a[k]
         tb = sd_b[k]
+        # PF-WF-03: Strictly preserve int64 scalar num_batches_tracked across CPU/CUDA & mixed dtypes
         if k.endswith("num_batches_tracked") or not ta.is_floating_point():
-            out[k] = torch.maximum(ta, tb).clone()
+            out[k] = torch.maximum(
+                ta.detach().cpu().to(dtype=torch.long),
+                tb.detach().cpu().to(dtype=torch.long),
+            ).clone()
             continue
         if k.endswith(".filt"):
-            out[k] = ta.clone()
+            out[k] = ta.detach().cpu().clone()
             continue
 
-        stage = classify_resnet_generator_stage(k)
+        ta_f = ta.detach().cpu().float()
+        tb_f = tb.detach().cpu().float()
+        if not bool(torch.isfinite(ta_f).all().item()) or not bool(torch.isfinite(tb_f).all().item()):
+            raise ValueError(f"Non-finite (NaN/Inf) parameter rejected during WiSE-FT interpolation at {k!r}")
+
+        stage = classify_resnet_generator_stage(k, stage_map=stage_map)
         if task_weights is not None:
             assert sd_base is not None
             wa, wb = task_weights.get(stage, task_weights.get("default", (0.5, 0.5)))
-            t0 = sd_base[k].float()
-            val = t0 + float(wa) * (ta.float() - t0) + float(wb) * (tb.float() - t0)
+            t0 = sd_base[k].detach().cpu().float()
+            if not bool(torch.isfinite(t0).all().item()):
+                raise ValueError(f"Non-finite base parameter rejected during WiSE-FT interpolation at {k!r}")
+            val = t0 + float(wa) * (ta_f - t0) + float(wb) * (tb_f - t0)
         else:
-            ab = float(alpha[stage]) if isinstance(alpha, Mapping) else float(alpha)
-            val = (1.0 - ab) * ta.float() + ab * tb.float()
+            ab = float(alpha.get(stage, alpha.get("default", 0.5))) if isinstance(alpha, Mapping) else float(alpha)
+            val = (1.0 - ab) * ta_f + ab * tb_f
 
-        # Protect BatchNorm running_var from ever going non-positive under task-vector extrapolation
+        if not bool(torch.isfinite(val).all().item()):
+            raise ValueError(f"Non-finite interpolated tensor produced at {k!r}")
+
+        # Protect BatchNorm running_var from ever going non-positive (and above FP16 subnormal floor 6.1e-5)
         if k.endswith("running_var"):
-            val = val.clamp(min=1e-5)
+            rvar_floor = 1e-4 if ta.dtype == torch.float16 else 1e-5
+            val = val.clamp(min=rvar_floor)
 
         out[k] = val.to(dtype=ta.dtype)
     return out
@@ -270,8 +347,21 @@ def build_resnet_from_state_dict(
 
 
 def _tiles_u8_to_m11_tensor(tiles_u8: Sequence[np.ndarray]) -> torch.Tensor:
-    arr = np.stack([np.asarray(t, dtype=np.float32) for t in tiles_u8], axis=0)
-    arr = arr / 127.5 - 1.0
+    """Convert uint8 [0, 255] OR float [0, 1] RGB tile sequence safely to ``[-1, 1]`` NCHW float32 (PF-WF-03)."""
+    norm_tiles: List[np.ndarray] = []
+    for t in tiles_u8:
+        a = np.asarray(t)
+        if a.dtype == np.uint8:
+            norm_tiles.append(a.astype(np.float32) / 127.5 - 1.0)
+        elif np.issubdtype(a.dtype, np.floating):
+            af = a.astype(np.float32)
+            if af.size > 0 and float(np.nanmax(af)) <= 1.5 and float(np.nanmin(af)) >= -0.05:
+                norm_tiles.append(af * 2.0 - 1.0)
+            else:
+                norm_tiles.append(af / 127.5 - 1.0)
+        else:
+            norm_tiles.append(a.astype(np.float32) / 127.5 - 1.0)
+    arr = np.stack(norm_tiles, axis=0)
     return torch.from_numpy(np.ascontiguousarray(arr.transpose(0, 3, 1, 2)))
 
 
@@ -307,31 +397,51 @@ def recalibrate_batchnorm_stats(
     if len(tiles_u8) == 0:
         raise ValueError("tiles_u8 must be non-empty for SWA-BN recalibration")
 
-    dev = device if device is not None else next(model.parameters()).device
+    first_p = next(model.parameters(), None)
+    dev = device if device is not None else (first_p.device if first_p is not None else torch.device("cpu"))
+    if first_p is not None and first_p.device != dev:
+        model.to(dev)
+    param_dtype = first_p.dtype if (first_p is not None and first_p.is_floating_point()) else torch.float32
     work_tiles = augment_d4_tiles(tiles_u8) if use_d4_augment else list(tiles_u8)
 
     bn_layers: List[nn.BatchNorm2d] = [m for m in model.modules() if isinstance(m, nn.BatchNorm2d)]
     if not bn_layers:
         return {"num_bn_layers": 0, "num_samples": 0, "mean_abs_mean_shift": 0.0}
 
-    old_means = [m.running_mean.detach().clone() for m in bn_layers if m.running_mean is not None]
+    # PF-WF-02: Snapshot complete BN stats for exact rollback on mid-pass error
+    old_means = [m.running_mean.detach().clone() if m.running_mean is not None else None for m in bn_layers]
+    old_vars = [m.running_var.detach().clone() if m.running_var is not None else None for m in bn_layers]
+    old_nbt = [
+        m.num_batches_tracked.detach().clone() if m.num_batches_tracked is not None else None for m in bn_layers
+    ]
     old_momenta = [m.momentum for m in bn_layers]
     was_training = model.training
 
     try:
         for m in bn_layers:
             m.reset_running_stats()
-            m.momentum = None  # Exact Cumulative Moving Average (CMA)
         model.train()
 
         bs = max(1, int(batch_size))
         n_seen = 0
         for i in range(0, len(work_tiles), bs):
             batch = work_tiles[i : i + bs]
-            # BatchNorm2d requires >1 spatial*batch element; 384x384 has 147,456 elements even at bs=1
-            x = _tiles_u8_to_m11_tensor(batch).to(dev, non_blocking=True)
+            # PF-WF-02: Exact sample-count-weighted CMA (eliminates +102.6% bias on unequal trailing batches!)
+            step_mom = float(len(batch)) / float(n_seen + len(batch))
+            for m in bn_layers:
+                m.momentum = step_mom
+            x = _tiles_u8_to_m11_tensor(batch).to(device=dev, dtype=param_dtype, non_blocking=True)
             _ = model(x)
             n_seen += len(batch)
+    except BaseException:
+        for m, om, ov, on in zip(bn_layers, old_means, old_vars, old_nbt):
+            if m.running_mean is not None and om is not None:
+                m.running_mean.copy_(om)
+            if m.running_var is not None and ov is not None:
+                m.running_var.copy_(ov)
+            if m.num_batches_tracked is not None and on is not None:
+                m.num_batches_tracked.copy_(on)
+        raise
     finally:
         for m, mom in zip(bn_layers, old_momenta):
             m.momentum = mom
@@ -340,7 +450,7 @@ def recalibrate_batchnorm_stats(
 
     shifts: List[float] = []
     for old_m, m in zip(old_means, bn_layers):
-        if m.running_mean is not None:
+        if m.running_mean is not None and old_m is not None:
             shifts.append(float((m.running_mean.detach().cpu() - old_m.cpu()).abs().mean().item()))
     return {
         "num_bn_layers": len(bn_layers),
@@ -436,11 +546,11 @@ def score_virtual_he_tiles_forensic(
         sep_vals.append(float(np.mean(sep[tis])))
 
     lo_lap, hi_lap = DEFAULT_LAP_VAR_RATIO_RANGE
-    safety_pass = (
-        math.isfinite(lap_ratio)
-        and (lo_lap <= lap_ratio <= hi_lap)
-        and (not math.isfinite(glass_err) or glass_err <= DEFAULT_MAX_GLASS_LUMA_ERR)
+    # PF-WF-05: Fail closed when reference glass is finite but predicted glass is NaN!
+    glass_ok = (not math.isfinite(r_glass)) or (
+        math.isfinite(glass_err) and glass_err <= DEFAULT_MAX_GLASS_LUMA_ERR
     )
+    safety_pass = math.isfinite(lap_ratio) and (lo_lap <= lap_ratio <= hi_lap) and glass_ok
     ch_m = float(np.mean(ch_vals)) if ch_vals else 0.0
     ce_m = float(np.mean(ce_vals)) if ce_vals else 0.0
     return {
@@ -491,24 +601,30 @@ def save_wise_ft_checkpoint(
     template_meta: Optional[Mapping[str, Any]] = None,
     soup_recipe: Optional[Mapping[str, Any]] = None,
 ) -> Path:
-    """Save a tournament-compatible ``g_ema`` checkpoint (``{'it', 'G_ema', 'args', 'wise_ft_recipe'}``)."""
+    """Save a clean tournament-compatible ``g_ema`` checkpoint (dynamic ``n_blocks``, zero stale ``G/D/opt_G``, PF-WF-01/04)."""
+    del template_meta  # Never leak stale G/D/opt_G/best_kid keys from training checkpoints!
     sd = (
         {k: v.detach().cpu().clone() for k, v in model_or_sd.state_dict().items()}
         if isinstance(model_or_sd, nn.Module)
         else {k: v.detach().cpu().clone() for k, v in model_or_sd.items()}
     )
-    payload: Dict[str, Any] = copy.deepcopy(dict(template_meta)) if template_meta is not None else {}
-    payload["it"] = int(it)
-    payload["G_ema"] = sd
-    if "args" not in payload or not isinstance(payload["args"], dict):
-        payload["args"] = {"ngf": int(sd["model.1.weight"].shape[0]), "n_blocks": 9, "antialias": any(k.endswith(".filt") for k in sd)}
+    inferred_ngf = int(sd["model.1.weight"].shape[0]) if "model.1.weight" in sd else 64
+    inferred_blocks = sum(1 for k in sd if k.endswith(".body.1.weight")) or 9
+    inferred_aa = any(k.endswith(".filt") for k in sd)
+    payload: Dict[str, Any] = {
+        "it": int(it),
+        "arch": "resnet_he_cut",
+        "G_ema": sd,
+        "args": {
+            "ngf": inferred_ngf,
+            "n_blocks": int(inferred_blocks),
+            "antialias": bool(inferred_aa),
+        },
+    }
     if soup_recipe is not None:
-        payload["wise_ft_recipe"] = dict(soup_recipe)
+        payload["wise_ft_recipe"] = copy.deepcopy(dict(soup_recipe))
     dst = Path(out_path)
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_suffix(dst.suffix + ".tmp")
-    torch.save(payload, str(tmp))
-    tmp.replace(dst)
+    _atomic_write_bytes(dst, lambda p: torch.save(payload, str(p)))
     return dst
 
 
@@ -597,27 +713,44 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     ap.add_argument("--recal-bn-samples", type=int, default=128, help="Number of train_tho.npy tiles for SWA-BN recalibration (0=disable)")
     ap.add_argument("--bn-batch-size", type=int, default=8, help="Batch size for SWA-BN forward pass")
     ap.add_argument("--target-it", type=int, default=2500, help="Saved checkpoint 'it' field (must match tournament registry iters)")
+    ap.add_argument("--name-prefix", default="wiseft_4x_v52", help="Candidate filename prefix (e.g. wiseft_4x_v52 or wiseft_10x_v52)")
+    ap.add_argument("--workspace-root", default=None, help="Optional allowed root for strict path containment")
+    ap.add_argument("--allow-legacy-pickle", action="store_true", help="Allow trusted legacy pickle checkpoints during offline migration")
     ap.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"], help="Device for SWA-BN forward pass")
     ap.add_argument("--seed", type=int, default=2026)
     args = ap.parse_args(argv)
 
     t0 = time.perf_counter()
+    ws_root = Path(args.workspace_root).resolve() if args.workspace_root else None
     dev = (
         torch.device("cuda" if torch.cuda.is_available() else "cpu")
         if args.device == "auto"
         else torch.device(args.device)
     )
-    sd_a, meta_a = extract_generator_state_dict(args.ckpt_a)
-    sd_b, _ = extract_generator_state_dict(args.ckpt_b)
-    sd_base = extract_generator_state_dict(args.ckpt_base)[0] if args.ckpt_base else None
+    sd_a, _ = extract_generator_state_dict(
+        args.ckpt_a, allow_legacy_pickle=bool(args.allow_legacy_pickle), workspace_root=ws_root
+    )
+    sd_b, _ = extract_generator_state_dict(
+        args.ckpt_b, allow_legacy_pickle=bool(args.allow_legacy_pickle), workspace_root=ws_root
+    )
+    sd_base = (
+        extract_generator_state_dict(
+            args.ckpt_base, allow_legacy_pickle=bool(args.allow_legacy_pickle), workspace_root=ws_root
+        )[0]
+        if args.ckpt_base
+        else None
+    )
     basin_stats = compute_basin_connectivity_stats(sd_a, sd_b, sd_base=sd_base)
 
     recal_tiles: List[np.ndarray] = []
     if args.bank_dir and int(args.recal_bn_samples) > 0:
-        recal_tiles = load_train_tho_tiles_from_bank(args.bank_dir, n_samples=int(args.recal_bn_samples), seed=int(args.seed))
+        bdir = _resolve_contained_path(args.bank_dir, workspace_root=ws_root, reject_symlinks=True)
+        recal_tiles = load_train_tho_tiles_from_bank(bdir, n_samples=int(args.recal_bn_samples), seed=int(args.seed))
 
-    presets = default_4x_v52_presets()
-    out_root = Path(args.out_dir)
+    raw_presets = default_4x_v52_presets()
+    prefix = str(args.name_prefix).strip() or "wiseft_4x_v52"
+    presets = {k.replace("wiseft_4x_v52", prefix, 1): v for k, v in raw_presets.items()}
+    out_root = _resolve_contained_path(args.out_dir, workspace_root=ws_root, reject_symlinks=True)
     out_root.mkdir(parents=True, exist_ok=True)
     results: Dict[str, Any] = {
         "basin_connectivity": basin_stats,
@@ -648,7 +781,6 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
             saved_obj,
             out_root / f"{name}.pth",
             it=int(args.target_it),
-            template_meta=meta_a,
             soup_recipe={"name": name, **spec, "bn_recal": bn_stats},
         )
         results["candidates"][name] = {

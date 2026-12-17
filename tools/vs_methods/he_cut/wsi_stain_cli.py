@@ -148,13 +148,24 @@ def _resolve_contained_path(
     if reject_symlinks:
         if p.is_symlink():
             raise ValueError(f"Symlink component rejected under workspace_root: {p}")
-        # Check raw relative components before syntactic '..' collapse (catches 'dir_sym/../file')
+        # PF-WSI-04: Walk raw lexical path components BEFORE syntactic '..' collapse for BOTH relative & absolute paths!
         if not p.is_absolute():
-            cur_rel = Path.cwd()
+            cur_raw = Path.cwd()
             for part in p.parts:
-                cur_rel = cur_rel / part
-                if cur_rel.is_symlink():
-                    raise ValueError(f"Symlink component rejected under workspace_root: {cur_rel}")
+                cur_raw = cur_raw / part
+                if cur_raw.is_symlink():
+                    raise ValueError(f"Symlink component rejected under workspace_root: {cur_raw}")
+        else:
+            raw_parts = p.parts
+            if raw_parts:
+                cur_raw = Path(raw_parts[0])
+                for part in raw_parts[1:]:
+                    cur_raw = cur_raw / part
+                    if cur_raw.is_symlink():
+                        if cur_raw.resolve() == root_res and not _is_within_dir(cur_raw.parent.resolve(), root_res):
+                            continue
+                        if _is_within_dir(cur_raw.parent.resolve(), root_res) or _is_within_dir(cur_raw.resolve(), root_res):
+                            raise ValueError(f"Symlink component rejected under workspace_root: {cur_raw}")
         # Walk upward from normalized absolute path until reaching workspace root (handles OS root symlinks cleanly)
         cur = Path(os.path.abspath(str(p)))
         while True:
@@ -288,11 +299,9 @@ def estimate_hybrid_i0_srgb(
                 ext_proxy = np.isin(labels, list(border_ids))
 
     ext_frac = float(ext_proxy.mean())
-    # Dilate exterior proxy by 2 proxy pixels so 1:1 per-tile threshold hits every boundary pixel cleanly
-    if bool(ext_proxy.any()):
-        ext_zone = cv2.dilate(ext_proxy.astype(np.uint8), np.ones((5, 5), dtype=np.uint8), iterations=1) > 0
-    else:
-        ext_zone = ext_proxy
+    # PF-WSI-03: Return the UN-DILATED border-connected exterior proxy core so per-tile/strip
+    # connected-component seeding never punches disconnected interior dark folds near borders!
+    ext_zone = ext_proxy
 
     # Estimate clean glass inside non-exterior pixels
     valid = ~ext_proxy
@@ -305,6 +314,42 @@ def estimate_hybrid_i0_srgb(
     else:
         hybrid_i0 = anchor.copy()
     return hybrid_i0, ext_zone, ext_frac
+
+
+def _seed_connected_exterior_mask(
+    is_black_2d: np.ndarray,
+    ext_core_slice: np.ndarray,
+    *,
+    touch_top: bool,
+    touch_bottom: bool,
+    touch_left: bool,
+    touch_right: bool,
+) -> np.ndarray:
+    """Extract only black pixels 8-connected to exterior proxy seeds or true image borders (PF-WSI-03).
+
+    Guarantees ``0.0%`` false positives on disconnected dark interior tissue folds even 12 px from a border.
+    """
+    if not bool(is_black_2d.any()):
+        return np.zeros(is_black_2d.shape, dtype=bool)
+    seed = ext_core_slice & is_black_2d
+    if touch_top:
+        seed[0, :] |= is_black_2d[0, :]
+    if touch_bottom:
+        seed[-1, :] |= is_black_2d[-1, :]
+    if touch_left:
+        seed[:, 0] |= is_black_2d[:, 0]
+    if touch_right:
+        seed[:, -1] |= is_black_2d[:, -1]
+    if not bool(seed.any()):
+        return np.zeros(is_black_2d.shape, dtype=bool)
+    n_cc, labels = cv2.connectedComponents(is_black_2d.astype(np.uint8), connectivity=8)
+    if n_cc <= 1:
+        return np.zeros(is_black_2d.shape, dtype=bool)
+    seed_ids = set(np.unique(labels[seed]).tolist())
+    seed_ids.discard(0)
+    if not seed_ids:
+        return np.zeros(is_black_2d.shape, dtype=bool)
+    return np.isin(labels, list(seed_ids))
 
 
 def detect_exterior_black_mask_2d(rgb: np.ndarray, *, black_thresh_u8: int = 5) -> np.ndarray:
@@ -676,6 +721,12 @@ def _compute_wsi_trust_summary_streaming(
         roi_w_in = min(w_in, max(64, int(max_eval_side / max(scale_x, 1.0))))
         ry0 = (h_in - roi_h_in) // 2
         rx0 = (w_in - roi_w_in) // 2
+        # PF-WSI-05: Even-align 2.5x SR Trust ROI coordinates & sizes so (ry0*2.5, roi_h*2.5) are exact integers (0.0 px shift!)
+        if abs(scale_y - 2.5) < 1e-3 or abs(scale_x - 2.5) < 1e-3:
+            roi_h_in = max(2, roi_h_in & ~1)
+            roi_w_in = max(2, roi_w_in & ~1)
+            ry0 = max(0, min((h_in - roi_h_in) & ~1, ry0 & ~1))
+            rx0 = max(0, min((w_in - roi_w_in) & ~1, rx0 & ~1))
         oy0 = int(round(ry0 * scale_y))
         ox0 = int(round(rx0 * scale_x))
         oy1 = min(h_out, int(round((ry0 + roi_h_in) * scale_y)))
@@ -692,6 +743,7 @@ def _compute_wsi_trust_summary_streaming(
     )
     summary = dict(bundle.summary)
     summary["native_1to1_sensor_lap_var"] = round(float(native_1to1_lap), 3)
+    summary["center_nonblack_1to1_lap_var"] = round(float(native_1to1_lap), 3)
     summary["trust_eval_mode"] = roi_mode
     summary["input_hw"] = [h_in, w_in]
     summary["output_hw"] = [h_out, w_out]
@@ -824,15 +876,27 @@ def stain_wsi_streaming(
                 if has_ext_black:
                     ye_raw = min(h_in, y0 + th)
                     xe_raw = min(w_in, x0 + tw)
+                    rh, rw = ye_raw - y0, xe_raw - x0
                     if exact_ext_in is not None:
-                        ext_t = np.zeros((th, tw), dtype=bool)
-                        ext_t[: ye_raw - y0, : xe_raw - x0] = exact_ext_in[y0:ye_raw, x0:xe_raw]
+                        ext_raw = exact_ext_in[y0:ye_raw, x0:xe_raw]
                     else:
-                        zone_t = np.zeros((th, tw), dtype=bool)
-                        zone_t[: ye_raw - y0, : xe_raw - x0] = _sample_ext_zone_slice(
-                            ext_zone_proxy, h_in, w_in, y0, ye_raw, x0, xe_raw
+                        core_raw = _sample_ext_zone_slice(ext_zone_proxy, h_in, w_in, y0, ye_raw, x0, xe_raw)
+                        blk_raw = tile_01[:rh, :rw].max(axis=-1) <= thr_01
+                        ext_raw = _seed_connected_exterior_mask(
+                            blk_raw,
+                            core_raw,
+                            touch_top=(y0 == 0),
+                            touch_bottom=(ye_raw == h_in),
+                            touch_left=(x0 == 0),
+                            touch_right=(xe_raw == w_in),
                         )
-                        ext_t = zone_t & (tile_01.max(axis=-1) <= thr_01)
+                    # PF-WSI-02: Reflect-pad ext_raw with the EXACT same border mode as _extract_tile_reflect_01!
+                    pb, pr = th - rh, tw - rw
+                    if pb > 0 or pr > 0:
+                        bmode = cv2.BORDER_REFLECT_101 if (rh > pb and rw > pr) else cv2.BORDER_REPLICATE
+                        ext_t = cv2.copyMakeBorder(ext_raw.astype(np.uint8), 0, pb, 0, pr, bmode) > 0
+                    else:
+                        ext_t = ext_raw
                     if bool(ext_t.any()):
                         tile_01, _, _ = fill_exterior_hybrid_glass(
                             tile_01,
@@ -923,20 +987,34 @@ def stain_wsi_streaming(
                 if exact_ext_in is not None:
                     ext_strip = exact_ext_in[rs:re]
                 else:
-                    zone_s = _sample_ext_zone_slice(ext_zone_proxy, h_in, w_in, rs, re, 0, w_in)
+                    core_s = _sample_ext_zone_slice(ext_zone_proxy, h_in, w_in, rs, re, 0, w_in)
                     raw_s = src_tho[rs:re]
                     thr_raw = float(black_thresh_u8) if raw_s.dtype == np.uint8 else float(black_thresh_u8) / 255.0
-                    ext_strip = zone_s & (raw_s.max(axis=-1) <= thr_raw)
+                    ext_strip = _seed_connected_exterior_mask(
+                        raw_s.max(axis=-1) <= thr_raw,
+                        core_s,
+                        touch_top=(rs == 0),
+                        touch_bottom=(re == h_in),
+                        touch_left=True,
+                        touch_right=True,
+                    )
             else:
                 # Project single-channel 4X exterior mask strip to 10X via 3x3 cv2.warpPerspective (Invariant #1, BUG-WSI-03)
                 if exact_ext_in is not None:
                     ext_strip = _warp_4x_mask_strip_to_10x(exact_ext_in, (h_out, w_out), rs, re)
                 else:
-                    zone_s = _sample_ext_zone_slice(ext_zone_proxy, h_out, w_out, rs, re, 0, w_out)
+                    core_s = _sample_ext_zone_slice(ext_zone_proxy, h_out, w_out, rs, re, 0, w_out)
                     src_proj = _warp_4x_strip_to_10x_phase_locked(
                         src_tho, (h_out, w_out), rs, re, interpolation=cv2.INTER_NEAREST
                     )
-                    ext_strip = zone_s & (src_proj.max(axis=-1) <= (float(black_thresh_u8) / 255.0))
+                    ext_strip = _seed_connected_exterior_mask(
+                        src_proj.max(axis=-1) <= (float(black_thresh_u8) / 255.0),
+                        core_s,
+                        touch_top=(rs == 0),
+                        touch_bottom=(re == h_out),
+                        touch_left=True,
+                        touch_right=True,
+                    )
             if bool(ext_strip.any()):
                 strip_view = dst[rs:re]
                 strip_view[ext_strip] = fill_val
@@ -987,7 +1065,8 @@ def _open_wsi_input(path: Path) -> Tuple[np.ndarray, Optional[Any]]:
             pass
         arr = tifffile.imread(str(path))
     else:
-        arr = np.array(Image.open(path).convert("RGB"), dtype=np.uint8)
+        with Image.open(path) as im:
+            arr = np.array(im.convert("RGB"), dtype=np.uint8)
     if arr.ndim == 2:
         arr = np.stack([arr, arr, arr], axis=-1)
     elif arr.ndim == 3 and arr.shape[2] == 4:
@@ -997,19 +1076,29 @@ def _open_wsi_input(path: Path) -> Tuple[np.ndarray, Optional[Any]]:
     return arr, None
 
 
+def _ensure_rgb_u8(rgb: np.ndarray) -> np.ndarray:
+    """Convert uint8 or float [0, 1] RGB arrays safely to uint8 (PF-WSI-05)."""
+    if rgb.dtype == np.uint8:
+        return rgb
+    arr_f = np.asarray(rgb, dtype=np.float32)
+    scale = 255.0 if (arr_f.size > 0 and float(np.nanmax(arr_f)) <= 1.5) else 1.0
+    return np.clip(np.rint(arr_f * scale), 0.0, 255.0).astype(np.uint8)
+
+
 def write_wsi_image_streaming(rgb_u8: np.ndarray, out_path: Path) -> None:
     """Write stained WSI cleanly (tiled BigTIFF for ``.tif/.tiff``, standard PNG/JPG otherwise)."""
     out_path.parent.mkdir(parents=True, exist_ok=True)
     ext = out_path.suffix.lower()
+    data_u8 = _ensure_rgb_u8(rgb_u8)
     if ext in (".tif", ".tiff"):
-        h, w = int(rgb_u8.shape[0]), int(rgb_u8.shape[1])
+        h, w = int(data_u8.shape[0]), int(data_u8.shape[1])
         use_bigtiff = (h * w * 3) > (2 * 1024 * 1024 * 1024)
         tile_sz = (256, 256) if (h >= 256 and w >= 256) else None
         _atomic_write_bytes(
             out_path,
             lambda p: tifffile.imwrite(
                 str(p),
-                rgb_u8,
+                data_u8,
                 photometric="rgb",
                 tile=tile_sz,
                 compression="zlib",
@@ -1021,7 +1110,7 @@ def write_wsi_image_streaming(rgb_u8: np.ndarray, out_path: Path) -> None:
         pil_fmt = fmt_map.get(ext, "PNG")
         _atomic_write_bytes(
             out_path,
-            lambda p: Image.fromarray(np.asarray(rgb_u8, dtype=np.uint8)).save(p, format=pil_fmt),
+            lambda p: Image.fromarray(data_u8).save(p, format=pil_fmt),
         )
 
 
@@ -1077,15 +1166,22 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
 
     cmcc_w: Optional[np.ndarray] = None
     i0_disp: Sequence[float] = I0_CLINICAL_PORCELAIN_SRGB
+    is_sr_25x_cli = abs(runner.scale - 2.5) < 1e-3
+    apply_porcelain_cli = bool(a.cmcc_porcelain)
     if a.cmcc_profile:
         prof_path = _resolve_contained_path(a.cmcc_profile, workspace_root=ws_root, allowed_exts=[".json"])
         prof_bytes, _, _ = _read_regular_file_bytes(prof_path, allowed_root=ws_root, max_bytes=1024 * 1024)
         prof = json.loads(prof_bytes.decode("utf-8"))
-        key = "u_W_sr_mat3" if abs(runner.scale - 2.5) < 1e-3 else "u_W_4x_mat3"
-        if key in prof:
-            cmcc_w = unpack_webgl2_mat3_uniforms_to_w_delta(prof[key])
+        # PF-WSI-01: Native 10X is the reference target domain -> NEVER apply u_W_4x_mat3 to 10X!
+        if is_sr_25x_cli and "u_W_sr_mat3" in prof:
+            cmcc_w = unpack_webgl2_mat3_uniforms_to_w_delta(prof["u_W_sr_mat3"])
+        elif str(a.mag).upper() == "4X" and (not is_sr_25x_cli) and "u_W_4x_mat3" in prof:
+            cmcc_w = unpack_webgl2_mat3_uniforms_to_w_delta(prof["u_W_4x_mat3"])
+        else:
+            cmcc_w = None
         if "u_I0_display_srgb" in prof:
             i0_disp = prof["u_I0_display_srgb"]
+        apply_porcelain_cli = True
 
     src_arr, mm_handle = _open_wsi_input(in_path)
     out_mm: Optional[np.memmap] = None
@@ -1115,7 +1211,7 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
             exterior_output=str(a.exterior_output),
             dust_lock=(int(a.dust_lock) if int(a.dust_lock) >= 0 else None),
             cmcc_w_delta=cmcc_w,
-            apply_cmcc_porcelain=bool(a.cmcc_porcelain),
+            apply_cmcc_porcelain=apply_porcelain_cli,
             i0_display_srgb=i0_disp,
             compute_trust=True,
             max_ram_pixels=int(a.max_ram_pixels),

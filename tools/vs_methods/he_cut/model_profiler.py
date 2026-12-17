@@ -669,10 +669,68 @@ def _extract_raw_state_dict(
 
     cand_keys = [state_key] if state_key else []
     cand_keys += ["G_ema", "student_ema", "G", "student", "state_dict"]
+    sd_out: Dict[str, torch.Tensor] = payload
     for ck in cand_keys:
         if ck and ck in payload and isinstance(payload[ck], dict):
-            return payload[ck], inferred_meta
-    return payload, inferred_meta
+            sd_out = payload[ck]
+            break
+
+    # PF-WSI-00: Infer canonical arch/shape metadata from tensor keys when exporting raw .pth files
+    if not inferred_meta.get("arch"):
+        t_keys = {k for k, v in sd_out.items() if isinstance(k, str) and isinstance(v, torch.Tensor)}
+        if any(k.startswith("stem1.") for k in t_keys) and any(k.startswith("stage1.") for k in t_keys):
+            stem_w = sd_out.get("stem1.fused_conv.weight", sd_out.get("stem1.conv.weight"))
+            c1 = int(stem_w.shape[0]) if isinstance(stem_w, torch.Tensor) else 32
+            inferred_meta["arch"] = "micro_webgpu" if c1 <= 16 else "repatto_he"
+            inferred_meta.setdefault("is_fused", "stem1.fused_conv.weight" in t_keys)
+            inferred_meta.setdefault("gate_mode", "glu")
+            inferred_meta.setdefault("act_clamp", 32.0)
+            inferred_meta.setdefault("bn_eps", 1e-3)
+        elif any(k.startswith("cnx_body.") for k in t_keys):
+            inferred_meta["arch"] = "convnext_liif_25x"
+            if "stem.proj.weight" in t_keys:
+                inferred_meta.setdefault("ngf", int(sd_out["stem.proj.weight"].shape[0]))
+            n_f = len({int(k.split(".")[1]) for k in t_keys if k.startswith("cnx_body.") and k.split(".")[1].isdigit()})
+            n_m = len({int(k.split(".")[1]) for k in t_keys if k.startswith("macro_body.") and k.split(".")[1].isdigit()})
+            if n_f > 0 and n_m > 0:
+                inferred_meta.setdefault("n_blocks", int(n_f + n_m))
+            inferred_meta.setdefault("scale", 2.5)
+            inferred_meta.setdefault("use_base_head", any(k.startswith("base_head.") for k in t_keys))
+        elif any(k.startswith("rrdb_body.") for k in t_keys):
+            inferred_meta["arch"] = "rrdb_25x"
+            if "conv_first.proj.weight" in t_keys:
+                inferred_meta.setdefault("ngf", int(sd_out["conv_first.proj.weight"].shape[0]))
+            n_r = len({int(k.split(".")[1]) for k in t_keys if k.startswith("rrdb_body.") and k.split(".")[1].isdigit()})
+            if n_r > 0:
+                inferred_meta.setdefault("n_blocks", int(n_r))
+            if "rrdb_body.0.rdb1.conv1.weight" in t_keys:
+                inferred_meta.setdefault("growth_ch", int(sd_out["rrdb_body.0.rdb1.conv1.weight"].shape[0]))
+            inferred_meta.setdefault("scale", 2.5)
+            inferred_meta.setdefault("use_base_head", any(k.startswith("base_head.") for k in t_keys))
+        elif any(k.startswith("sr_up2x.") for k in t_keys) and "trunk.1.weight" in t_keys:
+            inferred_meta["arch"] = "resnet_ps"
+            inferred_meta.setdefault("ngf", int(sd_out["trunk.1.weight"].shape[0]))
+            n_b = len({int(k.split(".")[1]) for k in t_keys if k.startswith("trunk.") and ".body." in k})
+            inferred_meta.setdefault("n_blocks", int(n_b or 9))
+            inferred_meta.setdefault("antialias", any(k.endswith(".filt") for k in t_keys))
+            inferred_meta.setdefault("scale", 2.5)
+            inferred_meta.setdefault("use_base_head", any(k.startswith("base_head.") for k in t_keys))
+        elif "model.1.weight" in t_keys:
+            inferred_meta["arch"] = "resnet_he_cut"
+            inferred_meta.setdefault("ngf", int(sd_out["model.1.weight"].shape[0]))
+            n_b = len({int(k.split(".")[1]) for k in t_keys if k.startswith("model.") and ".body." in k})
+            inferred_meta.setdefault("n_blocks", int(n_b or 9))
+            inferred_meta.setdefault("antialias", any(k.endswith(".filt") for k in t_keys))
+            inferred_meta.setdefault("scale", 1.0)
+
+        if any(k.startswith("frozen_4x_base.") for k in t_keys):
+            inferred_meta["has_frozen_4x_base"] = True
+            if "frozen_4x_base.model.1.weight" in t_keys:
+                inferred_meta.setdefault("base_ngf", int(sd_out["frozen_4x_base.model.1.weight"].shape[0]))
+            b_nb = len({int(k.split(".")[2]) for k in t_keys if k.startswith("frozen_4x_base.model.") and ".body." in k})
+            inferred_meta.setdefault("base_n_blocks", int(b_nb or 9))
+            inferred_meta.setdefault("base_antialias", any(k.startswith("frozen_4x_base.") and k.endswith(".filt") for k in t_keys))
+    return sd_out, inferred_meta
 
 
 def export_safe_state_dict(

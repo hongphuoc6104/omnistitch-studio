@@ -1335,6 +1335,16 @@ def patient_cluster_kid_ci(
     c1, c2 = len(u1), len(u2)
     if c1 < 2 or c2 < 2:
         raise ValueError(f"Need >= 2 distinct patients per domain, got C1={c1}, C2={c2}")
+    if paired_domains:
+        if set(u1.tolist()) != set(u2.tolist()):
+            raise ValueError(
+                f"paired_domains=True requires identical patient ID sets across both domains "
+                f"(got {c1} vs {c2}, symmetric diff={len(set(u1.tolist()) ^ set(u2.tolist()))})"
+            )
+        if c1 < 3:
+            raise ValueError(
+                f"paired_domains=True requires >= 3 shared patients for non-degenerate inter-patient CI, got C={c1}"
+            )
 
     kxx = (x @ x.T / d + 1.0) ** 3
     kyy = (y @ y.T / d + 1.0) ** 3
