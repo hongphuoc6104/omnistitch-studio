@@ -37,12 +37,16 @@ from __future__ import annotations
 
 import argparse
 import copy
+import errno
 import hashlib
 import hmac
+import io
 import json
 import math
 import os
 from pathlib import Path
+import stat
+import tempfile
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
@@ -61,6 +65,8 @@ from .sr_net import (
 
 SAFE_WEIGHTS_SCHEMA = "ctup_safe_weights_v1"
 _HASH_CHUNK_BYTES = 1024 * 1024  # 1 MiB streaming SHA-256 chunks (Invariant #3)
+DEFAULT_MAX_WEIGHT_BYTES = 1024 * 1024 * 1024  # 1 GiB cap against DoS weight files
+DEFAULT_MAX_MANIFEST_BYTES = 1024 * 1024       # 1 MiB cap against DoS manifest files
 
 SUPPORTED_FLEET_ARCHS: Tuple[str, ...] = (
     "resnet_he_cut",
@@ -529,13 +535,112 @@ def _infer_model_metadata(model: nn.Module) -> Dict[str, Any]:
     return {"arch": type(model).__name__}
 
 
+def _read_regular_file_bytes(
+    path: Union[str, Path],
+    *,
+    allowed_root: Optional[Union[str, Path]] = None,
+    reject_symlinks: bool = True,
+    max_bytes: int = DEFAULT_MAX_WEIGHT_BYTES,
+    chunk_bytes: int = _HASH_CHUNK_BYTES,
+) -> Tuple[bytes, str, int]:
+    """Open a regular file ONCE (zero-TOCTOU), enforce containment/symlink/size caps, return ``(bytes, sha256, size)``."""
+    p = Path(path)
+    if allowed_root is not None:
+        root_res = Path(allowed_root).resolve()
+        # Check relative symlink hops beneath allowed_root when path is lexically inside allowed_root
+        if reject_symlinks:
+            try:
+                rel_parts = p.relative_to(Path(allowed_root)).parts
+                cur = Path(allowed_root)
+                for part in rel_parts:
+                    cur = cur / part
+                    if cur.is_symlink():
+                        raise ValueError(f"Symlink component rejected under allowed_root: {cur}")
+            except ValueError as exc:
+                if "Symlink component rejected" in str(exc):
+                    raise
+        resolved = p.resolve()
+        try:
+            resolved.relative_to(root_res)
+        except ValueError as exc:
+            raise ValueError(f"Path escapes allowed_root ({root_res}): {p}") from exc
+
+    flags = os.O_RDONLY
+    if reject_symlinks and hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_NONBLOCK"):
+        flags |= os.O_NONBLOCK
+
+    try:
+        fd = os.open(str(p), flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError(f"Symlink rejected for safe file: {p}") from exc
+        if exc.errno == errno.ENOENT:
+            raise FileNotFoundError(f"Safe file not found: {p}") from exc
+        raise
+
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Non-regular file rejected (FIFO/dir/device): {p}")
+        if st.st_size > int(max_bytes):
+            raise ValueError(f"File exceeds max_bytes ({st.st_size} > {int(max_bytes)}): {p.name}")
+
+        h = hashlib.sha256()
+        buf = bytearray()
+        total = 0
+        csize = max(4096, int(chunk_bytes))
+        with os.fdopen(fd, "rb") as f:
+            fd = -1  # ownership transferred to file object
+            while True:
+                chunk = f.read(csize)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > int(max_bytes):
+                    raise ValueError(f"File grew past max_bytes ({total} > {int(max_bytes)}): {p.name}")
+                h.update(chunk)
+                buf.extend(chunk)
+        return bytes(buf), h.hexdigest(), total
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _atomic_write_bytes(dst: Path, writer_fn) -> None:
+    """Write atomically via PID/collision-free temp file in ``dst.parent`` (BUG-PROF-04)."""
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(dst.parent),
+            prefix=f".{dst.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tmp_path = Path(tf.name)
+        writer_fn(tmp_path)
+        os.replace(tmp_path, dst)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
 def _extract_raw_state_dict(
     src: Union[nn.Module, Dict[str, Any], str, Path],
     *,
     state_key: Optional[str] = None,
-    allow_legacy_pickle_convert: bool = True,
+    allow_legacy_pickle_convert: bool = False,
 ) -> Tuple[Dict[str, torch.Tensor], Dict[str, Any]]:
-    """Extract raw tensor dictionary + inferred primitive metadata for safe export."""
+    """Extract raw tensor dictionary + inferred primitive metadata for safe export.
+
+    Safe by default (``allow_legacy_pickle_convert=False``, BUG-PROF-02): file paths are loaded
+    strictly with ``weights_only=True`` unless offline migration of a trusted legacy checkpoint
+    is explicitly requested.
+    """
     inferred_meta: Dict[str, Any] = {}
     if isinstance(src, nn.Module):
         inferred_meta = _infer_model_metadata(src)
@@ -551,7 +656,7 @@ def _extract_raw_state_dict(
         except Exception:
             if not allow_legacy_pickle_convert:
                 raise
-            # Explicit offline migration path ONLY during export_safe_state_dict conversion
+            # Explicit opt-in offline migration path ONLY for trusted local checkpoints
             payload = torch.load(str(src_p), map_location="cpu", weights_only=False)
 
     if not isinstance(payload, dict):
@@ -580,12 +685,13 @@ def export_safe_state_dict(
     fp16: bool = False,
     check_finite: bool = True,
     deploy_fuse_if_supported: bool = False,
-    allow_legacy_pickle_convert: bool = True,
+    allow_legacy_pickle_convert: bool = False,
 ) -> Dict[str, Any]:
     """Export pure-tensor Zero-RCE weights loadable strictly via ``torch.load(..., weights_only=True)``.
 
     Strips all non-tensor Python objects, optimizer/RNG state, and Parameter subclasses, writes
-    atomically, computes a streaming SHA-256 digest, and writes a JSON-primitive manifest sidecar.
+    atomically via unique temp files, computes a streaming SHA-256 digest, and writes a strict
+    JSON-primitive manifest sidecar.
     """
     src_obj: Any = src_or_model
     if deploy_fuse_if_supported and isinstance(src_obj, nn.Module) and hasattr(src_obj, "deploy_fuse"):
@@ -605,6 +711,10 @@ def export_safe_state_dict(
             raise TypeError(f"Non-string state_dict key: {type(k).__name__}")
         if not isinstance(v, torch.Tensor):
             continue
+        if v.layout != torch.strided:
+            raise TypeError(f"Non-strided tensor layout rejected at {k!r}: {v.layout}")
+        if v.is_complex():
+            raise TypeError(f"Complex tensor dtype rejected at {k!r}: {v.dtype}")
         # Convert nn.Parameter / subclass -> plain contiguous CPU torch.Tensor
         t = torch.empty_like(v.detach(), device="cpu").copy_(v.detach().cpu()).contiguous()
         if t.is_floating_point():
@@ -619,15 +729,12 @@ def export_safe_state_dict(
         raise ValueError("No valid torch.Tensor entries found to export")
 
     dst = Path(dst_path)
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp_dst = dst.with_name(dst.name + ".tmp")
-    torch.save(clean_sd, str(tmp_dst))
-    os.replace(tmp_dst, dst)
+    _atomic_write_bytes(dst, lambda p: torch.save(clean_sd, str(p)))
 
-    # Immediately self-verify strict weights_only=True loadability before publishing manifest
-    _ = torch.load(str(dst), map_location="cpu", weights_only=True)
+    # Immediately self-verify strict weights_only=True loadability & compute digest on single read
+    raw_bytes, sha256_hex, size_bytes = _read_regular_file_bytes(dst, reject_symlinks=True)
+    _ = torch.load(io.BytesIO(raw_bytes), map_location="cpu", weights_only=True)
 
-    sha256_hex, size_bytes = compute_file_sha256(dst)
     merged_meta = dict(inferred_meta)
     if metadata:
         merged_meta.update(metadata)
@@ -645,10 +752,55 @@ def export_safe_state_dict(
     }
 
     mpath = default_manifest_path(dst) if manifest_path is None else Path(manifest_path)
-    mpath.parent.mkdir(parents=True, exist_ok=True)
-    tmp_m = mpath.with_name(mpath.name + ".tmp")
-    tmp_m.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
-    os.replace(tmp_m, mpath)
+    manifest_text = json.dumps(manifest, indent=2, sort_keys=True)
+    _atomic_write_bytes(mpath, lambda p: p.write_text(manifest_text, encoding="utf-8"))
+    return manifest
+
+
+def _is_strict_pos_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val > 0
+
+
+def _verify_manifest_against_digest(
+    manifest: Any,
+    *,
+    wp_name: str,
+    actual_sha: str,
+    actual_size: int,
+    mp_label: Union[str, Path],
+) -> Dict[str, Any]:
+    if not isinstance(manifest, dict) or manifest.get("schema") != SAFE_WEIGHTS_SCHEMA:
+        raise ValueError(f"Invalid safe weights manifest schema in {mp_label}")
+
+    fn = manifest.get("filename")
+    if (
+        not isinstance(fn, str)
+        or not fn
+        or "/" in fn
+        or "\\" in fn
+        or fn in (".", "..")
+        or fn != wp_name
+    ):
+        raise ValueError(f"Invalid or mismatched manifest filename {fn!r} for {wp_name!r}")
+
+    exp_size = manifest.get("size_bytes")
+    if not _is_strict_pos_int(exp_size) or exp_size != actual_size:
+        raise ValueError(
+            f"Size mismatch for {wp_name}: manifest expects {exp_size!r} bytes, actual {actual_size} bytes"
+        )
+
+    exp_sha = manifest.get("sha256")
+    if not isinstance(exp_sha, str) or len(exp_sha.strip()) != 64 or not hmac.compare_digest(
+        actual_sha.lower(), exp_sha.strip().lower()
+    ):
+        raise ValueError(
+            f"SHA-256 mismatch for {wp_name}: manifest expects {str(exp_sha)[:16]}..., actual {actual_sha[:16]}..."
+        )
+
+    if not _is_strict_pos_int(manifest.get("num_tensors")):
+        raise ValueError(f"Missing or invalid num_tensors in manifest {mp_label}")
+    if not _is_strict_pos_int(manifest.get("num_params")):
+        raise ValueError(f"Missing or invalid num_params in manifest {mp_label}")
     return manifest
 
 
@@ -657,13 +809,15 @@ def verify_safe_weights_manifest(
     manifest_path: Optional[Union[str, Path]] = None,
     *,
     expected_sha256: Optional[str] = None,
+    allowed_root: Optional[Union[str, Path]] = None,
+    reject_symlinks: bool = True,
+    max_bytes: int = DEFAULT_MAX_WEIGHT_BYTES,
 ) -> Dict[str, Any]:
-    """Verify exact file size and constant-time SHA-256 digest before touching ``torch.load``."""
+    """Verify containment, regular-file status, size, and constant-time SHA-256 before ``torch.load``."""
     wp = Path(weights_path)
-    if not wp.is_file():
-        raise FileNotFoundError(f"Safe weights file not found: {wp}")
-
-    actual_sha, actual_size = compute_file_sha256(wp)
+    _, actual_sha, actual_size = _read_regular_file_bytes(
+        wp, allowed_root=allowed_root, reject_symlinks=reject_symlinks, max_bytes=max_bytes
+    )
 
     if expected_sha256 is not None:
         exp = str(expected_sha256).strip().lower()
@@ -673,23 +827,16 @@ def verify_safe_weights_manifest(
             )
 
     mp = default_manifest_path(wp) if manifest_path is None else Path(manifest_path)
-    if not mp.is_file():
-        raise FileNotFoundError(f"Safe weights manifest not found: {mp}")
-    manifest = json.loads(mp.read_text(encoding="utf-8"))
-    if not isinstance(manifest, dict) or manifest.get("schema") != SAFE_WEIGHTS_SCHEMA:
-        raise ValueError(f"Invalid safe weights manifest schema in {mp}")
-
-    exp_size = int(manifest.get("size_bytes", -1))
-    if exp_size != actual_size:
-        raise ValueError(
-            f"Size mismatch for {wp.name}: manifest expects {exp_size} bytes, actual {actual_size} bytes"
-        )
-    exp_sha = str(manifest.get("sha256", "")).strip().lower()
-    if len(exp_sha) != 64 or not hmac.compare_digest(actual_sha.lower(), exp_sha):
-        raise ValueError(
-            f"SHA-256 mismatch for {wp.name}: manifest expects {exp_sha[:16]}..., actual {actual_sha[:16]}..."
-        )
-    return manifest
+    mp_bytes, _, _ = _read_regular_file_bytes(
+        mp,
+        allowed_root=allowed_root,
+        reject_symlinks=reject_symlinks,
+        max_bytes=DEFAULT_MAX_MANIFEST_BYTES,
+    )
+    manifest = json.loads(mp_bytes.decode("utf-8"))
+    return _verify_manifest_against_digest(
+        manifest, wp_name=wp.name, actual_sha=actual_sha, actual_size=actual_size, mp_label=mp
+    )
 
 
 def load_safe_state_dict(
@@ -700,41 +847,74 @@ def load_safe_state_dict(
     require_manifest: bool = True,
     expected_sha256: Optional[str] = None,
     check_finite: bool = True,
+    allowed_root: Optional[Union[str, Path]] = None,
+    reject_symlinks: bool = True,
+    max_bytes: int = DEFAULT_MAX_WEIGHT_BYTES,
 ) -> Tuple[Dict[str, torch.Tensor], Dict[str, Any]]:
-    """Load pure-tensor weights with Zero-RCE guarantee (SHA-256 check + strict ``weights_only=True``).
+    """Load pure-tensor weights with Zero-RCE & Zero-TOCTOU guarantees.
 
-    NEVER falls back to ``weights_only=False``. Any pickle gadget or non-tensor payload is
-    deterministically rejected before execution.
+    Opens ``weights_path`` strictly ONCE (``O_NOFOLLOW`` + ``stat.S_ISREG`` + ``max_bytes`` cap),
+    hashes those exact in-memory bytes against the verified manifest, and calls
+    ``torch.load(io.BytesIO(raw_bytes), weights_only=True)`` with ZERO fallback to ``weights_only=False``.
     """
     wp = Path(weights_path)
-    manifest: Dict[str, Any] = {}
-    if require_manifest or manifest_path is not None:
-        manifest = verify_safe_weights_manifest(wp, manifest_path=manifest_path, expected_sha256=expected_sha256)
-    elif expected_sha256 is not None:
-        actual_sha, _ = compute_file_sha256(wp)
-        if not hmac.compare_digest(actual_sha.lower(), str(expected_sha256).strip().lower()):
+    raw_bytes, actual_sha, actual_size = _read_regular_file_bytes(
+        wp, allowed_root=allowed_root, reject_symlinks=reject_symlinks, max_bytes=max_bytes
+    )
+
+    if expected_sha256 is not None:
+        exp = str(expected_sha256).strip().lower()
+        if not hmac.compare_digest(actual_sha.lower(), exp):
             raise ValueError(f"SHA-256 mismatch for {wp.name}")
 
+    manifest: Dict[str, Any] = {}
+    if require_manifest or manifest_path is not None:
+        mp = default_manifest_path(wp) if manifest_path is None else Path(manifest_path)
+        mp_bytes, _, _ = _read_regular_file_bytes(
+            mp,
+            allowed_root=allowed_root,
+            reject_symlinks=reject_symlinks,
+            max_bytes=DEFAULT_MAX_MANIFEST_BYTES,
+        )
+        manifest = _verify_manifest_against_digest(
+            json.loads(mp_bytes.decode("utf-8")),
+            wp_name=wp.name,
+            actual_sha=actual_sha,
+            actual_size=actual_size,
+            mp_label=mp,
+        )
+
     dev = torch.device(device)
-    # STRICT ZERO-RCE: weights_only=True ONLY — never fallback to weights_only=False!
-    loaded = torch.load(str(wp), map_location=dev, weights_only=True)
+    # STRICT ZERO-RCE & ZERO-TOCTOU: load directly from the verified in-memory bytes!
+    loaded = torch.load(io.BytesIO(raw_bytes), map_location=dev, weights_only=True)
     if not isinstance(loaded, dict):
         raise TypeError(f"Expected pure tensor dict in {wp.name}, got {type(loaded).__name__}")
 
     clean: Dict[str, torch.Tensor] = {}
+    total_params = 0
     for k, v in loaded.items():
-        if not isinstance(k, str) or not isinstance(v, torch.Tensor):
+        if not isinstance(k, str) or type(v) is not torch.Tensor:
             raise TypeError(
-                f"Rejected non-tensor entry {k!r} ({type(v).__name__}) in safe weights {wp.name}"
+                f"Rejected non-plain-Tensor entry {k!r} ({type(v).__name__}) in safe weights {wp.name}"
             )
+        if v.layout != torch.strided:
+            raise TypeError(f"Rejected non-strided tensor layout {v.layout} at {k!r} in {wp.name}")
+        if v.is_complex():
+            raise TypeError(f"Rejected complex tensor dtype {v.dtype} at {k!r} in {wp.name}")
         if check_finite and v.is_floating_point() and not bool(torch.isfinite(v).all().item()):
             raise ValueError(f"Non-finite values in safe weights tensor {k!r}")
         clean[k] = v
+        total_params += int(v.numel())
 
-    if manifest and int(manifest.get("num_tensors", len(clean))) != len(clean):
-        raise ValueError(
-            f"Tensor count mismatch in {wp.name}: manifest={manifest.get('num_tensors')}, loaded={len(clean)}"
-        )
+    if manifest:
+        if int(manifest["num_tensors"]) != len(clean):
+            raise ValueError(
+                f"Tensor count mismatch in {wp.name}: manifest={manifest['num_tensors']}, loaded={len(clean)}"
+            )
+        if int(manifest["num_params"]) != total_params:
+            raise ValueError(
+                f"Parameter count mismatch in {wp.name}: manifest={manifest['num_params']}, loaded={total_params}"
+            )
     return clean, manifest
 
 
@@ -744,6 +924,9 @@ def load_safe_model(
     device: Union[str, torch.device] = "cpu",
     manifest_path: Optional[Union[str, Path]] = None,
     expected_sha256: Optional[str] = None,
+    allowed_root: Optional[Union[str, Path]] = None,
+    reject_symlinks: bool = True,
+    max_bytes: int = DEFAULT_MAX_WEIGHT_BYTES,
 ) -> Tuple[nn.Module, Dict[str, Any]]:
     """Instantiate & strictly load any CTU_P generator/SR/student from Zero-RCE safe weights + manifest."""
     sd, manifest = load_safe_state_dict(
@@ -752,6 +935,9 @@ def load_safe_model(
         manifest_path=manifest_path,
         require_manifest=True,
         expected_sha256=expected_sha256,
+        allowed_root=allowed_root,
+        reject_symlinks=reject_symlinks,
+        max_bytes=max_bytes,
     )
     meta = manifest.get("metadata") or {}
     arch = str(meta.get("arch", "")).strip().lower()
@@ -815,9 +1001,15 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--latency-runs", type=int, default=3)
     ap.add_argument("--out-json", default="", help="Optional output JSON path for fleet profile")
     ap.add_argument("--out-md", default="", help="Optional output Markdown table path")
-    ap.add_argument("--convert-ckpt", default="", help="Optional legacy checkpoint path to export as Zero-RCE safe weights")
+    ap.add_argument("--convert-ckpt", default="", help="Optional checkpoint path to export as Zero-RCE safe weights")
     ap.add_argument("--safe-out", default="", help="Destination safe weights path when --convert-ckpt is set")
     ap.add_argument("--fp16", type=int, default=0, help="Export safe weights in FP16 (1/0)")
+    ap.add_argument(
+        "--allow-legacy-pickle",
+        action="store_true",
+        default=False,
+        help="Explicit opt-in ONLY for trusted local legacy pickle checkpoints during --convert-ckpt",
+    )
     return ap
 
 
@@ -826,7 +1018,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     if a.convert_ckpt:
         if not a.safe_out:
             raise ValueError("--safe-out is required when --convert-ckpt is set")
-        manifest = export_safe_state_dict(a.convert_ckpt, a.safe_out, fp16=bool(a.fp16))
+        manifest = export_safe_state_dict(
+            a.convert_ckpt,
+            a.safe_out,
+            fp16=bool(a.fp16),
+            allow_legacy_pickle_convert=bool(a.allow_legacy_pickle),
+        )
         print(json.dumps(manifest, indent=2), flush=True)
         return
 

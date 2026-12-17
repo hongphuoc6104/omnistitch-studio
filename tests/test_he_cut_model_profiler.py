@@ -10,6 +10,7 @@ import pickle
 import sys
 import tempfile
 import unittest
+import warnings
 
 import numpy as np
 import torch
@@ -206,11 +207,17 @@ class TestModelProfilerAndZeroRCEWeights(unittest.TestCase):
                 legacy_pth,
             )
             safe_converted = root / "converted.safe.pth"
-            # Also exercises CLI --convert-ckpt path
-            profiler_main(["--convert-ckpt", str(legacy_pth), "--safe-out", str(safe_converted)])
-            sd_conv, m_conv = load_safe_state_dict(safe_converted, device="cpu", require_manifest=True)
+            # Also exercises CLI --convert-ckpt path with explicit --allow-legacy-pickle opt-in (BUG-PROF-02)
+            with self.assertRaises(Exception):
+                profiler_main(["--convert-ckpt", str(legacy_pth), "--safe-out", str(safe_converted)])
+            profiler_main(
+                ["--convert-ckpt", str(legacy_pth), "--safe-out", str(safe_converted), "--allow-legacy-pickle"]
+            )
+            sd_conv, m_conv = load_safe_state_dict(
+                safe_converted, device="cpu", require_manifest=True, allowed_root=root
+            )
             self.assertEqual(m_conv["num_tensors"], len(base_4x.state_dict()))
-            self.assertTrue(all(isinstance(v, torch.Tensor) for v in sd_conv.values()))
+            self.assertTrue(all(type(v) is torch.Tensor for v in sd_conv.values()))
 
             # Check profile_model_compute reports ckpt_file_mb when ckpt_path is provided
             prof = profile_model_compute(base_4x, name="base_4x", ref_hw=(32, 32), ckpt_path=safe_converted)
@@ -259,6 +266,62 @@ class TestModelProfilerAndZeroRCEWeights(unittest.TestCase):
                     root / "bad_meta.safe.pth",
                     metadata={"ns": argparse.Namespace(a=1)},
                 )
+
+            # 4) BUG-PROF-02: default export_safe_state_dict on malicious pickle MUST NOT execute RCE!
+            with self.assertRaises(Exception):
+                export_safe_state_dict(evil_pth, root / "should_not_exist.safe.pth")
+            self.assertFalse(_RCE_SENTINEL, msg="CRITICAL: default export_safe_state_dict executed pickle RCE!")
+
+            # 5) BUG-PROF-01: Symlink escape & allowed_root containment & max_bytes cap
+            outside_dir = root / "outside"
+            inside_dir = root / "inside"
+            outside_dir.mkdir()
+            inside_dir.mkdir()
+            ext_pth = outside_dir / "ext.safe.pth"
+            export_safe_state_dict(net, ext_pth, deploy_fuse_if_supported=True)
+            sym_pth = inside_dir / "link.safe.pth"
+            sym_pth.symlink_to(ext_pth)
+            with self.assertRaisesRegex(ValueError, "Symlink"):
+                load_safe_state_dict(sym_pth, device="cpu", require_manifest=False)
+            with self.assertRaisesRegex(ValueError, "escapes allowed_root"):
+                load_safe_state_dict(ext_pth, device="cpu", require_manifest=True, allowed_root=inside_dir)
+            with self.assertRaisesRegex(ValueError, "max_bytes"):
+                load_safe_state_dict(ext_pth, device="cpu", require_manifest=True, max_bytes=128)
+
+            # 6) BUG-PROF-03: Spoofed manifest filename/num_tensors/num_params + complex/Parameter/sparse rejection
+            good_pth = inside_dir / "good.safe.pth"
+            good_m = export_safe_state_dict(net, good_pth, deploy_fuse_if_supported=True)
+            mp = default_manifest_path(good_pth)
+            for bad_patch in (
+                {"filename": "../../etc/passwd"},
+                {"num_params": 999999999},
+                {"num_tensors": None},
+            ):
+                mut = dict(good_m)
+                if bad_patch.get("num_tensors") is None and "num_tensors" in bad_patch:
+                    mut.pop("num_tensors", None)
+                else:
+                    mut.update(bad_patch)
+                mp.write_text(json.dumps(mut), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    load_safe_state_dict(good_pth, device="cpu", require_manifest=True)
+
+            # Complex NaN, nn.Parameter subclass, and sparse COO tensor rejected cleanly with TypeError
+            for bad_name, bad_payload in (
+                ("complex_nan.pth", {"z": torch.tensor([complex(float("nan"), 0.0)], dtype=torch.complex64)}),
+                ("param_sub.pth", {"p": nn.Parameter(torch.ones(4))}),
+                ("sparse_coo.pth", {"s": torch.sparse_coo_tensor(torch.tensor([[0], [0]]), torch.tensor([1.0]), (2, 2), check_invariants=True)}),
+            ):
+                bp = inside_dir / bad_name
+                torch.save(bad_payload, str(bp))
+                with warnings.catch_warnings():
+                    if bad_name == "sparse_coo.pth":
+                        warnings.simplefilter("ignore", UserWarning)
+                    with self.assertRaises(TypeError):
+                        load_safe_state_dict(bp, device="cpu", require_manifest=False)
+
+            # BUG-PROF-04: Zero leftover .tmp files after export
+            self.assertEqual(list(inside_dir.glob("*.tmp")), [])
 
 
 if __name__ == "__main__":
