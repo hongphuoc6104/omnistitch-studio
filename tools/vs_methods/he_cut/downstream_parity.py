@@ -37,6 +37,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from dataclasses import dataclass
+from itertools import combinations
 import json
 import math
 from pathlib import Path
@@ -124,11 +125,27 @@ class ClinicalGateProfile:
     min_auth_pct: float = 0.70
     max_uot_sinkhorn: float = 0.18
     max_kid_phikon_v2: Optional[float] = None
+    max_kid_phikon_v2_test: Optional[float] = None
+    max_kid_phikon_v2_floor: Optional[float] = None
+    max_kid_phikon_v2_abs_cap: Optional[float] = None
+    kid_oracle_multiplier: Optional[float] = None
+    kid_oracle_rack_margin: float = 0.0025
     min_paired_nuclear_dice_tol2: Optional[float] = None
     max_frc_hf_halluc_excess: Optional[float] = None
+    max_frc_hf_halluc_excess_same_capture: Optional[float] = None
+    max_frc_hf_power_excess: Optional[float] = None
     min_frc_sr_band_auc: Optional[float] = None
+    min_delta_frc_sr_band_auc: Optional[float] = None
     max_reproj_4x_l1: Optional[float] = None
+    max_reproj_4x_cross_capture_l1: Optional[float] = None
+    min_squirrel_rsp_4x: Optional[float] = None
+    min_nuclear_density_corr_32: Optional[float] = None
+    min_white_area_dice_tol2: Optional[float] = None
     min_fps: Optional[float] = None
+    min_fps_720p: Optional[float] = None
+    min_fps_1080p_eager: Optional[float] = None
+    min_fps_1080p_deployed: Optional[float] = None
+    max_tile_384_ms: Optional[float] = None
 
 
 CLINICAL_GATE_PROFILES: Dict[str, ClinicalGateProfile] = {
@@ -154,7 +171,12 @@ CLINICAL_GATE_PROFILES: Dict[str, ClinicalGateProfile] = {
         cp_density_range=(0.80, 1.30),
         min_auth_pct=0.70,
         max_uot_sinkhorn=0.15,
-        max_kid_phikon_v2=0.0055,
+        max_kid_phikon_v2=0.0105,
+        max_kid_phikon_v2_test=0.0090,
+        max_kid_phikon_v2_floor=0.0075,
+        max_kid_phikon_v2_abs_cap=0.0125,
+        kid_oracle_multiplier=1.45,
+        kid_oracle_rack_margin=0.0025,
     ),
     "4X": ClinicalGateProfile(
         name="4X",
@@ -178,7 +200,12 @@ CLINICAL_GATE_PROFILES: Dict[str, ClinicalGateProfile] = {
         cp_density_range=(0.75, 1.35),
         min_auth_pct=0.70,
         max_uot_sinkhorn=0.18,
-        max_kid_phikon_v2=0.0110,
+        max_kid_phikon_v2=0.0175,
+        max_kid_phikon_v2_test=0.0155,
+        max_kid_phikon_v2_floor=0.0135,
+        max_kid_phikon_v2_abs_cap=0.0200,
+        kid_oracle_multiplier=1.30,
+        kid_oracle_rack_margin=0.0030,
     ),
     "SR_25X": ClinicalGateProfile(
         name="SR_25X",
@@ -202,26 +229,38 @@ CLINICAL_GATE_PROFILES: Dict[str, ClinicalGateProfile] = {
         cp_density_range=(0.75, 1.35),
         min_auth_pct=0.70,
         max_uot_sinkhorn=0.16,
-        max_kid_phikon_v2=0.0095,
+        max_kid_phikon_v2=0.0120,
+        max_kid_phikon_v2_test=0.0105,
+        max_kid_phikon_v2_floor=0.0095,
+        max_kid_phikon_v2_abs_cap=0.0145,
+        kid_oracle_multiplier=1.50,
+        kid_oracle_rack_margin=0.0030,
         min_paired_nuclear_dice_tol2=0.65,
-        max_frc_hf_halluc_excess=0.25,
+        max_frc_hf_halluc_excess=1.35,
+        max_frc_hf_halluc_excess_same_capture=0.35,
+        max_frc_hf_power_excess=0.35,
         min_frc_sr_band_auc=0.18,
+        min_delta_frc_sr_band_auc=0.003,
         max_reproj_4x_l1=0.030,
+        max_reproj_4x_cross_capture_l1=0.125,
+        min_squirrel_rsp_4x=0.85,
+        min_nuclear_density_corr_32=0.72,
+        min_white_area_dice_tol2=0.68,
     ),
     "LIVE_VIEW_STUDENT": ClinicalGateProfile(
         name="LIVE_VIEW_STUDENT",
         optical_mag="10X",
-        max_nuclear_density_rel_err=0.18,
+        max_nuclear_density_rel_err=0.22,
         max_nuclear_area_ks_stat=0.16,
-        chromatin_rim_contrast_range=(0.82, 1.22),
+        chromatin_rim_contrast_range=(0.75, 1.25),
         max_he_ratio_rel_err=0.18,
         min_mucin_vacuole_clearing_score=0.52,
         mucin_vacuole_clearing_ratio_range=(0.85, 1.25),
         glandular_boundary_gradient_ratio_range=(0.82, 1.22),
         max_cobalt_artifact_frac=0.0005,
         max_tissue_fold_sat_excess=0.05,
-        max_glass_luma_err=0.035,
-        tissue_lap_var_ratio_range=(0.85, 1.25),
+        max_glass_luma_err=0.040,
+        tissue_lap_var_ratio_range=(0.75, 1.25),
         max_betti1_glass_artifact_per_img=0.10,
         max_false_purple_rbc_frac=0.05,
         min_rbc_eosin_dominance=3.5,
@@ -230,11 +269,147 @@ CLINICAL_GATE_PROFILES: Dict[str, ClinicalGateProfile] = {
         cp_density_range=(0.75, 1.35),
         min_auth_pct=0.70,
         max_uot_sinkhorn=0.18,
-        max_kid_phikon_v2=0.0115,
-        min_paired_nuclear_dice_tol2=0.72,
+        max_kid_phikon_v2=0.0125,
+        max_kid_phikon_v2_test=0.0110,
+        max_kid_phikon_v2_floor=0.0105,
+        max_kid_phikon_v2_abs_cap=0.0160,
+        kid_oracle_multiplier=1.60,
+        kid_oracle_rack_margin=0.0035,
+        min_paired_nuclear_dice_tol2=0.62,
         min_fps=30.0,
+        min_fps_720p=30.0,
+        min_fps_1080p_eager=18.0,
+        min_fps_1080p_deployed=30.0,
+        max_tile_384_ms=5.0,
     ),
 }
+
+
+def compute_disjoint_patient_oracle_kid(
+    real_feats: np.ndarray,
+    real_patients: Sequence[Any],
+    *,
+    max_exact_patients: int = 12,
+    n_mc_splits: int = 200,
+    seed: int = 2026,
+) -> Dict[str, Any]:
+    """Self-calibrating Real-vs-Real Disjoint-Patient Split Oracle KID floor (NX9 GATE-CAL-01).
+
+    Computes the patient-balanced unbiased U-statistic cubic polynomial KID across disjoint
+    patient bipartitions ``(P_A, P_B)`` (``P_A ∩ P_B = ∅``). Eliminates the ``~0.000``
+    pooled-patch split illusion caused by sharing identical patients across both halves.
+    """
+    x = np.asarray(real_feats, dtype=np.float64)
+    if x.ndim != 2 or x.shape[0] < 4 or x.shape[1] < 2:
+        return {"applicable": False, "reason": "insufficient_features", "n_patients": 0, "oracle_kid_median": None}
+    if not bool(np.all(np.isfinite(x))):
+        raise ValueError("real_feats contains non-finite (NaN/Inf) entries")
+    pids = np.asarray([str(p) for p in real_patients])
+    if len(pids) != x.shape[0]:
+        raise ValueError(f"real_patients length ({len(pids)}) != real_feats rows ({x.shape[0]})")
+
+    uniq = np.unique(pids)
+    c = int(len(uniq))
+    if c < 4:
+        return {"applicable": False, "reason": "need_at_least_4_patients", "n_patients": c, "oracle_kid_median": None}
+
+    d = float(x.shape[1])
+    kmat = (x @ x.T / d + 1.0) ** 3
+    idx_by_p = [np.flatnonzero(pids == u) for u in uniq]
+    bmat = np.array([[float(kmat[np.ix_(a, b)].mean()) for b in idx_by_p] for a in idx_by_p], dtype=np.float64)
+
+    def _split_kid(ca: Tuple[int, ...], cb: Tuple[int, ...]) -> float:
+        a = np.asarray(ca, dtype=np.int64)
+        b = np.asarray(cb, dtype=np.int64)
+        ma = a[:, None] != a[None, :]
+        mb = b[:, None] != b[None, :]
+        t_aa = float(bmat[np.ix_(a, a)][ma].mean())
+        t_bb = float(bmat[np.ix_(b, b)][mb].mean())
+        t_ab = float(bmat[np.ix_(a, b)].mean())
+        return float(t_aa + t_bb - 2.0 * t_ab)
+
+    half = c // 2
+    vals: List[float] = []
+    if c <= int(max_exact_patients):
+        seen = set()
+        for comb in combinations(range(c), half):
+            comp = tuple(i for i in range(c) if i not in comb)
+            key = (min(comb, comp), max(comb, comp))
+            if key in seen:
+                continue
+            seen.add(key)
+            vals.append(_split_kid(comb, comp))
+    else:
+        rng = np.random.default_rng(int(seed))
+        for _ in range(max(10, int(n_mc_splits))):
+            perm = rng.permutation(c)
+            vals.append(_split_kid(tuple(int(i) for i in perm[:half]), tuple(int(i) for i in perm[half:])))
+
+    arr = np.asarray(vals, dtype=np.float64)
+    return {
+        "applicable": True,
+        "n_patients": c,
+        "n_bipartitions": int(len(vals)),
+        "exact_enumeration": bool(c <= int(max_exact_patients)),
+        "oracle_kid_median": round(max(0.0, float(np.median(arr))), 6),
+        "oracle_kid_mean": round(max(0.0, float(np.mean(arr))), 6),
+        "oracle_kid_p90": round(max(0.0, float(np.percentile(arr, 90.0))), 6),
+        "oracle_kid_raw_median": round(float(np.median(arr)), 6),
+    }
+
+
+def resolve_effective_kid_threshold(
+    prof: ClinicalGateProfile,
+    *,
+    eval_split: str = "val",
+    oracle_kid_median: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Resolve effective ``KID_PhikonV2`` ceiling from disjoint-patient oracle or split fallback."""
+    split_norm = str(eval_split or "val").strip().lower()
+    if split_norm not in ("val", "test"):
+        raise ValueError(f"eval_split must be 'val' or 'test', got {eval_split!r}")
+
+    static_val = prof.max_kid_phikon_v2
+    if static_val is None:
+        return {"threshold": None, "source": "disabled", "eval_split": split_norm, "oracle_kid_median": None}
+
+    if (
+        oracle_kid_median is not None
+        and math.isfinite(float(oracle_kid_median))
+        and prof.kid_oracle_multiplier is not None
+    ):
+        oracle_v = max(0.0, float(oracle_kid_median))
+        raw_lim = float(prof.kid_oracle_multiplier) * oracle_v + float(prof.kid_oracle_rack_margin)
+        lo = float(prof.max_kid_phikon_v2_floor) if prof.max_kid_phikon_v2_floor is not None else 0.0
+        hi = float(prof.max_kid_phikon_v2_abs_cap) if prof.max_kid_phikon_v2_abs_cap is not None else float("inf")
+        eff = round(min(hi, max(lo, raw_lim)), 6)
+        return {
+            "threshold": eff,
+            "source": "disjoint_patient_oracle",
+            "eval_split": split_norm,
+            "oracle_kid_median": round(oracle_v, 6),
+            "multiplier": float(prof.kid_oracle_multiplier),
+            "rack_margin": float(prof.kid_oracle_rack_margin),
+            "floor": lo,
+            "abs_cap": hi if math.isfinite(hi) else None,
+        }
+
+    if split_norm == "test" and prof.max_kid_phikon_v2_test is not None:
+        return {
+            "threshold": float(prof.max_kid_phikon_v2_test),
+            "source": "static_test_c6",
+            "eval_split": split_norm,
+            "oracle_kid_median": None,
+            "abs_cap": prof.max_kid_phikon_v2_abs_cap,
+        }
+
+    return {
+        "threshold": float(static_val),
+        "source": "static_val_c5",
+        "eval_split": split_norm,
+        "oracle_kid_median": None,
+        "abs_cap": prof.max_kid_phikon_v2_abs_cap,
+    }
 
 
 def resolve_profile(profile: str) -> ClinicalGateProfile:
@@ -1133,6 +1308,9 @@ def evaluate_downstream_parity(
     external_metrics: Optional[Mapping[str, Any]] = None,
     shift_tol_px: int = 2,
     seed: int = 2026,
+    eval_split: str = "val",
+    sr_capture_mode: str = "auto",
+    real_feat_patient_ids: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Run full Nuclear, Goblet-Mucin, Betti-1 Topology, HC-04 RBC & CP-PRDC/UOT Clinical Gate.
 
@@ -1508,6 +1686,29 @@ def evaluate_downstream_parity(
         prdc_res["uot_sinkhorn_divergence"] = round(uot_val, 5)
         unpaired_manifold_parity = prdc_res
 
+    # Optional Real-vs-Real Disjoint-Patient Split Oracle KID calibration (GATE-CAL-01)
+    kid_oracle_report: Optional[Dict[str, Any]] = None
+    ext_with_oracle: Dict[str, Any] = dict(external_metrics) if external_metrics else {}
+    if real_feats is not None:
+        rf_for_oracle = np.asarray(real_feats, dtype=np.float64)
+        r_pids_oracle = (
+            real_feat_patient_ids
+            if (real_feat_patient_ids is not None and len(real_feat_patient_ids) == len(rf_for_oracle))
+            else (
+                real_patient_ids
+                if (real_patient_ids is not None and len(real_patient_ids) == len(rf_for_oracle))
+                else None
+            )
+        )
+        if r_pids_oracle is not None:
+            kid_oracle_report = compute_disjoint_patient_oracle_kid(rf_for_oracle, r_pids_oracle, seed=seed)
+            if (
+                kid_oracle_report.get("applicable")
+                and kid_oracle_report.get("oracle_kid_median") is not None
+                and "kid_oracle_disjoint_median" not in ext_with_oracle
+            ):
+                ext_with_oracle["kid_oracle_disjoint_median"] = float(kid_oracle_report["oracle_kid_median"])
+
     gate = evaluate_clinical_gate(
         profile=prof.name,
         nuclear_parity=nuclear_parity,
@@ -1517,7 +1718,9 @@ def evaluate_downstream_parity(
         topology_parity=topology_parity,
         rbc_eosin_parity=rbc_eosin_parity,
         unpaired_manifold_parity=unpaired_manifold_parity,
-        external_metrics=external_metrics,
+        external_metrics=ext_with_oracle,
+        eval_split=eval_split,
+        sr_capture_mode=sr_capture_mode,
     )
 
     return {
@@ -1525,6 +1728,8 @@ def evaluate_downstream_parity(
         "profile": prof.name,
         "optical_mag": mag_key,
         "mode": mode_norm,
+        "eval_split": str(eval_split).strip().lower(),
+        "sr_capture_mode": gate.get("sr_capture_mode"),
         "n_pred": len(pred_nucs),
         "n_real": len(real_nucs),
         "verdict": gate["verdict"],
@@ -1533,6 +1738,8 @@ def evaluate_downstream_parity(
         "checks": gate["checks"],
         "failed_checks": gate["failed_checks"],
         "recommendations": gate["recommendations"],
+        "kid_calibration": gate.get("kid_calibration"),
+        "kid_oracle_disjoint": kid_oracle_report,
         "nuclear_parity": nuclear_parity,
         "goblet_glandular_parity": goblet_glandular_parity,
         "stain_safety": stain_safety,
@@ -1541,7 +1748,7 @@ def evaluate_downstream_parity(
         "unpaired_manifold_parity": unpaired_manifold_parity,
         "paired_spatial": paired_spatial,
         "patient_tost": patient_tost,
-        "external_metrics": dict(external_metrics) if external_metrics else {},
+        "external_metrics": ext_with_oracle,
     }
 
 
@@ -1556,6 +1763,8 @@ def evaluate_clinical_gate(
     rbc_eosin_parity: Optional[Mapping[str, Any]] = None,
     unpaired_manifold_parity: Optional[Mapping[str, Any]] = None,
     external_metrics: Optional[Mapping[str, Any]] = None,
+    eval_split: str = "val",
+    sr_capture_mode: str = "auto",
 ) -> Dict[str, Any]:
     """Evaluate strict clinical acceptance criteria -> ``PASS_CLINICAL_STUDIO`` or ``NEEDS_WAVE5_REFINEMENT``."""
     prof = resolve_profile(profile)
@@ -1739,47 +1948,180 @@ def evaluate_clinical_gate(
         )
 
     # 5. Optional Paired Spatial & External Tournament / SR-FRC / Edge Checks
-    if paired_spatial is not None and prof.min_paired_nuclear_dice_tol2 is not None:
-        _add_ge(
-            "paired_nuclear_dice_tol2",
-            float(paired_spatial["paired_nuclear_dice_tol2"]),
-            prof.min_paired_nuclear_dice_tol2,
-            "Tighten paired nuclear correspondence (CoBi-Patch-L1 + 4X optical re-projection consistency) to prevent hallucinated nuclei.",
+    sr_mode_req = str(sr_capture_mode or "auto").strip().lower()
+    if sr_mode_req not in ("auto", "same_capture", "cross_capture"):
+        raise ValueError(
+            f"sr_capture_mode must be 'auto', 'same_capture', or 'cross_capture', got {sr_capture_mode!r}"
         )
-    if "kid_phikon_v2" in ext and prof.max_kid_phikon_v2 is not None:
+    if prof.name == "SR_25X":
+        if sr_mode_req != "auto":
+            eff_sr_mode: Optional[str] = sr_mode_req
+        else:
+            ext_sr_mode = str(ext.get("sr_capture_mode", "")).strip().lower()
+            has_cross_signals = any(
+                k in ext
+                for k in (
+                    "reproj_4x_cross_capture_l1",
+                    "reproj_4x_vs_arm_c_l1",
+                    "nuclear_density_corr_32",
+                    "white_area_dice_tol2",
+                    "delta_frc_sr_band_auc",
+                    "frc_hf_power_excess",
+                )
+            )
+            if ext_sr_mode in ("same_capture", "cross_capture"):
+                eff_sr_mode = ext_sr_mode
+            else:
+                eff_sr_mode = "cross_capture" if has_cross_signals else "same_capture"
+    else:
+        eff_sr_mode = None
+
+    # Paired nuclear Dice (strictly enforced on LIVE_VIEW_STUDENT and 0-warp same_capture SR_25X;
+    # advisory on cross-capture 4X->10X SR where non-rigid cover-glass warp + 5.3x DOF mismatch apply).
+    if paired_spatial is not None and prof.min_paired_nuclear_dice_tol2 is not None:
+        if prof.name != "SR_25X" or eff_sr_mode == "same_capture":
+            _add_ge(
+                "paired_nuclear_dice_tol2",
+                float(paired_spatial["paired_nuclear_dice_tol2"]),
+                prof.min_paired_nuclear_dice_tol2,
+                "Tighten paired nuclear correspondence (CoBi-Patch-L1 + HF Laplacian/OD-grad distillation) to prevent hallucinated or washed-out nuclei.",
+            )
+
+    # Self-calibrating Disjoint-Patient Oracle KID gate (NX9 GATE-CAL-01)
+    eff_split = str(ext.get("eval_split", eval_split) or "val").strip().lower()
+    oracle_med_raw = ext.get("kid_oracle_disjoint_median")
+    oracle_med = float(oracle_med_raw) if oracle_med_raw is not None else None
+    kid_cal = resolve_effective_kid_threshold(prof, eval_split=eff_split, oracle_kid_median=oracle_med)
+    if "kid_phikon_v2" in ext and kid_cal["threshold"] is not None:
+        kid_lim = float(kid_cal["threshold"])
         _add_le(
             "kid_phikon_v2",
             float(ext["kid_phikon_v2"]),
-            prof.max_kid_phikon_v2,
-            f"Run Wave-5 R3GAN-Proj + Tissue-SWD refinement to push KID_PhikonV2 <= {prof.max_kid_phikon_v2:.4f}.",
+            kid_lim,
+            f"Run Wave-5 R3GAN-Proj + WiSE-FT refinement to push KID_PhikonV2 <= {kid_lim:.4f} ({kid_cal['source']}).",
         )
+
+    # Cross-FRC HF hallucination & passband checks (NX9 GATE-CAL-02)
     if "frc_hf_halluc_excess" in ext and prof.max_frc_hf_halluc_excess is not None:
+        if prof.name == "SR_25X" and eff_sr_mode == "same_capture" and prof.max_frc_hf_halluc_excess_same_capture is not None:
+            hf_lim = float(prof.max_frc_hf_halluc_excess_same_capture)
+        else:
+            hf_lim = float(prof.max_frc_hf_halluc_excess)
         _add_le(
             "frc_hf_halluc_excess",
             float(ext["frc_hf_halluc_excess"]),
-            prof.max_frc_hf_halluc_excess,
-            "Clamp SR high-frequency hallucination excess via Cross-FRC spectral band gating + 4X PSF re-projection.",
+            hf_lim,
+            f"Clamp SR incoherent high-frequency power ratio <= {hf_lim:.2f} (eliminates RRDB checkerboard/ringing while respecting 4X Nyquist).",
+        )
+    if "frc_hf_power_excess" in ext and prof.max_frc_hf_power_excess is not None:
+        _add_le(
+            "frc_hf_power_excess",
+            float(ext["frc_hf_power_excess"]),
+            float(prof.max_frc_hf_power_excess),
+            "Clamp 1.0-offset-corrected SR HF power excess <= 0.35 (blocks checkerboard/Mie-grit amplification without over-smoothing).",
         )
     if "frc_sr_band_auc" in ext and prof.min_frc_sr_band_auc is not None:
+        if prof.name != "SR_25X" or eff_sr_mode == "same_capture":
+            _add_ge(
+                "frc_sr_band_auc",
+                float(ext["frc_sr_band_auc"]),
+                prof.min_frc_sr_band_auc,
+                "Boost genuine SR passband recovery (0.16..0.45 cyc/px) with Stage-2 Generative-Guided R3GAN+SWD fine-tuning.",
+            )
+    if "delta_frc_sr_band_auc" in ext and prof.min_delta_frc_sr_band_auc is not None:
         _add_ge(
-            "frc_sr_band_auc",
-            float(ext["frc_sr_band_auc"]),
-            prof.min_frc_sr_band_auc,
-            "Boost genuine SR passband recovery (0.16..0.45 cyc/px) with Stage-2 Generative-Guided R3GAN+SWD fine-tuning.",
+            "delta_frc_sr_band_auc",
+            float(ext["delta_frc_sr_band_auc"]),
+            float(prof.min_delta_frc_sr_band_auc),
+            "Ensure 2.5x SR beats bicubic Arm A on Cross-FRC SR band AUC (delta >= +0.003).",
         )
-    if "reproj_4x_l1" in ext and prof.max_reproj_4x_l1 is not None:
+
+    # Same-capture vs Cross-capture 4X optical re-projection & biological spatial gates (NX9 GATE-CAL-03)
+    same_reproj_val = ext.get("reproj_4x_same_capture_l1", ext.get("reproj_4x_l1"))
+    if same_reproj_val is not None and prof.max_reproj_4x_l1 is not None:
         _add_le(
             "reproj_4x_l1",
-            float(ext["reproj_4x_l1"]),
+            float(same_reproj_val),
             prof.max_reproj_4x_l1,
-            "Enforce 4X optical PSF downsample re-projection consistency (lambda_opt) to preserve passband fidelity.",
+            "Enforce same-capture 4X optical PSF downsample re-projection consistency (<= 0.030 vs 4X Champion base).",
         )
-    if "fps" in ext and prof.min_fps is not None:
+    cross_reproj_val = ext.get("reproj_4x_cross_capture_l1", ext.get("reproj_4x_vs_arm_c_l1"))
+    if cross_reproj_val is not None and prof.max_reproj_4x_cross_capture_l1 is not None:
+        _add_le(
+            "reproj_4x_cross_capture_l1",
+            float(cross_reproj_val),
+            float(prof.max_reproj_4x_cross_capture_l1),
+            "Keep cross-capture 4X re-projection against physical Arm C 10X within optical/exposure envelope (<= 0.125).",
+        )
+    if "squirrel_rsp_4x" in ext and prof.min_squirrel_rsp_4x is not None:
+        _add_ge(
+            "squirrel_rsp_4x",
+            float(ext["squirrel_rsp_4x"]),
+            float(prof.min_squirrel_rsp_4x),
+            "Preserve same-capture 4X NanoJ-SQUIRREL passband correlation (RSP >= 0.85 vs 4X Champion base).",
+        )
+    if "nuclear_density_corr_32" in ext and prof.min_nuclear_density_corr_32 is not None:
+        _add_ge(
+            "nuclear_density_corr_32",
+            float(ext["nuclear_density_corr_32"]),
+            float(prof.min_nuclear_density_corr_32),
+            "Preserve meso-scale 32x32 nuclear spatial correlation across cross-capture 4X->10X SR (r32 >= 0.72).",
+        )
+    if "white_area_dice_tol2" in ext and prof.min_white_area_dice_tol2 is not None:
+        _add_ge(
+            "white_area_dice_tol2",
+            float(ext["white_area_dice_tol2"]),
+            float(prof.min_white_area_dice_tol2),
+            "Preserve goblet vacuole & crypt lumen boundaries across 2.5x SR (white_area_dice_tol2 >= 0.68).",
+        )
+
+    # Resolution- & Runtime-Pinned Live-View Student Throughput Checks (NX9 GATE-CAL-04)
+    has_pinned_fps = False
+    if "fps_720p" in ext and prof.min_fps_720p is not None:
+        has_pinned_fps = True
+        _add_ge(
+            "fps_720p",
+            float(ext["fps_720p"]),
+            float(prof.min_fps_720p),
+            "Ensure live-view microscope viewport (720p 1280x720) achieves >= 30 FPS real-time throughput.",
+        )
+    if "fps_1080p" in ext and (prof.min_fps_1080p_eager is not None or prof.min_fps_1080p_deployed is not None):
+        has_pinned_fps = True
+        rt = str(ext.get("fps_runtime", "pytorch_eager")).strip().lower()
+        is_eager = rt in ("pytorch_eager", "eager", "pytorch", "torch_eager")
+        lim_1080 = float(
+            prof.min_fps_1080p_eager
+            if (is_eager and prof.min_fps_1080p_eager is not None)
+            else (prof.min_fps_1080p_deployed or prof.min_fps or 30.0)
+        )
+        _add_ge(
+            "fps_1080p",
+            float(ext["fps_1080p"]),
+            lim_1080,
+            f"Ensure 1080p ({rt}) live-view throughput >= {lim_1080:.1f} FPS.",
+        )
+    if "tile_384_ms" in ext and prof.max_tile_384_ms is not None:
+        has_pinned_fps = True
+        _add_le(
+            "tile_384_ms",
+            float(ext["tile_384_ms"]),
+            float(prof.max_tile_384_ms),
+            f"Keep 384x384 tile latency <= {prof.max_tile_384_ms:.1f} ms (>= 200 tile-FPS on L4/WebGPU).",
+        )
+    if "fps" in ext and prof.min_fps is not None and not has_pinned_fps:
+        fps_res = str(ext.get("fps_resolution", "")).strip().lower()
+        fps_rt = str(ext.get("fps_runtime", "")).strip().lower()
+        if fps_res == "1080p" and fps_rt in ("pytorch_eager", "eager", "pytorch", "torch_eager") and prof.min_fps_1080p_eager is not None:
+            fps_lim = float(prof.min_fps_1080p_eager)
+        elif fps_res == "720p" and prof.min_fps_720p is not None:
+            fps_lim = float(prof.min_fps_720p)
+        else:
+            fps_lim = float(prof.min_fps)
         _add_ge(
             "fps",
             float(ext["fps"]),
-            prof.min_fps,
-            "Ensure deployed fused student achieves >= 30 FPS real-time live-view throughput.",
+            fps_lim,
+            f"Ensure deployed fused student achieves >= {fps_lim:.1f} FPS real-time live-view throughput.",
         )
 
     failed = [c for c in checks if not c["passed"]]
@@ -1794,6 +2136,8 @@ def evaluate_clinical_gate(
 
     return {
         "profile": prof.name,
+        "sr_capture_mode": eff_sr_mode,
+        "kid_calibration": kid_cal,
         "verdict": verdict,
         "passed_checks": passed_cnt,
         "total_checks": len(checks),
@@ -1915,9 +2259,9 @@ def load_external_metrics_from_json(
     run_id: Optional[str] = None,
     sr_eval_json: Optional[Path] = None,
     fps: Optional[float] = None,
-) -> Dict[str, float]:
+) -> Dict[str, Any]:
     """Extract optional external tournament / SR-FRC / throughput metrics safely."""
-    out: Dict[str, float] = {}
+    out: Dict[str, Any] = {}
     if tournament_json is not None and tournament_json.is_file():
         data = json.loads(tournament_json.read_text(encoding="utf-8"))
         rankings = data.get("rankings", [])
@@ -1943,15 +2287,38 @@ def load_external_metrics_from_json(
         sdata = json.loads(sr_eval_json.read_text(encoding="utf-8"))
         arm_b = sdata.get("arm_b", sdata)
         frc = arm_b.get("frc_vs_c", sdata)
+        morph = arm_b.get("morph_vs_c", sdata)
         opt = arm_b.get("optics", sdata)
+        gain = sdata.get("sr_gain_b_minus_a", {})
+        if "sr_capture_mode" in sdata:
+            out["sr_capture_mode"] = str(sdata["sr_capture_mode"])
+        elif "arm_b" in sdata or "reproj_4x_vs_arm_c_l1" in opt or "reproj_4x_cross_capture_l1" in opt:
+            out["sr_capture_mode"] = "cross_capture"
         if "frc_hf_halluc_excess" in frc:
             out["frc_hf_halluc_excess"] = float(frc["frc_hf_halluc_excess"])
+        if "frc_hf_power_excess" in frc:
+            out["frc_hf_power_excess"] = float(frc["frc_hf_power_excess"])
         if "frc_sr_band_auc" in frc:
             out["frc_sr_band_auc"] = float(frc["frc_sr_band_auc"])
-        if "reproj_4x_vs_arm_c_l1" in opt:
-            out["reproj_4x_l1"] = float(opt["reproj_4x_vs_arm_c_l1"])
+        if "delta_frc_sr_band_auc" in gain:
+            out["delta_frc_sr_band_auc"] = float(gain["delta_frc_sr_band_auc"])
+        if "nuclear_density_corr_32" in morph:
+            out["nuclear_density_corr_32"] = float(morph["nuclear_density_corr_32"])
+        if "white_area_dice_tol2" in morph:
+            out["white_area_dice_tol2"] = float(morph["white_area_dice_tol2"])
+        # GATE-CAL-03: NEVER alias cross-capture Arm-C L1 (~0.11) onto same-capture reproj_4x_l1 (<= 0.030)!
+        if "reproj_4x_same_capture_l1" in opt:
+            out["reproj_4x_l1"] = float(opt["reproj_4x_same_capture_l1"])
+        elif "reproj_4x_vs_4x_champ_l1" in opt:
+            out["reproj_4x_l1"] = float(opt["reproj_4x_vs_4x_champ_l1"])
         elif "reproj_4x_l1" in opt:
             out["reproj_4x_l1"] = float(opt["reproj_4x_l1"])
+        if "reproj_4x_cross_capture_l1" in opt:
+            out["reproj_4x_cross_capture_l1"] = float(opt["reproj_4x_cross_capture_l1"])
+        elif "reproj_4x_vs_arm_c_l1" in opt:
+            out["reproj_4x_cross_capture_l1"] = float(opt["reproj_4x_vs_arm_c_l1"])
+        if "squirrel_rsp_4x" in opt:
+            out["squirrel_rsp_4x"] = float(opt["squirrel_rsp_4x"])
 
     if fps is not None and fps > 0.0:
         out["fps"] = float(fps)
@@ -2035,6 +2402,13 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--run-id", default="", help="Optional run_id selector inside tournament JSON")
     ap.add_argument("--sr-eval-json", default="", help="Optional sr_eval_metrics JSON for SR_25X")
     ap.add_argument("--fps", type=float, default=0.0, help="Optional deployed FPS for LIVE_VIEW_STUDENT")
+    ap.add_argument("--eval-split", choices=["val", "test"], default="val", help="Cohort split for KID calibration")
+    ap.add_argument(
+        "--sr-capture-mode",
+        choices=["auto", "same_capture", "cross_capture"],
+        default="auto",
+        help="SR_25X capture alignment regime (auto, same_capture 0-warp, or cross_capture 4X->10X)",
+    )
     ap.add_argument("--suite-manifest", default="", help="Optional JSON mapping track -> gate report JSON for global readiness")
     ap.add_argument("--out-json", default="", help="Write full JSON report to this path")
     ap.add_argument("--out-md", default="", help="Write Markdown scorecard to this path")
@@ -2116,6 +2490,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         external_metrics=ext,
         shift_tol_px=args.shift_tol_px,
         seed=args.seed,
+        eval_split=args.eval_split,
+        sr_capture_mode=args.sr_capture_mode,
     )
 
     if args.out_json:

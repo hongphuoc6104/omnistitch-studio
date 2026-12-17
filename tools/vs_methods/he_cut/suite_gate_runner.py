@@ -74,10 +74,12 @@ from .downstream_parity import (
     VERDICT_PASS,
     VERDICT_REFINE,
     _load_image_stream,
+    compute_disjoint_patient_oracle_kid,
     evaluate_downstream_parity,
     evaluate_clinical_studio_readiness,
     infer_anonymous_patient_id,
     load_external_metrics_from_json,
+    resolve_effective_kid_threshold,
     resolve_profile,
 )
 from .unpaired_prdc_topo import (
@@ -114,7 +116,7 @@ class SRGateExtraConfig:
 
     min_squirrel_rsp_4x: float = 0.85
     max_nuclear_frac_abs_err_sr: float = 0.12
-    min_white_area_dice_tol2_sr: float = 0.60
+    min_white_area_dice_tol2_sr: float = 0.68
 
 
 @dataclass(frozen=True)
@@ -725,6 +727,8 @@ def _patient_cluster_paired_kid_delta_ci(
     bbb = np.array([[kbb[np.ix_(a, b)].mean() for b in idx_p] for a in idx_p], dtype=np.float64)
     bcr = np.array([[kcr[np.ix_(a, b)].mean() for b in idx_r] for a in idx_p], dtype=np.float64)
     bbr = np.array([[kbr[np.ix_(a, b)].mean() for b in idx_r] for a in idx_p], dtype=np.float64)
+    same_pat_xy = u_p[:, None] == u_r[None, :]
+    has_shared_patients = bool(same_pat_xy.any())
 
     def _delta_eval(ca: np.ndarray, cb: np.ndarray) -> Optional[float]:
         ma = ca[:, None] != ca[None, :]
@@ -733,6 +737,11 @@ def _patient_cluster_paired_kid_delta_ci(
         d_xx = float(bcc[np.ix_(ca, ca)][ma].mean() - bbb[np.ix_(ca, ca)][ma].mean())
         if paired_domains and c_p == c_r:
             mab = ca[:, None] != cb[None, :]
+            if not bool(mab.any()):
+                return None
+            d_xy = float(bcr[np.ix_(ca, cb)][mab].mean() - bbr[np.ix_(ca, cb)][mab].mean())
+        elif has_shared_patients:
+            mab = ~same_pat_xy[np.ix_(ca, cb)]
             if not bool(mab.any()):
                 return None
             d_xy = float(bcr[np.ix_(ca, cb)][mab].mean() - bbr[np.ix_(ca, cb)][mab].mean())
@@ -905,6 +914,10 @@ def evaluate_track_tournament_kid(
             res["se_boot"] = round(float(kid_ci["se_boot"]), 6)
         if "df" in kid_ci:
             res["df"] = int(kid_ci["df"])
+        if pids_r is not None:
+            oracle_res = compute_disjoint_patient_oracle_kid(fr, pids_r, seed=int(seed))
+            if oracle_res.get("applicable"):
+                res["disjoint_patient_oracle"] = oracle_res
 
         if f_base_src is not None:
             fb_raw = _load_feature_array(f_base_src)
@@ -964,6 +977,9 @@ def evaluate_track_tournament_kid(
         out["source"] = "features_computed"
         out["phikon_v2"] = primary_res
         out["external_metrics_patch"]["kid_phikon_v2"] = primary_res["kid"]
+        oracle_p = primary_res.get("disjoint_patient_oracle")
+        if isinstance(oracle_p, Mapping) and oracle_p.get("oracle_kid_median") is not None:
+            out["external_metrics_patch"]["kid_oracle_disjoint_median"] = float(oracle_p["oracle_kid_median"])
 
     if extra_backbones:
         extras: Dict[str, Any] = {}
@@ -1019,6 +1035,8 @@ def evaluate_track_sr_metrics(
         "frc_res_half_bit_um": [],
         "frc_sr_band_auc": [],
         "frc_hf_halluc_excess": [],
+        "frc_hf_power_ratio": [],
+        "frc_hf_power_excess": [],
         "nuclear_frac_abs_err": [],
         "nuclear_frac_signed_bias": [],
         "nuclear_density_corr_32": [],
@@ -1029,7 +1047,9 @@ def evaluate_track_sr_metrics(
         "tissue_lap_var_1to1": [],
         "tissue_lap_var_ratio_vs_arm_c": [],
         "reproj_4x_vs_arm_c_l1": [],
+        "reproj_4x_cross_capture_l1": [],
         "reproj_4x_vs_4x_champ_l1": [],
+        "reproj_4x_same_capture_l1": [],
         "squirrel_rse_4x": [],
         "squirrel_rsp_4x": [],
     }
@@ -1077,10 +1097,16 @@ def evaluate_track_sr_metrics(
         ext_patch["frc_sr_band_auc"] = float(summary["frc_sr_band_auc"])
     if "frc_hf_halluc_excess" in summary:
         ext_patch["frc_hf_halluc_excess"] = float(summary["frc_hf_halluc_excess"])
+    if "frc_hf_power_excess" in summary:
+        ext_patch["frc_hf_power_excess"] = float(summary["frc_hf_power_excess"])
+    # GATE-CAL-03: reproj_4x_l1 (<= 0.030) is STRICTLY same-capture vs pred_4x_champ;
+    # NEVER silently fall back to cross-capture Arm-C (~0.11)!
     if "reproj_4x_vs_4x_champ_l1" in summary:
         ext_patch["reproj_4x_l1"] = float(summary["reproj_4x_vs_4x_champ_l1"])
-    elif "reproj_4x_vs_arm_c_l1" in summary:
-        ext_patch["reproj_4x_l1"] = float(summary["reproj_4x_vs_arm_c_l1"])
+    if "reproj_4x_vs_arm_c_l1" in summary:
+        ext_patch["reproj_4x_cross_capture_l1"] = float(summary["reproj_4x_vs_arm_c_l1"])
+    if "nuclear_density_corr_32" in summary:
+        ext_patch["nuclear_density_corr_32"] = float(summary["nuclear_density_corr_32"])
 
     return {
         "metrics": summary,
@@ -1720,6 +1746,8 @@ def evaluate_single_track(
     else:
         img_r_pids = r_pids_auto
 
+    eval_split = str(spec.get("eval_split", ext_metrics.get("eval_split", "val")) or "val").strip().lower()
+    sr_capture_mode = str(spec.get("sr_capture_mode", ext_metrics.get("sr_capture_mode", "auto")) or "auto").strip().lower()
     parity_rep = evaluate_downstream_parity(
         p_iter,
         r_iter,
@@ -1734,6 +1762,8 @@ def evaluate_single_track(
         compute_topology=include_topology,
         external_metrics=ext_metrics,
         seed=seed,
+        eval_split=eval_split,
+        sr_capture_mode=sr_capture_mode,
     )
     parity_rep["model_label"] = str(spec.get("model_label", f"{prof.name}_candidate"))
     if manifold_parity is not None:
@@ -1759,11 +1789,20 @@ def evaluate_single_track(
     # Fail-closed required pillars on full-suite clinical release gate (prevent vacuous PASS)
     if not allow_partial_pillars and prof.name in ("10X", "4X"):
         if "kid_phikon_v2" not in ext_metrics:
+            kid_cal_req = resolve_effective_kid_threshold(
+                prof,
+                eval_split=eval_split,
+                oracle_kid_median=(
+                    float(ext_metrics["kid_oracle_disjoint_median"])
+                    if ext_metrics.get("kid_oracle_disjoint_median") is not None
+                    else None
+                ),
+            )
             extra_checks.append(
                 {
                     "metric": "kid_phikon_v2",
                     "value": None,
-                    "target": f"<= {prof.max_kid_phikon_v2} (required)",
+                    "target": f"<= {kid_cal_req['threshold']} (required)",
                     "passed": False,
                 }
             )
@@ -1889,33 +1928,36 @@ def evaluate_single_track(
                 extra_recs.append(
                     "Run verify_fp16_stability() on Live-View student and report external_metrics['fp16_safe']."
                 )
-        if not allow_partial_pillars and "fps" not in ext_metrics:
+        throughput_keys = ("fps", "fps_720p", "fps_1080p", "tile_384_ms")
+        present_tp = [k for k in throughput_keys if k in ext_metrics]
+        if not allow_partial_pillars and not present_tp:
             extra_checks.append(
                 {
                     "metric": "fps",
                     "value": None,
-                    "target": f">= {prof.min_fps} (required)",
+                    "target": f">= {prof.min_fps_720p or prof.min_fps} @ 720p (required)",
                     "passed": False,
                 }
             )
             extra_recs.append(
-                "Benchmark Live-View student throughput and supply external_metrics['fps'] >= 20.0."
+                "Benchmark Live-View student throughput and supply fps_720p >= 30.0 (or fps_1080p >= 18.0 eager / >= 30.0 deployed, tile_384_ms <= 5.0 ms)."
             )
-        elif "fps" in ext_metrics:
-            try:
-                fps_val = float(ext_metrics["fps"])
-            except (TypeError, ValueError):
-                fps_val = float("nan")
-            if not math.isfinite(fps_val):
-                extra_checks.append(
-                    {
-                        "metric": "fps_finite",
-                        "value": None,
-                        "target": "finite numeric fps",
-                        "passed": False,
-                    }
-                )
-                extra_recs.append("Supply finite numeric external_metrics['fps'] for Live-View student.")
+        else:
+            for tp_k in present_tp:
+                try:
+                    tp_val = float(ext_metrics[tp_k])
+                except (TypeError, ValueError):
+                    tp_val = float("nan")
+                if not math.isfinite(tp_val):
+                    extra_checks.append(
+                        {
+                            "metric": f"{tp_k}_finite",
+                            "value": None,
+                            "target": f"finite numeric {tp_k}",
+                            "passed": False,
+                        }
+                    )
+                    extra_recs.append(f"Supply finite numeric external_metrics[{tp_k!r}] for Live-View student.")
         max_kb = spec.get("max_onnx_size_kb", lv_cfg.max_onnx_size_kb)
         if max_kb is not None:
             if "onnx_size_kb" in ext_metrics:
@@ -1956,7 +1998,7 @@ def evaluate_single_track(
     parity_rep["tournament_kid"] = t_kid
     if sr_report is not None:
         parity_rep["sr_metrics"] = sr_report["metrics"]
-    return parity_rep
+    return _sanitize_json_finite(parity_rep)
 
 
 def run_clinical_suite_gate(

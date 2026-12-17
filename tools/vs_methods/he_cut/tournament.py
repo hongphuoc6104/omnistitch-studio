@@ -1355,6 +1355,10 @@ def patient_cluster_kid_ci(
     bxx = np.array([[kxx[np.ix_(a, b)].mean() for b in idx1] for a in idx1], dtype=np.float64)
     byy = np.array([[kyy[np.ix_(a, b)].mean() for b in idx2] for a in idx2], dtype=np.float64)
     bxy = np.array([[kxy[np.ix_(a, b)].mean() for b in idx2] for a in idx1], dtype=np.float64)
+    # GATE-CAL-06: Identify matching patient IDs across domains so unpaired serial-section cohorts
+    # sharing identical patients exclude same-patient cross-blocks symmetrically with t_xx & t_yy.
+    same_pat_xy = u1[:, None] == u2[None, :]
+    has_shared_patients = bool(same_pat_xy.any())
 
     def _u_eval(ca: np.ndarray, cb: np.ndarray) -> Optional[float]:
         ma = ca[:, None] != ca[None, :]
@@ -1365,6 +1369,11 @@ def patient_cluster_kid_ci(
         t_yy = float(byy[np.ix_(cb, cb)][mb].mean())
         if paired_domains:
             mab = ca[:, None] != cb[None, :]
+            if not bool(mab.any()):
+                return None
+            t_xy = float(bxy[np.ix_(ca, cb)][mab].mean())
+        elif has_shared_patients:
+            mab = ~same_pat_xy[np.ix_(ca, cb)]
             if not bool(mab.any()):
                 return None
             t_xy = float(bxy[np.ix_(ca, cb)][mab].mean())

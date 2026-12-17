@@ -204,13 +204,22 @@ def compute_cross_frc(
 
     hf_sel = (freqs >= 0.20) & (freqs <= 0.45)
     if bool(hf_sel.any()):
+        pred_hf_power = float(np.sum(p1_r[hf_sel]))
         ref_hf_power = float(np.sum(p2_r[hf_sel]))
         ref_total_power = float(np.sum(p2_r))
         parseval_floor = 1e-5 * float(h * w) * float(h * w)
+        hf_denom = max(ref_hf_power, 1e-4 * ref_total_power, parseval_floor)
         incoh_power = float(np.sum(p1_r[hf_sel] * (1.0 - np.maximum(frc_raw[hf_sel], 0.0) ** 2)))
-        hf_halluc = float(incoh_power / max(ref_hf_power, 1e-4 * ref_total_power, parseval_floor))
+        hf_halluc = float(incoh_power / hf_denom)
+        hf_power_ratio = float(pred_hf_power / hf_denom)
+        # 1.0-offset-corrected incoherent HF excess above matched real-10X spectrum (NX9 GATE-CAL-02):
+        # Strictly above 4X Nyquist (0.20 cyc/px), a faithful spectrum-matched SR model has
+        # incoh_power / ref_hf_power ~= 1.0 (excess == 0.0), while ringing/checkerboard pushes > 0.35.
+        hf_power_excess = float(max(0.0, hf_halluc - 1.0))
     else:
         hf_halluc = 0.0
+        hf_power_ratio = 0.0
+        hf_power_excess = 0.0
 
     max_res_um = float(pixel_size_um) * float(L)
     res_1_7_um = min(max_res_um, float(pixel_size_um) / max(f_1_7, 1e-4)) if f_1_7 > 0.0 else max_res_um
@@ -222,6 +231,8 @@ def compute_cross_frc(
         "frc_res_half_bit_um": round(res_hb_um, 3),
         "frc_sr_band_auc": round(sr_auc, 4),
         "frc_hf_halluc_excess": round(hf_halluc, 4),
+        "frc_hf_power_ratio": round(hf_power_ratio, 4),
+        "frc_hf_power_excess": round(hf_power_excess, 4),
     }
 
 
@@ -395,14 +406,18 @@ def compute_optical_reproj_and_lapvar(
         out["tissue_lap_var_arm_c"] = round(lap_r, 4)
         out["tissue_lap_var_ratio_vs_arm_c"] = round(lap_p / max(lap_r, 1e-6), 4)
         r_lr = _h4x(torch.from_numpy(r01.transpose(2, 0, 1)).unsqueeze(0).float())
-        out["reproj_4x_vs_arm_c_l1"] = round(float(F.l1_loss(p_lr, r_lr).item()), 5)
+        reproj_cross = round(float(F.l1_loss(p_lr, r_lr).item()), 5)
+        out["reproj_4x_vs_arm_c_l1"] = reproj_cross
+        out["reproj_4x_cross_capture_l1"] = reproj_cross
 
     if img_4x_champ is not None:
         c4_01 = _as_rgb01(img_4x_champ)
         t_4 = torch.from_numpy(c4_01.transpose(2, 0, 1)).unsqueeze(0).float()
         if t_4.shape[-2:] != lr_hw:
             t_4 = F.interpolate(t_4, size=lr_hw, mode="area")
-        out["reproj_4x_vs_4x_champ_l1"] = round(float(F.l1_loss(p_lr, t_4).item()), 5)
+        reproj_same = round(float(F.l1_loss(p_lr, t_4).item()), 5)
+        out["reproj_4x_vs_4x_champ_l1"] = reproj_same
+        out["reproj_4x_same_capture_l1"] = reproj_same
         out["squirrel_rse_4x"] = round(float(torch.sqrt(F.mse_loss(p_lr, t_4)).item()), 5)
         a = p_lr.reshape(-1) - p_lr.mean()
         b = t_4.reshape(-1) - t_4.mean()
@@ -431,6 +446,7 @@ def evaluate_isotopic_triplet(
     opt_b = compute_optical_reproj_and_lapvar(arm_b_10x, arm_c_10x, pred_4x_native, m_tissue_10x)
 
     return {
+        "sr_capture_mode": "cross_capture",
         "shared_lowpass_shift_px": [round(dy_a, 3), round(dx_a, 3)],
         "arm_a_shift_px": [round(dy_a, 3), round(dx_a, 3)],
         "arm_b_shift_px": [round(dy_b, 3), round(dx_b, 3)],
@@ -441,6 +457,9 @@ def evaluate_isotopic_triplet(
             "delta_frc_f_half_bit_cyc_px": round(frc_bc["frc_f_half_bit_cyc_px"] - frc_ac["frc_f_half_bit_cyc_px"], 4),
             "res_improvement_half_bit_um": round(frc_ac["frc_res_half_bit_um"] - frc_bc["frc_res_half_bit_um"], 3),
             "delta_frc_sr_band_auc": round(frc_bc["frc_sr_band_auc"] - frc_ac["frc_sr_band_auc"], 4),
+            "delta_frc_hf_power_excess": round(
+                frc_bc["frc_hf_power_excess"] - frc_ac["frc_hf_power_excess"], 4
+            ),
             "delta_white_area_dice_tol2": round(
                 morph_bc["white_area_dice_tol2"] - morph_ac["white_area_dice_tol2"], 4
             ),
