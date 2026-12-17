@@ -34,6 +34,8 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
+import random
+import shutil
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -55,6 +57,7 @@ from .sota_plugins import (
     BeerLambertChromatinContrastLoss,
     HaarWaveletHFDiscriminator,
     R3GANProjLoss,
+    TissueFoldSaturationCapLoss,
     TissueStratifiedPatchSWDLoss,
     ensure_spectral_norm_initialized,
     lr_cosine_with_floor,
@@ -70,6 +73,53 @@ from .train import (
 )
 
 ViewMeta = Tuple[Optional[int], Optional[int], int, int, int, int, bool]
+
+
+def _compute_he_tissue_glass_masks(rgb_01: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Compute H&E-aware ``(m_glass, m_tissue)`` without mislabeling pale pink Eosin stroma as glass.
+
+    Combines adaptive THÔ morphology with direct H&E ``max(R, B) - G`` chromaticity detection
+    (OPUS-CRIT-03), keeping neutral gray vignetted CTU_P glass strictly in ``m_glass``.
+    """
+    x = rgb_01.detach().float().clamp(0.0, 1.0)
+    m_glass_adp, m_tis_adp = compute_adaptive_tissue_glass_masks(x)
+    rb_excess = torch.maximum(x[:, 0:1], x[:, 2:3]) - x[:, 1:2]
+    chroma_raw = (rb_excess > 0.042).float()
+    # 3x3 morphological opening to suppress isolated 1-px sensor color noise
+    eroded = 1.0 - F.max_pool2d(1.0 - chroma_raw, kernel_size=3, stride=1, padding=1)
+    opened = F.max_pool2d(eroded, kernel_size=3, stride=1, padding=1)
+    m_he_chroma = F.avg_pool2d(opened, kernel_size=5, stride=1, padding=2, count_include_pad=False).clamp(0.0, 1.0)
+    m_tis = torch.maximum(m_tis_adp.clamp(0.0, 1.0), m_he_chroma).clamp(0.0, 1.0)
+    m_glass = (1.0 - m_tis).clamp(0.0, 1.0)
+    return m_glass, m_tis
+
+
+def _load_he_patient_hashes(bank_dir: Path, split: str, n_expected: int) -> Optional[List[str]]:
+    """Load optional per-crop patient hashes sidecar so focus-gate preserves >=50% per patient."""
+    for fname in (
+        f"{split}_he_patient_hash.npy",
+        f"{split}_he_patients.npy",
+        f"{split}_he_pids.npy",
+    ):
+        p = Path(bank_dir) / fname
+        if p.is_file():
+            try:
+                arr = np.load(str(p), allow_pickle=False).reshape(-1)
+                if arr.shape[0] == n_expected:
+                    return [str(x) for x in arr.tolist()]
+            except Exception:
+                continue
+    for jname in (f"{split}_he_patient_hashes.json", f"{split}_he_meta.json"):
+        p = Path(bank_dir) / jname
+        if p.is_file():
+            try:
+                obj = json.loads(p.read_text(encoding="utf-8"))
+                seq = obj if isinstance(obj, list) else obj.get("patient_hashes")
+                if isinstance(seq, list) and len(seq) == n_expected:
+                    return [str(x) for x in seq]
+            except Exception:
+                continue
+    return None
 
 
 # =============================================================================
@@ -322,10 +372,11 @@ def compute_he_bank_focus_weights(
         if (abs_min_lap is not None and float(abs_min_lap) >= 0.0)
         else (45.0 if str(mag).upper() == "4X" else 25.0)
     )
+    pat_hashes = _load_he_patient_hashes(Path(bank_dir), split, n_b)
     keep_idx, w_soft, qc = stratified_focus_quantile_gate(
         lap_vars,
         is_borders,
-        patient_hashes=None,
+        patient_hashes=pat_hashes,
         drop_pct=float(drop_pct),
         abs_min_lap=eff_abs_min,
         soft_gamma=float(soft_gamma),
@@ -405,6 +456,13 @@ class SotaV5Trainer(Trainer):
             deadzone=float(getattr(a, "chromatin_deadzone", 0.08)),
         ).to(self.dev)
 
+        self.lambda_fold_cap = float(getattr(a, "lambda_fold_cap", 0.20))
+        self.fold_cap_loss = TissueFoldSaturationCapLoss(
+            min_od_cap=float(getattr(a, "fold_cap_min_od", 1.28)),
+            quantile=float(getattr(a, "fold_cap_quantile", 0.99)),
+            mag=str(a.mag),
+        ).to(self.dev)
+
         self.wavelet_disc: Optional[HaarWaveletHFDiscriminator] = None
         if bool(getattr(a, "d_wavelet", 0)):
             self.wavelet_disc = HaarWaveletHFDiscriminator(
@@ -424,6 +482,24 @@ class SotaV5Trainer(Trainer):
         self.lr_schedule = str(getattr(a, "lr_schedule", "cosine")).strip().lower()
         self.min_lr_ratio = float(getattr(a, "min_lr_ratio", 0.20))
 
+        # Decoupled StyleGAN2/R3GAN lazy-regularization optimizer (HIGH-W2-03):
+        # Keeps opt_d's Adam second moment v_t 100% isolated from periodic k*gp_pen spikes.
+        self._lazy_c = float(self.r3_reg_every) / float(self.r3_reg_every + 1)
+        reg_groups = [
+            {
+                "params": list(pg["params"]),
+                "lr": float(pg["lr"]) * self._lazy_c,
+                "group_name": pg.get("group_name", "d"),
+                "lr_mult": float(pg.get("lr_mult", 1.0)),
+            }
+            for pg in self.opt_d.param_groups
+        ]
+        self.opt_d_reg = torch.optim.Adam(
+            reg_groups,
+            lr=float(a.lr) * self.lr_d_mult * self._lazy_c,
+            betas=(0.5 ** self._lazy_c, 0.999 ** self._lazy_c),
+        )
+
     def lr_at(self, it: int) -> float:
         if self.lr_schedule == "cosine":
             return lr_cosine_with_floor(
@@ -437,18 +513,22 @@ class SotaV5Trainer(Trainer):
 
     def state(self) -> dict:
         st = super().state()
+        st["warm_started"] = bool(self._warm_started)
+        st["opt_d_reg"] = self.opt_d_reg.state_dict()
         st["chrom_loss"] = self.chrom_loss.state_dict()
+        st["fold_cap_loss"] = self.fold_cap_loss.state_dict()
         if self.wavelet_disc is not None:
             st["wavelet_disc"] = self.wavelet_disc.state_dict()
         st["sota_v5"] = True
         return st
 
     def try_resume(self) -> None:
-        super().try_resume()
+        # Single-pass checkpoint load (MED-W2-03: no double torch.load; preserves warm_started & opt_d_reg)
         candidates: List[Path] = []
         if self.drive:
             candidates.append(self.drive / "last.pth")
         candidates.append(self.run / "last.pth")
+        best_src: Optional[Path] = None
         best_st: Optional[dict] = None
         best_it = -1
         for src in candidates:
@@ -456,17 +536,89 @@ class SotaV5Trainer(Trainer):
                 continue
             try:
                 st = torch.load(src, map_location=self.dev, weights_only=False)
-                iv = int(st.get("it", -1))
+                iv = int(st["it"])
                 if iv > best_it:
                     best_it = iv
+                    best_src = src
                     best_st = st
+            except Exception as exc:
+                print(f"[resume] skipping unreadable checkpoint {src}: {exc}", flush=True)
+        if best_st is None or best_src is None:
+            return
+
+        self.G.load_state_dict(best_st["G"])
+        self.D.load_state_dict(best_st["D"])
+        self.Fm.load_state_dict(best_st["F"])
+        self.G_ema.load_state_dict(best_st["G_ema"])
+        self.G_ema.eval()
+        for p in self.G_ema.parameters():
+            p.requires_grad_(False)
+        if self.wavelet_disc is not None and "wavelet_disc" in best_st:
+            self.wavelet_disc.load_state_dict(best_st["wavelet_disc"])
+        self.opt_g.load_state_dict(best_st["opt_g"])
+        self.opt_d.load_state_dict(best_st["opt_d"])
+        if "opt_d_reg" in best_st:
+            try:
+                self.opt_d_reg.load_state_dict(best_st["opt_d_reg"])
             except Exception:
-                continue
-        if best_st is not None:
-            if "chrom_loss" in best_st:
-                self.chrom_loss.load_state_dict(best_st["chrom_loss"])
-            if self.wavelet_disc is not None and "wavelet_disc" in best_st:
-                self.wavelet_disc.load_state_dict(best_st["wavelet_disc"])
+                pass
+        self.opt_f.load_state_dict(best_st["opt_f"])
+        if "lecam" in best_st:
+            self.lecam.load_state_dict(best_st["lecam"])
+        if "freeze" in best_st:
+            self.freeze.load_state_dict(best_st["freeze"])
+        if self.phase2 is not None and "phase2" in best_st:
+            self.phase2.load_state_dict(best_st["phase2"])
+        if "scaler_d" in best_st:
+            self.scaler_d.load_state_dict(best_st["scaler_d"])
+        if "scaler_g" in best_st:
+            self.scaler_g.load_state_dict(best_st["scaler_g"])
+        if "chrom_loss" in best_st:
+            self.chrom_loss.load_state_dict(best_st["chrom_loss"])
+        if "fold_cap_loss" in best_st:
+            self.fold_cap_loss.load_state_dict(best_st["fold_cap_loss"])
+        if "warm_started" in best_st:
+            self._warm_started = bool(best_st["warm_started"])
+        if "best_kid" in best_st:
+            self.best_kid = float(best_st["best_kid"])
+        if "best_it" in best_st:
+            self.best_it = int(best_st["best_it"])
+        if "rng_torch" in best_st:
+            try:
+                rng_t = best_st["rng_torch"]
+                if isinstance(rng_t, torch.Tensor):
+                    torch.set_rng_state(rng_t.cpu())
+            except Exception:
+                pass
+        if self.dev.type == "cuda" and "rng_cuda" in best_st:
+            try:
+                torch.cuda.set_rng_state_all([t.cpu() for t in best_st["rng_cuda"]])
+            except Exception:
+                pass
+        if "rng_numpy" in best_st:
+            try:
+                np.random.set_state(best_st["rng_numpy"])
+            except Exception:
+                pass
+        if "rng_python" in best_st:
+            try:
+                random.setstate(best_st["rng_python"])
+            except Exception:
+                pass
+
+        self.it = best_it
+        self.freeze.apply(self.it, self.lr_at(self.it), opt_g=self.opt_g, opt_d=self.opt_d, training=False)
+        print(
+            f"[resume] from {best_src} at iter {self.it} "
+            f"(best_kid={self.best_kid:.4f}, warm_started={self._warm_started})",
+            flush=True,
+        )
+        for f in ("log.jsonl", "eval.jsonl", "eval_ref.json", "g_ema_best.pth"):
+            if self.drive and (self.drive / f).exists() and not (self.run / f).exists():
+                try:
+                    shutil.copyfile(self.drive / f, self.run / f)
+                except OSError:
+                    pass
 
     def step(
         self,
@@ -496,9 +648,10 @@ class SotaV5Trainer(Trainer):
             self.wavelet_disc.requires_grad_(True)
 
         self.freeze.apply(self.it, lr, opt_g=self.opt_g, opt_d=self.opt_d, training=(not in_burnin))
-        # Asymmetric TTUR: lr_D = lr_d_mult * lr_G
-        for pg in self.opt_d.param_groups:
+        # Asymmetric TTUR: lr_D = lr_d_mult * lr_G; sync decoupled lazy GP optimizer LR
+        for pg, pg_reg in zip(self.opt_d.param_groups, self.opt_d_reg.param_groups):
             pg["lr"] = float(pg["lr"]) * self.lr_d_mult
+            pg_reg["lr"] = float(pg["lr"]) * self._lazy_c
 
         layers = self.G.nce_layers
         ac = torch.autocast(self.dev.type, dtype=self.amp_dtype, enabled=self.amp)
@@ -520,6 +673,7 @@ class SotaV5Trainer(Trainer):
             float(getattr(a, "lambda_glass", 0.0)) > 0.0
             or self.lambda_swd > 0.0
             or self.lambda_chromatin > 0.0
+            or self.lambda_fold_cap > 0.0
         )
         m_glass_a: Optional[torch.Tensor] = None
         m_tis_a: Optional[torch.Tensor] = None
@@ -530,7 +684,8 @@ class SotaV5Trainer(Trainer):
                 ra_01 = (real_a.detach().float().clamp(-1.0, 1.0) + 1.0) * 0.5
                 rb_01 = (real_b.detach().float().clamp(-1.0, 1.0) + 1.0) * 0.5
                 m_glass_a, m_tis_a = compute_adaptive_tissue_glass_masks(ra_01)
-                m_glass_b, m_tis_b = compute_adaptive_tissue_glass_masks(rb_01)
+                # Use H&E-aware chromatic mask for real_b so pale pink Eosin stroma is never treated as glass
+                m_glass_b, m_tis_b = _compute_he_tissue_glass_masks(rb_01)
 
         # ---------------------------------------------------------------------
         # 1) Discriminator step (R3GAN-Proj + Split-Space Lazy R1/R2)
@@ -572,7 +727,13 @@ class SotaV5Trainer(Trainer):
                     loss_lecam = torch.zeros((), device=self.dev)
                     loss_d = loss_d_gan
 
-            # Lazy Split-Space R1/R2 every r3_reg_every steps (0 ViT double-backward)
+            # 1a) Pure GAN (+ optional LeCam) D update on opt_d (uncontaminated Adam v_t!)
+            self.opt_d.zero_grad(set_to_none=True)
+            self.scaler_d.scale(loss_d).backward()
+            self.scaler_d.step(self.opt_d)
+            self.scaler_d.update()
+
+            # 1b) Decoupled Lazy Split-Space R1/R2 every r3_reg_every steps on dedicated opt_d_reg (HIGH-W2-03)
             if self.gan_loss_mode == "r3gan" and (self.it % self.r3_reg_every == 0):
                 disc_fn_ar = (
                     (lambda u: _forward_disc_with_feats(
@@ -591,18 +752,23 @@ class SotaV5Trainer(Trainer):
                     it=self.it,
                     wavelet_disc=self.wavelet_disc,
                     disc_fn=disc_fn_ar,
-                    d_real=d_real,
-                    d_fake=d_fake,
+                    d_real=[o.detach() for o in d_real],
+                    d_fake=[o.detach() for o in d_fake],
                 )
-                loss_d = loss_d + float(self.r3_reg_every) * gp_pen
-
-            self.opt_d.zero_grad(set_to_none=True)
-            self.scaler_d.scale(loss_d).backward()
-            self.scaler_d.step(self.opt_d)
-            self.scaler_d.update()
+                self.opt_d_reg.zero_grad(set_to_none=True)
+                self.scaler_d.scale(float(self.r3_reg_every) * gp_pen).backward()
+                self.scaler_d.step(self.opt_d_reg)
+                self.scaler_d.update()
         else:
             loss_d_gan = torch.zeros((), device=self.dev)
             loss_lecam = torch.zeros((), device=self.dev)
+            # Keep SWD active even on steps where D is frozen (OPUS-MED-05)
+            if self.lambda_swd > 0.0 and not in_burnin and proj_mod is not None:
+                with torch.no_grad(), ac:
+                    r_pack = _forward_disc_with_feats(self.D, real_b, stochastic=True)
+                real_proj_feats_det = [f.detach() for f in r_pack["proj_feats"]]
+                real_swd_feats_det = [f.detach() for f in r_pack["swd_feats"]]
+                real_swd_meta = r_pack["swd_meta"]
 
         # ---------------------------------------------------------------------
         # 2) Generator + Fm step (burn-in updates Fm only, freezes G & G_ema!)
@@ -627,14 +793,18 @@ class SotaV5Trainer(Trainer):
         loss_gan = torch.zeros((), device=self.dev)
         loss_swd = torch.zeros((), device=self.dev)
         loss_chrom = torch.zeros((), device=self.dev)
+        loss_fold = torch.zeros((), device=self.dev)
         loss_glass = torch.zeros((), device=self.dev)
         chrom_logs: Dict[str, float] = {}
+        fold_logs: Dict[str, float] = {}
         p2_logs: Dict[str, float] = {}
 
         if in_burnin:
-            # Warm up Chromatin real-H&E EMA stats and train PatchSampleMLP (Fm) only
+            # Warm up Chromatin & Fold-Cap real-H&E EMA stats and train PatchSampleMLP (Fm) only
             if self.lambda_chromatin > 0.0 and m_tis_b is not None and m_glass_b is not None:
                 self.chrom_loss.update_real_stats(real_b, m_tis_b, m_glass_b)
+            if self.lambda_fold_cap > 0.0 and m_tis_b is not None and m_glass_b is not None:
+                self.fold_cap_loss.update_real_stats(real_b, m_tis_b, m_glass_b)
 
             with ac:
                 with torch.no_grad(), _freeze_bn_stats(self.G):
@@ -706,6 +876,8 @@ class SotaV5Trainer(Trainer):
                 loss_g = a.lambda_gan * loss_gan + a.lambda_nce * loss_nce + a.lambda_idt * loss_idt
 
                 # Tissue-Stratified Patch-Token SWD (reuses ViT tokens from g_pack & D-step!)
+                # Mask SWD grad at fake_b with m_tis_a so ViT global self-attention leaks 0.000000
+                # gradient onto empty glass pixels (OPUS-CRIT-02), without affecting loss_gan.
                 if self.lambda_swd > 0.0 and g_pack["swd_feats"] and real_swd_feats_det:
                     m_tis_fake_al = _align_mask_to_view(m_tis_a, g_pack["swd_meta"]) if m_tis_a is not None else None
                     m_tis_real_al = _align_mask_to_view(m_tis_b, real_swd_meta) if m_tis_b is not None else None
@@ -715,7 +887,20 @@ class SotaV5Trainer(Trainer):
                         fake_tissue_mask=m_tis_fake_al,
                         real_tissue_mask=m_tis_real_al,
                     )
-                    loss_g = loss_g + self.lambda_swd * loss_swd
+                    if m_tis_a is not None and fake_b.requires_grad and loss_swd.requires_grad:
+                        g_scale = float(self.scaler_g.get_scale()) if self.scaler_g.is_enabled() else 1.0
+                        g_swd = torch.autograd.grad(
+                            (self.lambda_swd * g_scale) * loss_swd,
+                            fake_b,
+                            retain_graph=True,
+                            only_inputs=True,
+                            allow_unused=True,
+                        )[0]
+                        if g_swd is not None:
+                            g_swd_masked = (g_swd.detach().float() / max(g_scale, 1.0)) * m_tis_a.detach().float()
+                            loss_g = loss_g + (fake_b.float() * g_swd_masked).sum()
+                    else:
+                        loss_g = loss_g + self.lambda_swd * loss_swd
 
                 # Beer-Lambert Chromatin Contrast Loss (0.0 glass grad)
                 if (
@@ -729,6 +914,19 @@ class SotaV5Trainer(Trainer):
                         fake_b, real_b, m_tis_a, m_glass_a, m_tis_b, m_glass_b
                     )
                     loss_g = loss_g + self.lambda_chromatin * loss_chrom
+
+                # Upper-Tail Tissue-Fold Saturation Cap (0.0 glass grad, NX7 §2.2)
+                if (
+                    self.lambda_fold_cap > 0.0
+                    and m_tis_a is not None
+                    and m_glass_a is not None
+                    and m_tis_b is not None
+                    and m_glass_b is not None
+                ):
+                    loss_fold, fold_logs = self.fold_cap_loss(
+                        fake_b, real_b, m_tis_a, m_glass_a, m_tis_b, m_glass_b
+                    )
+                    loss_g = loss_g + self.lambda_fold_cap * loss_fold
 
                 # Eroded empty-glass chroma/darkness guard
                 if lambda_glass > 0.0 and m_glass_a is not None:
@@ -787,6 +985,7 @@ class SotaV5Trainer(Trainer):
             "nce_idt": float(loss_idt.detach().item()),
             "swd": float(loss_swd.detach().item()),
             "chrom": float(loss_chrom.detach().item()),
+            "fold_cap": float(loss_fold.detach().item()),
             "lr": lr,
             "lr_d": lr * self.lr_d_mult,
             "burnin": 1.0 if in_burnin else 0.0,
@@ -795,6 +994,7 @@ class SotaV5Trainer(Trainer):
             vals["glass_reg"] = float(loss_glass.detach().item())
         vals.update(gp_logs)
         vals.update(chrom_logs)
+        vals.update(fold_logs)
         vals.update(p2_logs)
         if self.freeze.is_active:
             vals.update(self.freeze.log_dict(self.it, lr))
@@ -865,14 +1065,52 @@ class SotaV5Trainer(Trainer):
             persistent_workers=a.workers > 0,
         )
 
+        # Optional Phase-2 paired loader (--phase2 asp_lf|reggan, MED-W2-03 & OPUS-HIGH-02)
+        pair_loader = None
+        pair_iter = None
+        pair_every = max(1, int(getattr(a, "pair_every", 1)))
+        if self.phase2 is not None:
+            from .paired_bank import PairedBankDataset
+
+            pair_batch_sz = int(getattr(a, "pair_batch", 4))
+            n_pair_steps = max(1, (remaining + pair_every - 1) // pair_every)
+            pair_dir = getattr(a, "pair_bank_dir", "") or a.bank_dir
+            pair_ds = PairedBankDataset(
+                pair_dir,
+                "train",
+                a.crop,
+                length=max(pair_batch_sz, n_pair_steps * pair_batch_sz),
+                augment=True,
+                seed=a.seed,
+                offset=(self.it // pair_every) * pair_batch_sz,
+                tho_gain_range=tho_gain_range,
+            )
+            pair_loader = torch.utils.data.DataLoader(
+                pair_ds,
+                batch_size=pair_batch_sz,
+                num_workers=a.workers,
+                pin_memory=(self.dev.type == "cuda"),
+                drop_last=True,
+                persistent_workers=a.workers > 0,
+            )
+            pair_iter = iter(pair_loader)
+
         t0, last = time.time(), self.it
         with open(self.run / "log.jsonl", "a", encoding="utf-8") as log:
             for batch in loader:
                 if self.it >= a.iters:
                     break
+                pbatch = None
+                if pair_iter is not None and pair_loader is not None and (self.it % pair_every == 0):
+                    try:
+                        pbatch = next(pair_iter)
+                    except StopIteration:
+                        pair_iter = iter(pair_loader)
+                        pbatch = next(pair_iter)
                 vals = self.step(
                     batch["A"].to(self.dev, non_blocking=True),
                     batch["B"].to(self.dev, non_blocking=True),
+                    pair_batch=pbatch,
                 )
                 is_final = self.it == a.iters
                 if a.log_every > 0 and (self.it % a.log_every == 0 or is_final):
@@ -933,6 +1171,14 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--swd-tissue-thresh", type=float, default=0.35)
     ap.add_argument("--lambda-chromatin", type=float, default=0.15)
     ap.add_argument("--chromatin-deadzone", type=float, default=0.08)
+    ap.add_argument(
+        "--lambda-fold-cap",
+        type=float,
+        default=0.20,
+        help="Upper-tail Beer-Lambert tissue-fold OD saturation cap weight (0 disables; NX7 §2.2)",
+    )
+    ap.add_argument("--fold-cap-min-od", type=float, default=1.28)
+    ap.add_argument("--fold-cap-quantile", type=float, default=0.99)
     ap.add_argument("--d-wavelet", type=int, default=0, help="Enable 2-level HaarWaveletHFDiscriminator (1/0)")
     ap.add_argument("--d-burnin-iters", type=int, default=250, help="D/Fm burn-in iterations freezing G & G_ema")
     ap.add_argument("--lr-d-mult", type=float, default=0.5, help="TTUR discriminator LR multiplier (lr_D = mult * lr_G)")

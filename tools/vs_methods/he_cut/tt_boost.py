@@ -211,6 +211,7 @@ def normalize_source_tho_illumination(
     ridge: float = 1e-2,
     min_glass_frac: float = 0.03,
     valid_mask: Optional[np.ndarray] = None,
+    out: Optional[np.ndarray] = None,
     return_info: bool = False,
 ) -> Union[np.ndarray, Tuple[np.ndarray, Dict[str, Any]]]:
     """Flatten 2D quadratic vignette + adaptively align glass white balance on source THÔ.
@@ -218,23 +219,27 @@ def normalize_source_tho_illumination(
     Uses blank-free Huber-IRLS 2D quadratic log-luminance fitting strictly on eroded clean
     glass plus a spatially-constant, luminance-neutral lamp chromaticity gain so halogen
     yellow / LED blue microscope drift is neutralized while preserving 100% of local tissue
-    Mie scattering contrast. Returns same shape and dtype as ``img_u8`` (``uint8`` or ``float32``).
+    Mie scattering contrast. Processes row-chunks directly without materializing a full-res
+    float32 copy (supports caller-supplied disk-backed ``out`` memmap for gigapixel WSIs).
     """
     if img_u8.ndim != 3 or img_u8.shape[2] != 3:
         raise ValueError(f"Expected RGB image (H, W, 3), got shape {img_u8.shape}")
 
     is_u8 = img_u8.dtype == np.uint8
-    rgb_01 = (
-        img_u8.astype(np.float32) / 255.0
-        if is_u8
-        else np.clip(img_u8.astype(np.float32, copy=False), 0.0, 1.0)
-    )
-    h, w = int(rgb_01.shape[0]), int(rgb_01.shape[1])
+    h, w = int(img_u8.shape[0]), int(img_u8.shape[1])
 
     eff_ds = min(max(1, int(proxy_ds)), max(1, min(h, w) // 128))
     hs = max(32, h // eff_ds)
     ws = max(32, w // eff_ds)
-    sm = cv2.resize(rgb_01, (ws, hs), interpolation=cv2.INTER_AREA)
+    # Build proxy directly without full-res float32 allocation (AGENTS.md Invariant #3)
+    if h * w > 16_000_000 and eff_ds > 1:
+        step_y = max(1, h // (hs * 2))
+        step_x = max(1, w // (ws * 2))
+        sub = np.asarray(img_u8[::step_y, ::step_x])
+        sm_raw = cv2.resize(sub, (ws, hs), interpolation=cv2.INTER_AREA)
+    else:
+        sm_raw = cv2.resize(np.asarray(img_u8), (ws, hs), interpolation=cv2.INTER_AREA)
+    sm = (sm_raw.astype(np.float32) / 255.0) if is_u8 else np.clip(sm_raw.astype(np.float32), 0.0, 1.0)
     vm_sm = (
         cv2.resize(valid_mask.astype(np.uint8), (ws, hs), interpolation=cv2.INTER_NEAREST) > 0
         if valid_mask is not None
@@ -254,8 +259,14 @@ def normalize_source_tho_illumination(
             "target_luma": float(target_luma),
             "coeffs": [math.log(max(float(target_luma), 1e-4)), 0.0, 0.0, 0.0, 0.0, 0.0],
         }
-        out = img_u8.copy()
-        return (out, info) if return_info else out
+        if out is not None:
+            for rs in range(0, h, 512):
+                re = min(h, rs + 512)
+                out[rs:re] = img_u8[rs:re]
+            res_out = out
+        else:
+            res_out = np.array(img_u8, copy=True)
+        return (res_out, info) if return_info else res_out
 
     # 1) Huber-IRLS 2D quadratic log-luminance surface fit
     yy, xx = np.meshgrid(np.linspace(-1.0, 1.0, hs), np.linspace(-1.0, 1.0, ws), indexing="ij")
@@ -296,8 +307,8 @@ def normalize_source_tho_illumination(
         wb_lum = max(0.05, float(0.299 * wb_c[0] + 0.587 * wb_c[1] + 0.114 * wb_c[2]))
         wb_gains = np.clip(wb_c / wb_lum, lo_wb, hi_wb).astype(np.float32)
 
-    # 3) Row-chunked streaming gain application (zero full-res intermediate copies)
-    out = np.empty((h, w, 3), dtype=(np.uint8 if is_u8 else np.float32))
+    # 3) Row-chunked streaming gain application (zero full-res float32 copies; supports memmap `out`)
+    dst = out if out is not None else np.empty((h, w, 3), dtype=(np.uint8 if is_u8 else np.float32))
     xs = np.linspace(-1.0, 1.0, w, dtype=np.float32)[None, :]
     ys_all = np.linspace(-1.0, 1.0, h, dtype=np.float32)
     c_f = coef.astype(np.float32)
@@ -317,11 +328,16 @@ def normalize_source_tho_illumination(
         )
         s_loc = np.clip(np.exp(log_blk), 0.15, 1.15)
         g_luma = np.clip(t_lum / s_loc, g_lo, g_hi)[..., None]
-        adj = np.clip(rgb_01[rs:re] * g_luma * wb_gains[None, None, :], 0.0, 1.0)
+        blk_01 = (
+            np.asarray(img_u8[rs:re], dtype=np.float32) / 255.0
+            if is_u8
+            else np.clip(np.asarray(img_u8[rs:re], dtype=np.float32), 0.0, 1.0)
+        )
+        adj = np.clip(blk_01 * g_luma * wb_gains[None, None, :], 0.0, 1.0)
         if is_u8:
-            out[rs:re] = np.clip(adj * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+            dst[rs:re] = np.clip(adj * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
         else:
-            out[rs:re] = adj.astype(np.float32)
+            dst[rs:re] = adj.astype(np.float32)
 
     info = {
         "valid_anchor": True,
@@ -331,7 +347,7 @@ def normalize_source_tho_illumination(
         "target_luma": t_lum,
         "coeffs": [float(x) for x in coef],
     }
-    return (out, info) if return_info else out
+    return (dst, info) if return_info else dst
 
 
 # =============================================================================
@@ -434,12 +450,17 @@ def od_equivariant_tta_predict(
     h_out = int(round(float(h_in) * float(scale)))
     w_out = int(round(float(w_in) * float(scale)))
 
-    # Symmetric padding to multiple of 4 BEFORE D4 guarantees exact 0.000-px symmetry (1x & 2.5x)
+    # Symmetric padding to multiple of 4 BEFORE D4 guarantees exact 0.000-px symmetry (1x & 2.5x).
+    # For fractional scales (e.g. 2.5x), top/left pad MUST be even so pt * 2.5 is an exact integer
+    # (odd pt=1 makes round(2.5)=2, shifting the entire 2.5x SR output by +0.500 px — OPUS-HIGH-04!).
     mult = 4
     ph = (mult - h_in % mult) % mult
     pw = (mult - w_in % mult) % mult
-    pt, pb = ph // 2, ph - ph // 2
-    pl, pr = pw // 2, pw - pw // 2
+    is_frac = abs(float(scale) - round(float(scale))) > 1e-3
+    pt = ((ph // 4) * 2) if is_frac else (ph // 2)
+    pb = ph - pt
+    pl = ((pw // 4) * 2) if is_frac else (pw // 2)
+    pr = pw - pl
     x_dev = x_in.to(device=dev, dtype=torch.float32)
     if ph > 0 or pw > 0:
         pad_mode = "reflect" if (max(pt, pb) < h_in and max(pl, pr) < w_in) else "replicate"
@@ -696,7 +717,21 @@ def compute_optical_trust_bundle(
     tho_od = -np.log10(np.clip(tho_lum / tho_bg, 0.02, 1.0))
 
     he_lum_out = (0.299 * he_01[..., 0] + 0.587 * he_01[..., 1] + 0.114 * he_01[..., 2]).astype(np.float32)
-    he_od_out = -np.log10(np.clip(he_01, 1.0 / 255.0, 1.0))
+    # Anchor H&E Beer-Lambert OD to local glass I0 (CTU_P gray glass ~0.62/0.71, OPUS-CRIT-03 / OPUS-HIGH-04)
+    m_glass_clean_in = m_glass_in & (~wsi_border_in) & (~art_mask_in)
+    m_glass_out = _warp_2d_exact_3x3(m_glass_clean_in, (h_out, w_out), is_mask=True)
+    if int(m_glass_out.sum()) > 128:
+        i0_he = np.clip(np.median(he_01[m_glass_out], axis=0), 0.45, 0.98).astype(np.float32)
+    else:
+        i0_he = (
+            np.array([0.617, 0.629, 0.623], dtype=np.float32)
+            if str(mag).upper() == "4X"
+            else np.array([0.706, 0.718, 0.706], dtype=np.float32)
+        )
+    he_od_out = np.maximum(
+        -np.log10(np.clip(he_01 / i0_he[None, None, :], 1.0 / 255.0, 1.0)),
+        0.0,
+    ).astype(np.float32)
     he_he_proj = np.tensordot(he_od_out, CTUP_HE_BASIS_INV[:2], axes=([-1], [1]))  # (H, W, 2)
     he_total_stain = np.maximum(he_he_proj[..., 0], 0.0) + np.maximum(he_he_proj[..., 1], 0.0)
     off_cone_od_out = np.abs(np.tensordot(he_od_out, CTUP_HE_BASIS_INV[2], axes=([-1], [0]))).astype(np.float32)

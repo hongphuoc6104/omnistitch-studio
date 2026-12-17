@@ -24,6 +24,7 @@ from tools.vs_methods.he_cut.distill_realtime import (  # noqa: E402
     MicroHEWebGPU,
     RealtimeDistillTrainer,
     RepAttoHE,
+    _glass_matched_dust_lock,
     build_argparser as build_distill_argparser,
     export_student_onnx,
     load_student,
@@ -37,7 +38,9 @@ from tools.vs_methods.he_cut.sota_plugins import (  # noqa: E402
     BoundedBeerLambertResidualHead,
     HaarWaveletHFDiscriminator,
     R3GANProjLoss,
+    TissueFoldSaturationCapLoss,
     TissueStratifiedPatchSWDLoss,
+    cross_frc_band_cap_loss,
     ensure_spectral_norm_initialized,
     lr_cosine_with_floor,
     r3gan_gamma_schedule,
@@ -45,10 +48,18 @@ from tools.vs_methods.he_cut.sota_plugins import (  # noqa: E402
     rpgan_g_loss,
     stratified_focus_quantile_gate,
     tissue_masked_laplacian_var,
+    zero_centered_gp,
+)
+from tools.vs_methods.he_cut.sr_net import build_sr_generator  # noqa: E402
+from tools.vs_methods.he_cut.sr_train_stage2_v3 import (  # noqa: E402
+    SRStage2V3Trainer,
+    build_argparser as build_sr_v3_argparser,
 )
 from tools.vs_methods.he_cut.train_sota_v5 import (  # noqa: E402
     SotaV5Trainer,
+    _compute_he_tissue_glass_masks,
     build_argparser as build_v5_argparser,
+    compute_he_bank_focus_weights,
 )
 
 
@@ -593,9 +604,402 @@ class TestRealtimeStudentsAndDistill(unittest.TestCase):
                 self.assertGreaterEqual(float(y.min().item()), -1.0)
                 self.assertLessEqual(float(y.max().item()), 1.0)
 
-                # Standalone export_student_onnx call also succeeds/falls back cleanly
+            # Standalone export_student_onnx call also succeeds/falls back cleanly
                 st = export_student_onnx(stu_loaded, run_dir / "standalone.onnx", input_hw=(64, 64))
                 self.assertIn("onnx_exported", st)
+
+    def test_wave5_fold_saturation_cap_and_cross_frc_band_cap_losses(self) -> None:
+        torch.manual_seed(77)
+        # 1) TissueFoldSaturationCapLoss: 0 grad on glass & normal tissue, positive on dark fold
+        fold_crit = TissueFoldSaturationCapLoss(min_od_cap=1.28, quantile=0.99)
+        h, w = 80, 80
+        m_tis = torch.zeros(1, 1, h, w)
+        m_tis[:, :, :, 32:] = 1.0
+        m_glass = 1.0 - m_tis
+
+        real_he = torch.full((1, 3, h, w), 0.40)  # ~0.70 gray glass
+        real_he[:, 0, :, 32:] = 0.55              # normal eosin stroma
+        real_he[:, 1, :, 32:] = 0.15
+        real_he[:, 2, :, 32:] = 0.45
+
+        fake_normal = real_he.clone().requires_grad_(True)
+        loss_norm, logs_norm = fold_crit(fake_normal, real_he, m_tis, m_glass, m_tis, m_glass)
+        loss_norm.backward()
+        self.assertEqual(float(loss_norm.item()), 0.0)
+        self.assertEqual(float(fake_normal.grad.abs().max().item()), 0.0)
+        self.assertGreaterEqual(logs_norm["fold_tau"], 1.28)
+
+        # Crushed dark purple tissue fold inside tissue (RGB ~ [0.03, 0.02, 0.04] -> ||OD||_2 > 2.2)
+        fake_crush = real_he.clone()
+        fake_crush[:, :, 20:60, 44:72] = -0.95
+        fake_crush = fake_crush.detach().requires_grad_(True)
+        with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+            loss_crush, logs_crush = fold_crit(fake_crush, real_he, m_tis, m_glass, m_tis, m_glass)
+        loss_crush.backward()
+        self.assertTrue(torch.isfinite(loss_crush).item())
+        self.assertGreater(float(loss_crush.item()), 0.05)
+        self.assertGreater(logs_crush["fold_excess_frac"], 0.10)
+        self.assertEqual(float(fake_crush.grad[:, :, :, :32].abs().max().item()), 0.0)
+        self.assertGreater(float(fake_crush.grad[:, :, 20:60, 44:72].abs().max().item()), 0.0)
+
+        # 2) cross_frc_band_cap_loss: 0 when matching ref, positive on incoherent HF noise
+        ref_he = torch.from_numpy(_make_synthetic_he_patch(size=96, border=False, seed=9)).permute(
+            2, 0, 1
+        ).unsqueeze(0).float() / 127.5 - 1.0
+        mt_full = torch.ones(1, 1, 96, 96)
+        l_same = cross_frc_band_cap_loss(ref_he.clone().requires_grad_(True), ref_he, mt_full)
+        self.assertEqual(float(l_same.item()), 0.0)
+
+        # Inject high-frequency alternating checkerboard hallucination into [0.22, 0.45] cyc/px
+        yy, xx = torch.meshgrid(torch.arange(96), torch.arange(96), indexing="ij")
+        hf_grid = (((yy // 2 + xx // 2) % 2).float() * 2.0 - 1.0).view(1, 1, 96, 96)
+        pred_halluc = (ref_he + 0.35 * hf_grid).clamp(-1.0, 1.0).detach().requires_grad_(True)
+        with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+            l_hal = cross_frc_band_cap_loss(pred_halluc, ref_he, mt_full, f_lo=0.22, f_hi=0.45, delta_band=0.12)
+        l_hal.backward()
+        self.assertTrue(torch.isfinite(l_hal).item())
+        self.assertGreater(float(l_hal.item()), 0.01)
+        self.assertGreater(float(pred_halluc.grad.abs().sum().item()), 0.0)
+
+        # Empty glass returns 0.0 cleanly
+        l_empty = cross_frc_band_cap_loss(pred_halluc.detach(), ref_he, torch.zeros_like(mt_full))
+        self.assertEqual(float(l_empty.item()), 0.0)
+
+    def test_sr_train_stage2_v3_smoke_trunk_lock_auto_damp_and_resume(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test_sr_v3_") as tmp:
+            root = Path(tmp)
+            sr_bank = root / "sr_bank"
+            real_bank = root / "real_10x"
+            run_dir = root / "run_sr_v3"
+            sr_bank.mkdir(parents=True)
+            real_bank.mkdir(parents=True)
+
+            # Create tiny isotopic SR bank (32x32 4X -> 80x80 10X) + Real 10X H&E bank
+            n_tr, n_va = 4, 2
+            tr_x4 = np.stack([_make_synthetic_tho_patch(size=32, seed=10 + i) for i in range(n_tr)])
+            tr_y10 = np.stack([_make_synthetic_he_patch(size=80, border=(i == 0), seed=20 + i) for i in range(n_tr)])
+            tr_mt = np.full((n_tr, 80, 80), 255, dtype=np.uint8)
+            tr_mt[:, :, :24] = 0
+            tr_mg = 255 - tr_mt
+            np.save(str(sr_bank / "train_sr_x4x.npy"), tr_x4)
+            np.save(str(sr_bank / "train_sr_y10x_he.npy"), tr_y10)
+            np.save(str(sr_bank / "train_sr_m_tissue.npy"), tr_mt)
+            np.save(str(sr_bank / "train_sr_m_glass.npy"), tr_mg)
+
+            va_x4 = np.stack([_make_synthetic_tho_patch(size=32, seed=30 + i) for i in range(n_va)])
+            va_y10 = np.stack([_make_synthetic_he_patch(size=80, border=False, seed=40 + i) for i in range(n_va)])
+            va_mt = np.full((n_va, 80, 80), 255, dtype=np.uint8)
+            va_mg = np.zeros((n_va, 80, 80), dtype=np.uint8)
+            va_mg[:, :10, :] = 255
+            va_mt[:, :10, :] = 0
+            np.save(str(sr_bank / "val_sr_x4x.npy"), va_x4)
+            np.save(str(sr_bank / "val_sr_y10x_he.npy"), va_y10)
+            np.save(str(sr_bank / "val_sr_m_tissue.npy"), va_mt)
+            np.save(str(sr_bank / "val_sr_m_glass.npy"), va_mg)
+
+            np.save(str(real_bank / "train_he.npy"), tr_y10)
+
+            # Create a Stage-1 ConvNeXtLIIFSR25xGenerator checkpoint with frozen_4x_base attached
+            stage1_g = build_sr_generator("convnext_liif_25x", ngf=16, n_blocks=2, scale=2.5, use_base_head=True)
+            base_4x = ResnetGenerator(ngf=8, n_blocks=2, antialias=True)
+            stage1_g.attach_frozen_4x_base(base_4x)
+            init_sr_ckpt = root / "stage1_sr_best.pth"
+            torch.save({"it": 5000, "G_ema": stage1_g.state_dict()}, init_sr_ckpt)
+            init_trunk_w = stage1_g.stem.proj.weight.detach().clone()
+            init_head_w = stage1_g.sr_head.out_conv.weight.detach().clone()
+
+            ap = build_sr_v3_argparser()
+            args = ap.parse_args(
+                [
+                    "--sr-arch", "convnext_liif_25x",
+                    "--init-sr-ckpt", str(init_sr_ckpt),
+                    "--bank-dir", str(sr_bank),
+                    "--real-10x-bank-dir", str(real_bank),
+                    "--run-dir", str(run_dir),
+                    "--iters", "3",
+                    "--batch", "2",
+                    "--workers", "0",
+                    "--ngf", "16",
+                    "--n-blocks", "2",
+                    "--ndf", "16",
+                    "--d-type", "both",
+                    "--proj-backbone", "tiny",
+                    "--proj-head-ch", "16",
+                    "--proj-input-size", "48",
+                    "--proj-dual-scale", "1",
+                    "--proj-shift-jitter", "3",
+                    "--d-wavelet", "1",
+                    "--d-burnin-iters", "1",
+                    "--freeze-trunk-iters", "2",
+                    "--trunk-lr-mult", "0.10",
+                    "--adv-ramp-start", "1",
+                    "--adv-ramp-end", "2",
+                    "--r3-reg-every", "1",
+                    "--lambda-dists", "0.0",
+                    "--lambda-swd", "0.80",
+                    "--swd-proj", "32",
+                    "--swd-quantiles", "32",
+                    "--lambda-frc-cap", "0.30",
+                    "--lambda-chromatin", "0.18",
+                    "--lambda-fold-cap", "0.15",
+                    "--focus-gate-drop-pct", "0.0",
+                    "--log-every", "1",
+                    "--panel-every", "3",
+                    "--eval-every", "3",
+                    "--save-every", "3",
+                    "--amp", "0",
+                ]
+            )
+            trainer = SRStage2V3Trainer(args)
+
+            # Verify trunk_lr_mult=0.10 was applied to convnext_liif_25x!
+            trunk_pgs = [pg for pg in trainer.opt_g.param_groups if pg.get("group_name") == "sr_trunk"]
+            self.assertEqual(len(trunk_pgs), 1)
+            self.assertAlmostEqual(trunk_pgs[0]["lr_mult"], 0.10, places=6)
+
+            # Step 0 (D burn-in): G_ema stays bit-identical to Stage-1 checkpoint!
+            sample_batch = {
+                "x4": torch.randn(2, 3, 32, 32).clamp(-1.0, 1.0),
+                "y10": torch.randn(2, 3, 80, 80).clamp(-1.0, 1.0),
+                "m_tissue": torch.ones(2, 1, 80, 80),
+                "m_glass": torch.zeros(2, 1, 80, 80),
+            }
+            v0 = trainer.step(sample_batch, real_10x_he=sample_batch["y10"])
+            self.assertEqual(v0["burnin"], 1.0)
+            self.assertEqual(
+                float((trainer.G_ema.stem.proj.weight.detach() - init_trunk_w).abs().max().item()),
+                0.0,
+            )
+
+            # Step 1 (it=1 < freeze_trunk_iters=2): trunk stays frozen while sr_head updates!
+            v1 = trainer.step(sample_batch, real_10x_he=sample_batch["y10"])
+            self.assertEqual(v1["burnin"], 0.0)
+            self.assertEqual(
+                float((trainer.G.stem.proj.weight.detach() - init_trunk_w).abs().max().item()),
+                0.0,
+            )
+            self.assertGreater(
+                float((trainer.G.sr_head.out_conv.weight.detach() - init_head_w).abs().max().item()),
+                0.0,
+            )
+
+            # Finish step 2 via fit() -> tests trunk unlock, Pareto eval (Cross-FRC + Morph), save
+            trainer.fit()
+            self.assertEqual(trainer.it, 3)
+            self.assertTrue((run_dir / "last.pth").is_file())
+            self.assertTrue((run_dir / "eval.jsonl").is_file())
+            self.assertTrue((run_dir / "panels" / "iter_000003.png").is_file())
+            eval_rec = json.loads((run_dir / "eval.jsonl").read_text(encoding="utf-8").strip().splitlines()[-1])
+            self.assertIn("val_frc_sr_band_auc", eval_rec)
+            self.assertIn("val_frc_hf_halluc_excess", eval_rec)
+            self.assertIn("val_nuclear_dice_tol2", eval_rec)
+
+            # Verify Auto-Damp adjusts weights and persists across save/resume
+            prev_adv = trainer.eff_lambda_adv
+            prev_opt = trainer.eff_lambda_opt
+            trainer.trigger_auto_damp("unit_test_breach")
+            self.assertLess(trainer.eff_lambda_adv, prev_adv)
+            self.assertGreater(trainer.eff_lambda_opt, prev_opt)
+            self.assertLessEqual(trainer.eff_frc_delta_band, 0.06)
+            trainer.save()
+
+            trainer2 = SRStage2V3Trainer(args)
+            resumed = trainer2.try_resume()
+            self.assertTrue(resumed)
+            self.assertEqual(trainer2.it, 3)
+            self.assertEqual(trainer2.auto_damp_count, 1)
+            self.assertAlmostEqual(trainer2.eff_lambda_adv, trainer.eff_lambda_adv, places=6)
+
+    def test_wave2_and_opus1_math_audit_fixes_gp_swd_chromatin_and_he_mask(self) -> None:
+        torch.manual_seed(101)
+
+        # 1) CRIT-W2-02 / OPUS-CRIT-01: zero_centered_gp has ZERO 64x dilution on K=8 independent heads
+        #    and ZERO 2x / cancellation bug on shared-input multi-scale PatchGAN!
+        k_heads = 8
+        in_feats = [torch.randn(2, 8, 6, 6, requires_grad=True) for _ in range(k_heads)]
+        heads = [nn.Conv2d(8, 1, 3, padding=1) for _ in range(k_heads)]
+        outs = [h(f) for h, f in zip(heads, in_feats)]
+        gp_joint = zero_centered_gp(outs, in_feats)
+        gp_indiv = torch.stack(
+            [zero_centered_gp([outs[i]], [in_feats[i]]) for i in range(k_heads)]
+        ).mean()
+        self.assertAlmostEqual(float(gp_joint.item()), float(gp_indiv.item()), places=5)
+
+        x_shared = torch.randn(2, 3, 16, 16, requires_grad=True)
+        c_scale = nn.Conv2d(3, 1, 3, padding=1)
+        o_pos = c_scale(x_shared)
+        o_neg = -o_pos
+        gp_single = zero_centered_gp([o_pos], [x_shared])
+        gp_cancel = zero_centered_gp([o_pos, o_neg], [x_shared])
+        self.assertGreater(float(gp_single.item()), 1e-4)
+        self.assertAlmostEqual(float(gp_cancel.item()), float(gp_single.item()), places=5)
+
+        # 2) MED-W2-01: TissueStratifiedPatchSWDLoss distributes gradient to >95% of tokens when N > Q
+        swd = TissueStratifiedPatchSWDLoss(num_projections=32, num_quantiles=32, tissue_thresh=0.35)
+        f_tok = torch.randn(2, 16, 16, 16, requires_grad=True)  # 512 tokens > 32 quantiles
+        r_tok = torch.randn(2, 16, 16, 16) + 1.0
+        m_all = torch.ones(2, 1, 16, 16)
+        l_swd = swd([f_tok], [r_tok], fake_tissue_mask=m_all, real_tissue_mask=m_all, tap_indices=(-1,))
+        l_swd.backward()
+        tok_grad_norm = f_tok.grad.abs().sum(dim=1)  # (2, 16, 16)
+        nonzero_frac = float((tok_grad_norm > 0).float().mean().item())
+        self.assertGreater(nonzero_frac, 0.95)
+
+        # 3) OPUS-CRIT-02: Masked autograd.grad surrogate enforces 0.000000 glass grad even through global attention
+        attn = nn.MultiheadAttention(embed_dim=16, num_heads=2, batch_first=True)
+        proj_in = nn.Conv2d(3, 16, kernel_size=4, stride=4)
+        fake_img = torch.randn(1, 3, 32, 32, requires_grad=True)
+        m_tis = torch.zeros(1, 1, 32, 32)
+        m_tis[:, :, :, 16:] = 1.0
+        toks = proj_in(fake_img).flatten(2).transpose(1, 2)  # (1, 64, 16)
+        mixed, _ = attn(toks, toks, toks, need_weights=False)
+        feat_4d = mixed.transpose(1, 2).reshape(1, 16, 8, 8)
+        l_swd_vit = swd(
+            [feat_4d],
+            [torch.randn(1, 16, 8, 8) + 1.0],
+            fake_tissue_mask=m_tis,
+            real_tissue_mask=m_tis,
+            tap_indices=(-1,),
+        )
+        g_raw = torch.autograd.grad(l_swd_vit, fake_img, retain_graph=True)[0]
+        self.assertGreater(float(g_raw[:, :, :, :16].abs().max().item()), 0.0)
+        surrogate = (fake_img * (g_raw.detach() * m_tis)).sum()
+        surrogate.backward()
+        self.assertEqual(float(fake_img.grad[:, :, :, :16].abs().max().item()), 0.0)
+        self.assertGreater(float(fake_img.grad[:, :, :, 16:].abs().max().item()), 0.0)
+
+        # 4) HIGH-W2-02 + OPUS-CRIT-03: mag-specific I0 fallback, smooth shifted-OD ink/glare immunity,
+        #    distributed band-mean gap_h gradients, and H&E-aware chromatic mask on pale pink stroma!
+        c4 = BeerLambertChromatinContrastLoss(mag="4X", deadzone=0.05)
+        c10 = BeerLambertChromatinContrastLoss(mag="10X", deadzone=0.05)
+        self.assertAlmostEqual(float(c4.i0_fallback[0, 0, 0, 0].item()), 0.617, places=3)
+        self.assertAlmostEqual(float(c10.i0_fallback[0, 0, 0, 0].item()), 0.706, places=3)
+        f4 = TissueFoldSaturationCapLoss(mag="4X")
+        self.assertAlmostEqual(float(f4.i0_fallback[0, 0, 0, 0].item()), 0.617, places=3)
+
+        sharp_u8 = _make_synthetic_he_patch(size=96, border=False, blur_sigma=0.0, seed=11)
+        t_real = torch.from_numpy(sharp_u8).permute(2, 0, 1).unsqueeze(0).float() / 127.5 - 1.0
+        t_anom = t_real.clone()
+        # Inject 4x4 pitch-black ink speck (I=0.015 -> -0.97) & 4x4 chromatic Mie bubble glare (G=0.85 -> +0.70)
+        t_anom[:, :, 40:44, 40:44] = -0.97
+        t_anom[:, 0, 56:60, 56:60] = 0.24
+        t_anom[:, 1, 56:60, 56:60] = 0.70
+        t_anom[:, 2, 56:60, 56:60] = 0.16
+        t_anom = t_anom.detach().requires_grad_(True)
+        mt_full = torch.ones(1, 1, 96, 96)
+        mg_zero = torch.zeros(1, 1, 96, 96)
+        loss_anom, logs_anom = c10(t_anom, t_real, mt_full, mg_zero, mt_full, mg_zero)
+        loss_anom.backward()
+        self.assertTrue(torch.isfinite(loss_anom).item())
+        self.assertLess(logs_anom["chrom_lap_ratio"], 1.30)  # no 5.15x ink-speck explosion!
+        self.assertEqual(float(t_anom.grad[:, :, 40:44, 40:44].abs().max().item()), 0.0)
+        self.assertEqual(float(t_anom.grad[:, :, 56:60, 56:60].abs().max().item()), 0.0)
+
+        # Band-mean gap_h spreads non-zero grad across >> 10 tissue pixels (no 4-pixel quantile spike)
+        blur_u8 = _make_synthetic_he_patch(size=96, border=False, blur_sigma=2.2, seed=11)
+        t_blur = (torch.from_numpy(blur_u8).permute(2, 0, 1).unsqueeze(0).float() / 127.5 - 1.0).requires_grad_(True)
+        loss_b, _ = c10(t_blur, t_real, mt_full, mg_zero, mt_full, mg_zero)
+        loss_b.backward()
+        nz_px = int((t_blur.grad.abs().sum(dim=1) > 0).sum().item())
+        self.assertGreater(nz_px, 500)
+
+        # H&E-aware mask separates pale pink Eosin stroma [0.76, 0.69, 0.75] from clean gray glass [0.70, 0.71, 0.70]
+        he_probe = torch.zeros(1, 3, 64, 64)
+        he_probe[:, 0, :, :32] = 0.70
+        he_probe[:, 1, :, :32] = 0.71
+        he_probe[:, 2, :, :32] = 0.70
+        he_probe[:, 0, :, 32:] = 0.76
+        he_probe[:, 1, :, 32:] = 0.69
+        he_probe[:, 2, :, 32:] = 0.75
+        mg_he, mt_he = _compute_he_tissue_glass_masks(he_probe)
+        self.assertGreater(float(mg_he[:, :, 8:56, 4:24].mean().item()), 0.90)
+        self.assertGreater(float(mt_he[:, :, 8:56, 40:60].mean().item()), 0.90)
+
+    def test_wave2_and_opus1_trainer_decoupled_gp_resume_and_distill_dynamic_trace(self) -> None:
+        torch.manual_seed(131)
+
+        # 1) HIGH-W2-06 + OPUS-HIGH-03: Dynamic %8 != 0 TorchScript trace works bit-identically on 540p-class shapes!
+        for cls in (RepAttoHE, MicroHEWebGPU):
+            fused = cls().eval().deploy_fuse()
+            with torch.no_grad():
+                traced = torch.jit.trace(fused, torch.randn(1, 3, 64, 64), check_trace=False)
+                for hw in ((64, 64), (68, 72), (132, 160)):
+                    x_dyn = torch.randn(1, 3, *hw)
+                    y_tr = traced(x_dyn)
+                    y_eg = fused(x_dyn)
+                    self.assertEqual(tuple(y_tr.shape), (1, 3, *hw))
+                    self.assertLess(float((y_tr - y_eg).abs().max().item()), 1e-5)
+
+        # 2) OPUS-HIGH-03: Glass-matched Guard v2 resists chroma=0.09 tint & avoids 36/255 bright/purple halo
+        h, w = 128, 128
+        yy, xx = np.ogrid[:h, :w]
+        in_tinted = np.zeros((h, w, 3), dtype=np.float32)
+        in_tinted[..., 0] = 0.85
+        in_tinted[..., 1] = 0.76  # chroma = 0.09 >= 0.08!
+        in_tinted[..., 2] = 0.85
+        dust = ((yy - 40) ** 2 + (xx - 40) ** 2) <= 16
+        in_tinted[dust] = np.array([0.10, 0.09, 0.10], dtype=np.float32)
+        out_he = np.full((h, w, 3), 0.71, dtype=np.float32)
+        out_he[dust] = np.array([0.45, 0.20, 0.65], dtype=np.float32)  # hallucinated purple dust
+        locked = _glass_matched_dust_lock(in_tinted, out_he, max_dust_area=400)
+        # Dust speck was neutralized back toward dark neutral gray (not blind at chroma=0.09!)
+        self.assertLess(float(locked[dust].mean()), 0.25)
+        # Halo ring around dust stays cleanly matched to neutral 0.71 glass (no 0.14 bright/purple patch!)
+        ring = (((yy - 40) ** 2 + (xx - 40) ** 2) <= 49) & (~dust)
+        halo_err = float(np.abs(locked[ring] - 0.71).max())
+        self.assertLess(halo_err, 0.03)
+
+        # 3) HIGH-W2-03 + MED-W2-03 + OPUS-HIGH-02: Decoupled opt_d_reg, warm_started resume, patient_hash floor
+        with tempfile.TemporaryDirectory(prefix="test_w2_sota_") as tmp:
+            root = Path(tmp)
+            bank_dir = root / "bank_4x"
+            run_dir = root / "run_v5"
+            _create_synthetic_bank(bank_dir, n_train=10, n_val=4, size=96)
+            # Save patient_hashes where pat_blur has 4 blurry crops -> must rescue >= 50% (2 crops)!
+            he_arr = np.load(str(bank_dir / "train_he.npy"))
+            for i in range(4):
+                he_arr[i] = cv2.GaussianBlur(he_arr[i], (0, 0), sigmaX=4.0)
+            np.save(str(bank_dir / "train_he.npy"), he_arr)
+            pids = np.array(["pat_blur"] * 4 + ["pat_sharp"] * 6)
+            np.save(str(bank_dir / "train_he_patient_hash.npy"), pids)
+            fw, qc = compute_he_bank_focus_weights(bank_dir, "train", "4X", drop_pct=30.0)
+            self.assertGreaterEqual(int((fw[:4] > 0).sum()), 2)
+            self.assertGreaterEqual(int(qc["qc_patient_floor_rescued"]), 1)
+
+            # Warm-start SotaV5Trainer, step twice (decoupled opt_d_reg!), save, resume WITHOUT --init-ckpt
+            init_g = ResnetGenerator(ngf=16, n_blocks=9, antialias=True)
+            init_ckpt = root / "init_g.pth"
+            torch.save({"it": 5000, "G_ema": init_g.state_dict(), "args": {"ngf": 16, "antialias": 1}}, init_ckpt)
+            ap = build_v5_argparser()
+            base_cli = [
+                "--mag", "4X", "--bank-dir", str(bank_dir), "--run-dir", str(run_dir),
+                "--iters", "4", "--batch", "2", "--crop", "64", "--ngf", "16", "--ndf", "16",
+                "--d-type", "both", "--proj-backbone", "tiny", "--proj-head-ch", "16", "--proj-input-size", "48",
+                "--num-patches", "16", "--r3-reg-every", "2", "--d-burnin-iters", "0", "--amp", "0", "--workers", "0",
+            ]
+            t1 = SotaV5Trainer(ap.parse_args(base_cli + ["--init-ckpt", str(init_ckpt)]))
+            self.assertTrue(t1._warm_started)
+            self.assertIsNot(t1.opt_d, t1.opt_d_reg)
+            xa = torch.randn(2, 3, 64, 64).clamp(-1.0, 1.0)
+            xb = torch.randn(2, 3, 64, 64).clamp(-1.0, 1.0)
+            t1.step(xa, xb)  # it=0 -> GP triggers on opt_d_reg!
+            t1.step(xa, xb)  # it=1 -> non-GP step on opt_d only
+            self.assertGreater(len(t1.opt_d_reg.state), 0)
+            self.assertGreater(len(t1.opt_d.state), 0)
+            self.assertAlmostEqual(
+                t1.opt_d_reg.param_groups[0]["lr"],
+                t1.opt_d.param_groups[0]["lr"] * (2.0 / 3.0),
+                places=10,
+            )
+            t1.save()
+
+            # Re-instantiate WITHOUT --init-ckpt -> try_resume() MUST restore _warm_started=True!
+            t2 = SotaV5Trainer(ap.parse_args(base_cli))
+            self.assertFalse(t2._warm_started)
+            t2.try_resume()
+            self.assertEqual(t2.it, 2)
+            self.assertTrue(t2._warm_started)
+            self.assertGreater(len(t2.opt_d_reg.state), 0)
 
 
 if __name__ == "__main__":

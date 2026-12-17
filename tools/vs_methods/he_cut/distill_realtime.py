@@ -378,11 +378,17 @@ class _BaseEdgeStudent(nn.Module):
         nn.init.zeros_(self.out_conv.bias)
 
     def forward_with_feat(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Run student returning ``(rgb_m11, feat_1_4)``; zero-pads only if H/W not % 8."""
-        h_in, w_in = int(x.shape[-2]), int(x.shape[-1])
-        ph = (8 - h_in % 8) % 8
-        pw = (8 - w_in % 8) % 8
-        inp = F.pad(x, (0, pw, 0, ph), mode="constant", value=0.0) if (ph or pw) else x
+        """Run student returning ``(rgb_m11, feat_1_4)`` with trace-safe dynamic mod-8 constant padding.
+
+        Avoids Python ``int()`` casts and ``if ph or pw:`` branches so TorchScript / ONNX dynamic
+        exports traced on mod-8 inputs (e.g. ``1080x1920``) execute identically on arbitrary
+        non-mod-8 frames (e.g. ``540x960``, ``768x1366``) with zero ``ReflectPad`` nodes.
+        """
+        h_in = x.shape[-2]
+        w_in = x.shape[-1]
+        ph = (8 - (h_in % 8)) % 8
+        pw = (8 - (w_in % 8)) % 8
+        inp = F.pad(x, [0, pw, 0, ph], mode="constant", value=0.0)
 
         s1 = self.act1(self.stem1(inp))
         s2 = self.act2(self.stem2(s1))
@@ -395,8 +401,7 @@ class _BaseEdgeStudent(nn.Module):
         # FP32 output activation (CASE-035 safe); 2*sigmoid(2*y) - 1 == tanh(y) in WebGPU Tier-1 ops
         raw_out = self.ps_out(self.out_conv(u2)).float()
         rgb_m11 = (2.0 * torch.sigmoid(2.0 * raw_out) - 1.0).clamp(-1.0, 1.0)
-        if ph or pw:
-            rgb_m11 = rgb_m11[..., :h_in, :w_in]
+        rgb_m11 = rgb_m11[:, :, :h_in, :w_in]
         return rgb_m11, u4
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -640,7 +645,8 @@ def temporal_equivariance_3x3_loss(
         x01 = (x_tho_m11.detach().float().clamp(-1.0, 1.0) + 1.0) * 0.5
         log_g = (torch.rand((b, 1, 1, 1), device=dev) * 2.0 - 1.0) * float(max_log_gain)
         x_photo = (x01 * torch.exp(log_g)).clamp(0.0, 1.0)
-        x_warp01, valid = warp_tensor_3x3(x_photo, H, padding_mode="border")
+        x_warp01, valid = warp_tensor_3x3(x_photo, H, padding_mode="border", mode="bicubic")
+        x_warp01 = x_warp01.clamp(0.0, 1.0)
         if float(noise_std) > 0.0:
             sig = torch.rand((b, 1, 1, 1), device=dev) * float(noise_std)
             x_warp01 = (x_warp01 + torch.randn_like(x_warp01) * sig).clamp(0.0, 1.0)
@@ -653,12 +659,19 @@ def temporal_equivariance_3x3_loss(
         pred_next_m11 = student(x_next_m11)
 
     with torch.amp.autocast(device_type=dev_type, enabled=False):
-        pred_curr_warped, _ = warp_tensor_3x3(pred_curr_m11.detach().float(), H, padding_mode="border")
+        pred_curr_warped, _ = warp_tensor_3x3(
+            pred_curr_m11.detach().float(), H, padding_mode="border", mode="bicubic"
+        )
+        pred_curr_warped = pred_curr_warped.clamp(-1.0, 1.0)
         denom = (valid.sum() * float(pred_next_m11.shape[1])).clamp_min(1.0)
         l_pix = ((pred_next_m11.float() - pred_curr_warped).abs() * valid).sum() / denom
-        lap_next = _laplacian_3x3(pred_next_m11.float())
-        lap_curr_w, _ = warp_tensor_3x3(_laplacian_3x3(pred_curr_m11.detach().float()), H, padding_mode="border")
-        l_lap = ((lap_next - lap_curr_w).abs() * valid).sum() / denom
+        # Mid-frequency chromatin band Laplacian (2x box pool) where bicubic preserves >90% MTF
+        # eliminating the 66.5% high-frequency bilinear blur bias (HIGH-W2-06 & OPUS-MED-06).
+        pred_next_mid = F.avg_pool2d(pred_next_m11.float(), kernel_size=2, stride=2)
+        pred_curr_mid = F.avg_pool2d(pred_curr_warped, kernel_size=2, stride=2)
+        valid_mid = (F.avg_pool2d(valid, kernel_size=2, stride=2) >= 0.99).float()
+        denom_mid = (valid_mid.sum() * float(pred_next_m11.shape[1])).clamp_min(1.0)
+        l_lap = ((_laplacian_3x3(pred_next_mid) - _laplacian_3x3(pred_curr_mid)).abs() * valid_mid).sum() / denom_mid
         return l_pix + 0.5 * l_lap
 
 
@@ -857,6 +870,48 @@ def export_student_onnx(
     return status
 
 
+def _glass_matched_dust_lock(
+    in_01: np.ndarray,
+    out_01: np.ndarray,
+    *,
+    max_dust_area: int,
+    enable_scratch: bool = True,
+    enable_bubble: bool = True,
+) -> np.ndarray:
+    """Apply Guard v2 dust/scratch/bubble lock after Beer-Lambert glass exposure/chroma alignment.
+
+    Neutralizes ``ThoDistillDataset`` photometric ``gain/offs`` jitter (and dark vignette corners)
+    onto the Teacher's local H&E glass background before running ``apply_isolated_micro_dust_lock``:
+    eliminates the bright/purple halo patch artifact (``max_err=36/255``) AND prevents chroma
+    blindness when source glass tint exceeds ``0.08`` (OPUS-HIGH-03).
+    """
+    lum_in = 0.299 * in_01[..., 0] + 0.587 * in_01[..., 1] + 0.114 * in_01[..., 2]
+    lum_out = 0.299 * out_01[..., 0] + 0.587 * out_01[..., 1] + 0.114 * out_01[..., 2]
+    chroma_out = out_01.max(axis=-1) - out_01.min(axis=-1)
+
+    q70 = float(np.percentile(lum_in, 70))
+    glass_cand = (lum_in >= q70) & (lum_out >= 0.45) & (chroma_out < 0.08)
+    if int(glass_cand.sum()) < 64:
+        glass_cand = lum_in >= float(np.percentile(lum_in, 80))
+
+    bg_in = np.median(in_01[glass_cand], axis=0).astype(np.float32)
+    bg_out = np.median(out_01[glass_cand], axis=0).astype(np.float32)
+    # Keep neutral target glass ratio if out_01 glass estimate looks chromatically stained
+    if float(bg_out.max() - bg_out.min()) > 0.07:
+        bg_l = float(0.299 * bg_out[0] + 0.587 * bg_out[1] + 0.114 * bg_out[2])
+        bg_out = np.full(3, max(0.50, min(0.95, bg_l)), dtype=np.float32)
+
+    scale_rgb = np.clip(bg_out / np.maximum(bg_in, 0.20), 0.55, 1.85).astype(np.float32)
+    in_matched = np.clip(in_01 * scale_rgb[None, None, :], 0.0, 1.0).astype(np.float32)
+    return apply_isolated_micro_dust_lock(
+        in_matched,
+        out_01,
+        max_dust_area=max_dust_area,
+        enable_scratch=enable_scratch,
+        enable_bubble=enable_bubble,
+    )
+
+
 # =============================================================================
 # 6. Online Distillation Trainer
 # =============================================================================
@@ -942,7 +997,7 @@ class RealtimeDistillTrainer:
 
             def _lock_one(pair: Tuple[np.ndarray, np.ndarray]) -> np.ndarray:
                 in_01, out_01 = pair
-                return apply_isolated_micro_dust_lock(
+                return _glass_matched_dust_lock(
                     in_01,
                     out_01,
                     max_dust_area=self.dust_lock_area,
@@ -1009,7 +1064,10 @@ class RealtimeDistillTrainer:
         self.opt.zero_grad(set_to_none=True)
         self.scaler.scale(loss).backward()
         self.scaler.unscale_(self.opt)
-        torch.nn.utils.clip_grad_norm_(self.student.parameters(), max_norm=5.0)
+        clip_params = list(self.student.parameters())
+        if self.feat_proj is not None:
+            clip_params.extend(self.feat_proj.parameters())
+        torch.nn.utils.clip_grad_norm_(clip_params, max_norm=5.0)
         self.scaler.step(self.opt)
         self.scaler.update()
 
@@ -1069,7 +1127,7 @@ class RealtimeDistillTrainer:
         return res
 
     def save(self, *, is_best: bool = False, export_final: bool = False) -> Dict[str, Any]:
-        payload = {
+        payload: Dict[str, Any] = {
             "it": self.it,
             "arch": self.student.arch_name,
             "mag": self.a.mag,
@@ -1078,8 +1136,14 @@ class RealtimeDistillTrainer:
             "student": self.student.state_dict(),
             "student_ema": self.student_ema.state_dict(),
             "opt": self.opt.state_dict(),
+            "scaler": self.scaler.state_dict(),
+            "rng_torch": torch.get_rng_state(),
+            "rng_numpy": np.random.get_state(),
+            "rng_python": random.getstate(),
             "args": vars(self.a),
         }
+        if self.dev.type == "cuda":
+            payload["rng_cuda"] = torch.cuda.get_rng_state_all()
         if self.feat_proj is not None:
             payload["feat_proj"] = self.feat_proj.state_dict()
         _atomic_torch_save(payload, self.run / "student_last.pth")
@@ -1159,6 +1223,33 @@ class RealtimeDistillTrainer:
         self.opt.load_state_dict(best_st["opt"])
         if self.feat_proj is not None and "feat_proj" in best_st:
             self.feat_proj.load_state_dict(best_st["feat_proj"])
+        if "scaler" in best_st:
+            try:
+                self.scaler.load_state_dict(best_st["scaler"])
+            except Exception:
+                pass
+        if "rng_torch" in best_st:
+            try:
+                rng_t = best_st["rng_torch"]
+                if isinstance(rng_t, torch.Tensor):
+                    torch.set_rng_state(rng_t.cpu())
+            except Exception:
+                pass
+        if self.dev.type == "cuda" and "rng_cuda" in best_st:
+            try:
+                torch.cuda.set_rng_state_all([t.cpu() for t in best_st["rng_cuda"]])
+            except Exception:
+                pass
+        if "rng_numpy" in best_st:
+            try:
+                np.random.set_state(best_st["rng_numpy"])
+            except Exception:
+                pass
+        if "rng_python" in best_st:
+            try:
+                random.setstate(best_st["rng_python"])
+            except Exception:
+                pass
         self.it = best_it
         self.best_val = float(best_st.get("best_val", float("inf")))
         print(f"[distill] resumed at iter {self.it} (best_val={self.best_val:.4f})", flush=True)

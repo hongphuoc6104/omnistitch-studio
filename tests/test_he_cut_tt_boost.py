@@ -337,6 +337,50 @@ class TestOpticalTTBoost(unittest.TestCase):
             loaded_json = json.loads((out_dir / "sample_trust.json").read_text(encoding="utf-8"))
             self.assertIn("trust_grade", loaded_json)
 
+    def test_opus1_sr25x_zero_subpixel_shift_and_i0_anchored_trust_and_memmap_norm(self) -> None:
+        # 1) OPUS-HIGH-04 Part A: 162x162 (h_in % 4 == 2) -> 405x405 @ 2.5x has 0.00 px centroid shift
+        class _IdentityBicubic25x(nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return torch.nn.functional.interpolate(
+                    x, scale_factor=2.5, mode="bicubic", align_corners=False
+                ).clamp(-1.0, 1.0)
+
+        h_in, w_in = 162, 162
+        yy, xx = torch.meshgrid(
+            torch.arange(h_in, dtype=torch.float32), torch.arange(w_in, dtype=torch.float32), indexing="ij"
+        )
+        cy_in, cx_in = (h_in - 1) * 0.5, (w_in - 1) * 0.5
+        blob = torch.exp(-((yy - cy_in) ** 2 + (xx - cx_in) ** 2) / (2.0 * 6.0 ** 2))
+        tile = (blob.view(1, 1, h_in, w_in).repeat(1, 3, 1, 1) * 2.0 - 1.0).clamp(-1.0, 1.0)
+        net = _IdentityBicubic25x()
+        expected_c = (405 - 1) * 0.5  # 202.000 px
+        for n_views in (1, 4):
+            out = od_equivariant_tta_predict(net, tile, views=n_views, scale=2.5, mode="rgb_mean")
+            self.assertEqual(tuple(out.shape), (1, 3, 405, 405))
+            w_map = ((out[0, 0] + 1.0) * 0.5).clamp_min(0.0)
+            oy, ox = torch.meshgrid(
+                torch.arange(405, dtype=torch.float32), torch.arange(405, dtype=torch.float32), indexing="ij"
+            )
+            cy_out = float((w_map * oy).sum().item() / w_map.sum().item())
+            cx_out = float((w_map * ox).sum().item() / w_map.sum().item())
+            self.assertLess(abs(cy_out - expected_c), 0.05)
+            self.assertLess(abs(cx_out - expected_c), 0.05)
+
+        # 2) OPUS-HIGH-04 Part B: Clean vignetted gray CTU_P glass (lum=0.55) has ~0.000 off_cone_mean_od
+        clean_gray = np.full((128, 128, 3), int(round(0.55 * 255)), dtype=np.uint8)
+        bundle = compute_optical_trust_bundle(clean_gray, clean_gray, tta_var=None, mag="4X")
+        self.assertLess(float(bundle.summary["epistemic_tta_disagreement"]["off_cone_mean_od"]), 0.01)
+        self.assertFalse(bool(bundle.summary["fold_saturation_mask"]["detected"]))
+
+        # 3) OPUS-HIGH-04 Part C: Streaming memmap `out=` in normalize_source_tho_illumination is bit-exact
+        hal_u8, _, _ = _make_vignetted_lamp_tho(h=160, w=192, vig_strength=0.22, seed=41)
+        ref_out = normalize_source_tho_illumination(hal_u8)
+        with tempfile.TemporaryDirectory(prefix="test_tt_mmap_") as tmp:
+            mm = np.memmap(str(Path(tmp) / "norm.dat"), dtype=np.uint8, mode="w+", shape=hal_u8.shape)
+            got_out = normalize_source_tho_illumination(hal_u8, out=mm)
+            self.assertIs(got_out, mm)
+            self.assertTrue(np.array_equal(np.asarray(mm), ref_out))
+
 
 if __name__ == "__main__":
     unittest.main()

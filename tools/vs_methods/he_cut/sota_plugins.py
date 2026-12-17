@@ -141,23 +141,44 @@ def rpgan_g_loss(d_fake: DiscOut, d_real_ref: DiscOut) -> torch.Tensor:
 
 
 def zero_centered_gp(outputs: DiscOut, inputs: Sequence[torch.Tensor]) -> torch.Tensor:
-    """Resolution-invariant 0-GP: ``||grad_x (sum(D) / sqrt(H_o * W_o))||_2^2`` per sample."""
+    """Resolution-invariant 0-GP: ``||grad_x (sum(D) / sqrt(H_o * W_o))||_2^2`` per sample.
+
+    Handles both 1-to-1 independent feature heads (``len(outs) == len(inputs)``, avoiding
+    the ``1/K^2`` dilution bug when dividing ``scalar`` by ``K`` before ``autograd.grad``)
+    and shared-input multi-scale discriminators (computing per-scale GPs independently to
+    prevent ``2x`` under-scaling and ``g0 = -g1`` cross-scale cancellation).
+    """
     outs = _as_list(outputs)
-    if not outs or not inputs:
+    in_list = list(inputs)
+    if not outs or not in_list:
         raise ValueError("zero_centered_gp requires non-empty outputs and inputs")
     terms = [
         o.float().flatten(1).sum() / math.sqrt(float(max(1, o.flatten(1).shape[1])))
         for o in outs
     ]
-    scalar = sum(terms) / float(len(terms))
-    grads = torch.autograd.grad(
-        outputs=scalar,
-        inputs=list(inputs),
-        create_graph=True,
-        retain_graph=True,
-        only_inputs=True,
-    )
-    return torch.stack([g.float().flatten(1).pow(2).sum(dim=1).mean() for g in grads]).mean()
+    if len(terms) == len(in_list):
+        grads = torch.autograd.grad(
+            outputs=sum(terms),
+            inputs=in_list,
+            create_graph=True,
+            retain_graph=True,
+            only_inputs=True,
+        )
+        return torch.stack([g.float().flatten(1).pow(2).sum(dim=1).mean() for g in grads]).mean()
+
+    scale_gps: List[torch.Tensor] = []
+    for term in terms:
+        grads = torch.autograd.grad(
+            outputs=term,
+            inputs=in_list,
+            create_graph=True,
+            retain_graph=True,
+            only_inputs=True,
+        )
+        scale_gps.append(
+            torch.stack([g.float().flatten(1).pow(2).sum(dim=1).mean() for g in grads]).mean()
+        )
+    return torch.stack(scale_gps).mean()
 
 
 def split_space_r1_r2_penalty(
@@ -247,7 +268,7 @@ def approx_ar1_ar2_penalty(
         pert_outs = _as_list(disc_fn(pert.to(dtype=u.dtype)))
         return torch.stack(
             [
-                (p.float() - b.float()).pow(2).mean() * inv_s2
+                (p.float() - b.detach().float()).pow(2).mean() * inv_s2
                 for p, b in zip(pert_outs, _as_list(base_outs))
             ]
         ).mean()
@@ -463,9 +484,13 @@ class TissueStratifiedPatchSWDLoss(nn.Module):
     def _quantile_1d_w2(proj: torch.Tensor, q_size: int) -> torch.Tensor:
         sorted_p, _ = torch.sort(proj, dim=0)
         t = sorted_p.transpose(0, 1).unsqueeze(1)  # (L, 1, N)
-        if t.shape[-1] == q_size:
+        n = int(t.shape[-1])
+        if n == q_size:
             return t.squeeze(1)
-        return F.interpolate(t, size=q_size, mode="linear", align_corners=True).squeeze(1)
+        if n > q_size:
+            # Bin-averaged adaptive pooling ensures 100% of tissue tokens receive gradient (MED-W2-01)
+            return F.adaptive_avg_pool1d(t, q_size).squeeze(1)
+        return F.interpolate(t, size=q_size, mode="linear", align_corners=False).squeeze(1)
 
     def forward(
         self,
@@ -533,15 +558,19 @@ class BeerLambertChromatinContrastLoss(nn.Module):
                 [[0.6872, 0.6128, 0.3902], [0.1515, 0.9877, 0.0376]],
                 dtype=torch.float32,
             )
+            i0_fb = [0.617, 0.629, 0.623]
             self.h_dom_range = (0.14, 0.28)
         else:
             v_he = torch.tensor(
                 [[0.6545, 0.6515, 0.3837], [0.2141, 0.9750, 0.0588]],
                 dtype=torch.float32,
             )
+            i0_fb = [0.706, 0.718, 0.706]
             self.h_dom_range = (0.18, 0.34)
         v_he = F.normalize(v_he, dim=1)
         self.register_buffer("pinv", torch.linalg.pinv(v_he))  # (3, 2)
+        self.register_buffer("v_r", F.normalize(torch.linalg.cross(v_he[0], v_he[1]), dim=0))  # (3,)
+        self.register_buffer("i0_fallback", torch.tensor(i0_fb, dtype=torch.float32).view(1, 3, 1, 1))
         lap = torch.tensor(
             [[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]],
             dtype=torch.float32,
@@ -558,25 +587,48 @@ class BeerLambertChromatinContrastLoss(nn.Module):
 
     def _unmix_od(
         self, x_m11: torch.Tensor, m_glass: torch.Tensor
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         x01 = (x_m11.float().clamp(-1.0, 1.0) + 1.0) * 0.5
         with torch.no_grad():
             mg = (m_glass.detach().float() > 0.5).float()
             g_cnt = mg.sum(dim=(2, 3), keepdim=True)
             g_mean = (x01.detach() * mg).sum(dim=(2, 3), keepdim=True) / g_cnt.clamp_min(1.0)
-            fallback = torch.tensor(
-                [0.70, 0.71, 0.70], device=x01.device, dtype=torch.float32
-            ).view(1, 3, 1, 1)
+            fallback = self.i0_fallback.to(device=x01.device, dtype=torch.float32)
             i0 = torch.where(g_cnt > 256.0, g_mean, fallback).clamp(0.50, 0.96)
-        od = (-torch.log10((x01.clamp_min(0.015) / i0).clamp(0.015, 1.0))).clamp_min(0.0)
+        # Smooth Shifted Beer-Lambert OD (delta=0.05, softplus beta=25): caps |dOD/dI| <= 4.5x on
+        # dark ink/folds (eliminating 686x-6526x grad spikes) and prevents Mie glare I > I0 cross-talk.
+        delta = 0.05
+        raw_od = -torch.log10((x01 + delta) / (i0 + delta))
+        od = F.softplus(raw_od, beta=25.0)
         c_he = torch.einsum("bchw,ck->bkhw", od, self.pinv.to(device=od.device, dtype=torch.float32)).clamp_min(0.0)
-        return c_he[:, 0:1], c_he[:, 1:2]
+        with torch.no_grad():
+            off_cone = torch.einsum(
+                "bchw,c->bhw", od.detach(), self.v_r.to(device=od.device, dtype=torch.float32)
+            ).abs().unsqueeze(1)
+            x01_det = x01.detach()
+            x_lum = 0.299 * x01_det[:, 0:1] + 0.587 * x01_det[:, 1:2] + 0.114 * x01_det[:, 2:3]
+            i0_lum = 0.299 * i0[:, 0:1] + 0.587 * i0[:, 1:2] + 0.114 * i0[:, 2:3]
+            # Both H and E strongly absorb Green: G > I0_G + 0.06 or lum > I0_lum + 0.08 is Mie/bubble glare,
+            # while bright pink Eosin stroma (high R, absorbed G) stays 100% valid.
+            valid_optical = (
+                (x01_det.amin(dim=1, keepdim=True) >= 0.05)
+                & (x01_det[:, 1:2] <= (i0[:, 1:2] + 0.06))
+                & (x_lum <= (i0_lum + 0.08))
+                & (off_cone <= 0.22)
+            ).float()
+        return c_he[:, 0:1], c_he[:, 1:2], valid_optical
 
     def _stats(
-        self, c_h: torch.Tensor, c_e: torch.Tensor, m_tis: torch.Tensor
+        self,
+        c_h: torch.Tensor,
+        c_e: torch.Tensor,
+        m_tis: torch.Tensor,
+        valid_opt: Optional[torch.Tensor] = None,
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
-        # Binary 5x5 erosion guarantees 3x3 Laplacian stencil never touches any glass pixel
+        # Binary 5x5 erosion guarantees 3x3 Laplacian stencil never touches glass, ink specks, or glare
         mt_bin = (m_tis.detach().float() > 0.5).float()
+        if valid_opt is not None:
+            mt_bin = mt_bin * (valid_opt.detach().float() > 0.5).float()
         mt_in = (1.0 - F.max_pool2d(1.0 - mt_bin, 5, stride=1, padding=2)).clamp(0.0, 1.0)
         mask_bool = mt_in > 0.5
         if int(mask_bool.sum().item()) < self.min_tissue_px:
@@ -593,7 +645,14 @@ class BeerLambertChromatinContrastLoss(nn.Module):
             ch_sub = ch_vals[::step]
         else:
             ch_sub = ch_vals
-        gap_h = (torch.quantile(ch_sub, 0.95) - torch.quantile(ch_sub, 0.50)).clamp_min(1e-4)
+        # Smooth sorted tail-band means [0.90..0.98] - [0.45..0.55]: eliminates single-pixel quantile spikes
+        ch_sorted, _ = torch.sort(ch_sub)
+        n_sub = int(ch_sorted.numel())
+        hi_s = int(0.90 * n_sub)
+        hi_e = max(hi_s + 1, int(0.98 * n_sub))
+        mid_s = int(0.45 * n_sub)
+        mid_e = max(mid_s + 1, int(0.55 * n_sub))
+        gap_h = (ch_sorted[hi_s:hi_e].mean() - ch_sorted[mid_s:mid_e].mean()).clamp_min(1e-4)
         std_h = ch_vals.std(unbiased=False).clamp_min(1e-4)
         h_dom = torch.sigmoid((ch_vals - ce_vals) / self.h_dom_tau).mean()
         return lap_rms, gap_h, std_h, h_dom
@@ -605,8 +664,8 @@ class BeerLambertChromatinContrastLoss(nn.Module):
         dev = real_b.device
         dev_type = dev.type if dev.type in ("cuda", "cpu") else "cpu"
         with torch.no_grad(), torch.amp.autocast(device_type=dev_type, enabled=False):
-            r_h, r_e = self._unmix_od(real_b.detach(), m_glass_real)
-            r_st = self._stats(r_h, r_e, m_tis_real)
+            r_h, r_e, r_vopt = self._unmix_od(real_b.detach(), m_glass_real)
+            r_st = self._stats(r_h, r_e, m_tis_real, valid_opt=r_vopt)
             if r_st is None:
                 return False
             rlap, rgap, rstd, _ = r_st
@@ -638,8 +697,8 @@ class BeerLambertChromatinContrastLoss(nn.Module):
             return torch.zeros((), device=dev, dtype=torch.float32), {}
 
         with torch.amp.autocast(device_type=dev_type, enabled=False):
-            f_h, f_e = self._unmix_od(fake_b, m_glass_fake)
-            f_st = self._stats(f_h, f_e, m_tis_fake)
+            f_h, f_e, f_vopt = self._unmix_od(fake_b, m_glass_fake)
+            f_st = self._stats(f_h, f_e, m_tis_fake, valid_opt=f_vopt)
             if f_st is None:
                 return torch.zeros((), device=dev, dtype=torch.float32), {}
             flap, fgap, fstd, fhdom = f_st
@@ -923,3 +982,160 @@ class BoundedBeerLambertResidualHead(nn.Module):
 
     def forward(self, feat: torch.Tensor) -> torch.Tensor:
         return self.forward_components(feat)["rgb_m11"]
+
+
+# =============================================================================
+# 6. Wave-5 Clinical Perfection Guards: Fold Saturation Cap & Cross-FRC Band Cap
+# =============================================================================
+class TissueFoldSaturationCapLoss(nn.Module):
+    """One-sided upper-tail Beer-Lambert OD cap suppressing dark-purple tissue fold crush.
+
+    Directly resolves the ``+8.98%`` tissue-fold saturation excess observed in 10X v3
+    by anchoring the upper tail ``Q_0.99(||OD_10||_2)`` to real H&E via EMA with detached
+    glass ``I_0`` (strictly 0.0 gradient on glass pixels and on normally stained nuclei).
+    """
+
+    def __init__(
+        self,
+        min_od_cap: float = 1.28,
+        ema_decay: float = 0.98,
+        quantile: float = 0.99,
+        min_tissue_px: int = 128,
+        mag: str = "10X",
+    ) -> None:
+        super().__init__()
+        self.min_od_cap = float(min_od_cap)
+        self.ema_decay = float(ema_decay)
+        self.quantile = float(max(0.50, min(0.999, quantile)))
+        self.min_tissue_px = int(min_tissue_px)
+        i0_fb = [0.617, 0.629, 0.623] if str(mag).upper() == "4X" else [0.706, 0.718, 0.706]
+        self.register_buffer("i0_fallback", torch.tensor(i0_fb, dtype=torch.float32).view(1, 3, 1, 1))
+        self.register_buffer("ema_od_cap", torch.tensor(float(min_od_cap), dtype=torch.float32))
+        self.register_buffer("initialized", torch.tensor(False, dtype=torch.bool))
+
+    def _od_norm_map(self, x_m11: torch.Tensor, m_glass: torch.Tensor) -> torch.Tensor:
+        x01 = (x_m11.float().clamp(-1.0, 1.0) + 1.0) * 0.5
+        with torch.no_grad():
+            mg = (m_glass.detach().float() > 0.5).float()
+            g_cnt = mg.sum(dim=(2, 3), keepdim=True)
+            g_mean = (x01.detach() * mg).sum(dim=(2, 3), keepdim=True) / g_cnt.clamp_min(1.0)
+            fallback = self.i0_fallback.to(device=x01.device, dtype=torch.float32)
+            i0 = torch.where(g_cnt > 256.0, g_mean, fallback).clamp(0.50, 0.96)
+        od10 = (-torch.log10((x01.clamp_min(0.015) / i0).clamp(0.015, 1.0))).clamp_min(0.0)
+        return torch.sqrt(od10.pow(2).sum(dim=1, keepdim=True) + 1e-8)
+
+    @staticmethod
+    def _eroded_tissue_mask(m_tis: torch.Tensor) -> torch.Tensor:
+        mt_bin = (m_tis.detach().float() > 0.5).float()
+        return (1.0 - F.max_pool2d(1.0 - mt_bin, 5, stride=1, padding=2)).clamp(0.0, 1.0)
+
+    def update_real_stats(
+        self, real_b: torch.Tensor, m_tis_real: torch.Tensor, m_glass_real: torch.Tensor
+    ) -> bool:
+        """Update detached EMA upper-tail optical-density ceiling from real H&E."""
+        dev = real_b.device
+        dev_type = dev.type if dev.type in ("cuda", "cpu") else "cpu"
+        with torch.no_grad(), torch.amp.autocast(device_type=dev_type, enabled=False):
+            od_r = self._od_norm_map(real_b.detach(), m_glass_real)
+            mt_in = self._eroded_tissue_mask(m_tis_real) > 0.5
+            if int(mt_in.sum().item()) < self.min_tissue_px:
+                return False
+            vals = od_r[mt_in]
+            if vals.numel() > 16384:
+                step = max(1, vals.numel() // 16384)
+                vals = vals[::step]
+            q_val = torch.quantile(vals, self.quantile).clamp(min=self.min_od_cap, max=2.60)
+            if not bool(self.initialized.item()):
+                self.ema_od_cap.copy_(q_val)
+                self.initialized.fill_(True)
+            else:
+                d = self.ema_decay
+                self.ema_od_cap.mul_(d).add_(q_val * (1.0 - d))
+            return True
+
+    def forward(
+        self,
+        fake_b: torch.Tensor,
+        real_b: Optional[torch.Tensor],
+        m_tis_fake: torch.Tensor,
+        m_glass_fake: torch.Tensor,
+        m_tis_real: Optional[torch.Tensor] = None,
+        m_glass_real: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        dev = fake_b.device
+        dev_type = dev.type if dev.type in ("cuda", "cpu") else "cpu"
+        if real_b is not None and m_tis_real is not None and m_glass_real is not None:
+            self.update_real_stats(real_b, m_tis_real, m_glass_real)
+
+        with torch.amp.autocast(device_type=dev_type, enabled=False):
+            tau = float(max(self.min_od_cap, float(self.ema_od_cap.detach().item())))
+            od_f = self._od_norm_map(fake_b, m_glass_fake)
+            mt_in = self._eroded_tissue_mask(m_tis_fake)
+            denom = mt_in.sum()
+            if float(denom.item()) < float(self.min_tissue_px):
+                return torch.zeros((), device=dev, dtype=torch.float32), {
+                    "fold_tau": tau,
+                    "fold_excess_frac": 0.0,
+                }
+            excess = F.relu(od_f - tau)
+            loss = (excess.pow(2) * mt_in).sum() / (denom + 1.0)
+            ex_frac = float((((od_f.detach() > tau).float() * mt_in).sum() / denom.clamp_min(1.0)).item())
+            return loss, {"fold_tau": tau, "fold_excess_frac": ex_frac}
+
+
+def cross_frc_band_cap_loss(
+    pred_m11: torch.Tensor,
+    ref_m11: torch.Tensor,
+    m_tissue: torch.Tensor,
+    f_lo: float = 0.22,
+    f_hi: float = 0.45,
+    delta_band: float = 0.12,
+    win_size: int = 80,
+) -> torch.Tensor:
+    """One-sided Cross-FRC HF spectral ceiling blocking incoherent hallucination above Teacher 10X.
+
+    Computes windowed 2D rFFT log-amplitude on I0-invariant optical density magnitude strictly in
+    FP32 outside autocast, penalizing only spectral excess > ``delta_band`` in ``[f_lo, f_hi]``
+    over windows containing >= 35% tissue.
+    """
+    dev = pred_m11.device
+    dev_type = dev.type if dev.type in ("cuda", "cpu") else "cpu"
+    with torch.amp.autocast(device_type=dev_type, enabled=False):
+        p01 = (pred_m11.float().clamp(-1.0, 1.0) + 1.0) * 0.5
+        r01 = (ref_m11.detach().float().clamp(-1.0, 1.0) + 1.0) * 0.5
+        op = (-torch.log10(p01.clamp_min(1.0 / 255.0))).norm(dim=1, keepdim=True)
+        oref = (-torch.log10(r01.clamp_min(1.0 / 255.0))).norm(dim=1, keepdim=True)
+        mt = m_tissue.detach().float().clamp(0.0, 1.0)
+        if mt.shape[-2:] != op.shape[-2:]:
+            mt = F.interpolate(mt, size=op.shape[-2:], mode="bilinear", align_corners=False)
+
+        h, w = int(op.shape[-2]), int(op.shape[-1])
+        ws = min(int(win_size), h, w)
+        if ws < 8:
+            return torch.zeros((), device=dev, dtype=torch.float32)
+        stride = max(16, ws // 2)
+        up = op.unfold(2, ws, stride).unfold(3, ws, stride)
+        ur = oref.unfold(2, ws, stride).unfold(3, ws, stride)
+        um = mt.unfold(2, ws, stride).unfold(3, ws, stride).mean(dim=(-2, -1))
+        keep = um >= 0.35
+        if not bool(keep.any()):
+            return torch.zeros((), device=dev, dtype=torch.float32)
+
+        hann = torch.hann_window(ws, periodic=False, device=dev, dtype=torch.float32)
+        w2d = (hann[:, None] * hann[None, :]).view(1, 1, 1, 1, ws, ws)
+        up_c = (up - up.mean(dim=(-2, -1), keepdim=True)) * w2d
+        ur_c = (ur - ur.mean(dim=(-2, -1), keepdim=True)) * w2d
+
+        ap = torch.fft.rfft2(up_c, norm="ortho").abs().clamp_min(1e-4)
+        ar = torch.fft.rfft2(ur_c, norm="ortho").abs().clamp_min(1e-4)
+        fy = torch.fft.fftfreq(ws, device=dev, dtype=torch.float32)[:, None]
+        fx = torch.fft.rfftfreq(ws, device=dev, dtype=torch.float32)[None, :]
+        fr = torch.sqrt(fy * fy + fx * fx)
+        band = (fr >= float(f_lo)) & (fr <= float(f_hi))
+        if not bool(band.any()):
+            return torch.zeros((), device=dev, dtype=torch.float32)
+
+        excess = F.relu(torch.log(ap) - torch.log(ar) - float(delta_band)).pow(2)
+        band_err = excess[..., band].mean(dim=-1)
+        return band_err[keep].mean()
+
