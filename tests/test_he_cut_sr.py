@@ -841,5 +841,303 @@ class TestSRFourTeamUpgrades(unittest.TestCase):
         self.assertIn("tissue_lap_var_ratio_vs_arm_c", opt_b)
 
 
+class TestNeonXHighCriticalPatches(unittest.TestCase):
+    """Regression suite for NX1/NX2 critical fixes (CRIT-01..04, HIGH-02/03/04/06) & SR patient balance."""
+
+    def test_crit01_proj_disc_stochastic_aug_in_eval_g_step(self) -> None:
+        from tools.vs_methods.he_cut.proj_disc import build_discriminator
+
+        disc = build_discriminator(
+            "projected_kaiko",
+            proj_backbone="tiny",
+            proj_input_size=64,
+            proj_shift_jitter=7,
+            dual_scale=True,
+            proj_allow_fallback=True,
+        ).eval()
+
+        # 1) G-step with D.eval() + grad-enabled x: jitter & random native crop MUST stay stochastic
+        torch.manual_seed(11)
+        x = torch.randn(1, 3, 128, 128, requires_grad=True)
+        diffs = []
+        p0 = disc.preprocess(x)
+        for _ in range(4):
+            p1 = disc.preprocess(x)
+            diffs.append(float((p1 - p0).abs().max().item()))
+        self.assertGreater(max(diffs), 1e-4)
+
+        # Native 64x64 view over multiple G-steps must sample non-center positions (cover borders)
+        border_grad_sum = 0.0
+        for _ in range(12):
+            xg = torch.randn(1, 3, 128, 128, requires_grad=True)
+            nv = disc._extract_native_view(xg)
+            nv.sum().backward()
+            assert xg.grad is not None
+            # Outer 16px border (always zero under center-locked 64x64 crop of 128x128)
+            border_grad_sum += float(xg.grad[:, :, :16, :].abs().sum().item())
+            border_grad_sum += float(xg.grad[:, :, -16:, :].abs().sum().item())
+        self.assertGreater(border_grad_sum, 0.0)
+
+        # 2) Pure inference (no_grad + eval): strictly deterministic
+        with torch.no_grad():
+            a = disc.preprocess(x.detach())
+            b = disc.preprocess(x.detach())
+            na = disc._extract_native_view(x.detach())
+            nb = disc._extract_native_view(x.detach())
+        self.assertEqual(float((a - b).abs().max().item()), 0.0)
+        self.assertEqual(float((na - nb).abs().max().item()), 0.0)
+
+    def test_crit02_and_med03_kid_bootstrap_unbiased_and_path_guard(self) -> None:
+        from tools.vs_methods.he_cut.tournament import FrozenValBank, kid_bootstrap_ci
+
+        g = torch.Generator().manual_seed(101)
+        f1 = torch.randn(100, 64, generator=g, dtype=torch.float64)
+        f2 = torch.randn(100, 64, generator=g, dtype=torch.float64)
+        res = kid_bootstrap_ci(f1, f2, n_boot=64, seed=42)
+        # Unbiased U-statistic on IID N(0,I) should sit near 0 (not +0.14 self-collision bias)
+        self.assertLess(abs(res["kid"]), 0.04)
+        self.assertLess(res["ci_low"], res["ci_high"])
+        self.assertTrue(res["ci_low"] <= res["kid"] + 0.04)
+
+        # Token-based test-path guard allows "latest_val" while rejecting "test_bank"
+        with tempfile.TemporaryDirectory(prefix="latest_val_") as td:
+            ok_dir = Path(td) / "latest_val"
+            ok_dir.mkdir()
+            np.save(str(ok_dir / "val_tho.npy"), np.full((4, 32, 32, 3), 180, dtype=np.uint8))
+            np.save(str(ok_dir / "val_he.npy"), np.full((4, 32, 32, 3), 180, dtype=np.uint8))
+            (ok_dir / "val_meta.json").write_text(json.dumps({"split": "val"}))
+            ev = FrozenValBank(ok_dir, eval_crop=32, max_n=4)
+            self.assertEqual(ev.bank_dir, ok_dir)
+
+            bad_dir = Path(td) / "test_bank"
+            bad_dir.mkdir()
+            np.save(str(bad_dir / "val_tho.npy"), np.full((4, 32, 32, 3), 180, dtype=np.uint8))
+            np.save(str(bad_dir / "val_he.npy"), np.full((4, 32, 32, 3), 180, dtype=np.uint8))
+            with self.assertRaises(ValueError):
+                FrozenValBank(bad_dir, eval_crop=32, max_n=4)
+
+    def test_crit03_pixel_center_ecc_and_patient_balanced_sr_bank(self) -> None:
+        from tools.vs_methods.he_cut.sr_pair_builder import _refine_homography_ecc, _to_gray_f32
+
+        # 1) Exact pixel-center ECC accuracy (< 0.25 px_10x vs old 1.09 px_10x diagonal bias)
+        canvas = _make_synthetic_histology_canvas(h=1000, w=1200, seed=505)
+        rgb_4x = cv2.resize(canvas, (480, 400), interpolation=cv2.INTER_AREA)
+        y0, x0 = 200, 260
+        rgb_10x = canvas[y0 : y0 + 400, x0 : x0 + 480].copy()
+        # Exact pixel-center H_true mapping 10X crop -> 4X INTER_AREA grid:
+        # x_4 = (x_10 + x0 + 0.5) * 0.4 - 0.5 = 0.4 * x_10 + (0.4 * x0 - 0.3)
+        H_true = np.array(
+            [[0.4, 0.0, 0.4 * x0 - 0.3], [0.0, 0.4, 0.4 * y0 - 0.3], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        H_init = H_true.copy()
+        H_init[0, 2] += 0.5
+        H_init[1, 2] -= 0.4
+        H_ref = _refine_homography_ecc(_to_gray_f32(rgb_4x), _to_gray_f32(rgb_10x), H_init, max_ecc_side=480, n_iters=60)
+        self.assertIsNotNone(H_ref)
+        assert H_ref is not None
+        pt = np.array([240.0, 200.0, 1.0])
+        p_true = (H_true @ pt)[:2] / float((H_true @ pt)[2])
+        p_ref = (H_ref @ pt)[:2] / float((H_ref @ pt)[2])
+        err_10x_px = float(np.linalg.norm((p_ref - p_true) * 2.5))
+        self.assertLess(err_10x_px, 0.25)
+
+        # 2) Patient-balanced SR bank covers 100% of eligible train patients instead of stopping at patient #1
+        with tempfile.TemporaryDirectory(prefix="test_sr_bal_") as td:
+            root = Path(td)
+            data_dir = root / "slides"
+            out_dir = root / "sr_bank"
+            for p_idx in range(1, 7):
+                pdir4 = data_dir / f"PAT_{p_idx:02d}" / "4X" / "THO"
+                pdir10 = data_dir / f"PAT_{p_idx:02d}" / "10X" / "THO"
+                pdir4.mkdir(parents=True)
+                pdir10.mkdir(parents=True)
+                c_pat = _make_synthetic_histology_canvas(h=1000, w=1200, seed=700 + p_idx)
+                im4 = cv2.resize(c_pat, (480, 400), interpolation=cv2.INTER_AREA)
+                tifffile.imwrite(str(pdir4 / "f4_01.tif"), np.clip(im4 * 255.0 + 0.5, 0, 255).astype(np.uint8))
+                for s_idx, (sy, sx) in enumerate(((120, 140), (360, 420)), start=1):
+                    im10 = c_pat[sy : sy + 400, sx : sx + 480]
+                    tifffile.imwrite(str(pdir10 / f"f10_{s_idx:02d}.tif"), np.clip(im10 * 255.0 + 0.5, 0, 255).astype(np.uint8))
+
+            teacher = ResnetGenerator(ngf=8, n_blocks=2, antialias=True).eval()
+            meta = build_sr_pair_bank(
+                data_roots=[str(data_dir)],
+                out_dir=out_dir,
+                split="train",
+                teacher_model=teacher,
+                manifest_path=None,
+                crop_4x=80,
+                crop_10x=200,
+                target_pairs=12,
+                max_crops_per_pair=8,
+                balance_patients=True,
+                min_ncc=0.40,
+                min_edge_corr=0.25,
+                min_local_ncc=0.20,
+                blur_drop_pct=0.0,
+                teacher_batch_size=4,
+                teacher_dust_lock=0,
+                device="cpu",
+                amp=False,
+                seed=2026,
+            )
+            self.assertEqual(meta["patients"], meta["eligible_patients"])
+            self.assertGreaterEqual(meta["patients"], 3)
+            self.assertGreaterEqual(meta["crops_per_patient_min"], 1)
+
+    def test_crit04_and_nx2_l2pool_dists_fft_calibrator_stability(self) -> None:
+        from tools.vs_methods.he_cut.sr_train import (
+            SRAdaptiveGradCalibrator,
+            VGGDistsLoss,
+            _L2Pool2d,
+        )
+
+        # 1) _L2Pool2d must not overflow fp16 at x=300
+        pool = _L2Pool2d(4, filter_size=5, stride=2)
+        x_hi = torch.full((1, 4, 16, 16), 300.0, dtype=torch.float16)
+        y_hi = pool(x_hi)
+        self.assertEqual(y_hi.dtype, torch.float32)
+        self.assertTrue(bool(torch.isfinite(y_hi).all().item()))
+
+        # 2) Stabilized VGGDistsLoss must produce finite bounded gradients on dead ReLU channels
+        dists = VGGDistsLoss(load_weights=False)
+        dists.stages = torch.nn.ModuleList([torch.nn.ReLU(), torch.nn.Conv2d(3, 8, kernel_size=3, padding=1)])
+        with torch.no_grad():
+            # Force half the channels to be dead ReLU targets
+            dists.stages[1].weight[:4].zero_()
+            dists.stages[1].bias[:4].fill_(-5.0)
+        dists.enabled = True
+        p = torch.randn(1, 3, 32, 32, requires_grad=True)
+        t = torch.randn(1, 3, 32, 32).clamp(-1.0, 1.0)
+        loss_d = dists(p, t)
+        loss_d.backward()
+        self.assertTrue(bool(torch.isfinite(loss_d).item()))
+        assert p.grad is not None
+        self.assertTrue(bool(torch.isfinite(p.grad).all().item()))
+        self.assertLess(float(p.grad.abs().max().item()), 10.0)
+
+        # 3) Nuclear-band mean-normalized focal_log_fft_amp_loss avoids 553x gradient collapse
+        t_sharp = torch.randn(1, 3, 80, 80).clamp(-1.0, 1.0)
+        p_blur = F.avg_pool2d(F.avg_pool2d(t_sharp, 2), 1)
+        p_blur = F.interpolate(p_blur, size=(80, 80), mode="bilinear", align_corners=False).requires_grad_(True)
+        l_fft = focal_log_fft_amp_loss(p_blur, t_sharp, win_size=80)
+        l_fft.backward()
+        self.assertGreater(float(l_fft.item()), 0.05)
+        assert p_blur.grad is not None
+        self.assertGreater(float(p_blur.grad.norm().item()), 1e-4)
+
+        # 4) SRAdaptiveGradCalibrator 3-stage schedule & state_dict roundtrip
+        cal = SRAdaptiveGradCalibrator(d_prewarm_start=400, adv_ramp_start=500, adv_ramp_end=1000, fft_ramp_end=400, update_every=1)
+        self.assertFalse(cal.should_train_d(399))
+        self.assertTrue(cal.should_train_d(400))
+        self.assertEqual(cal.schedule_mult("adv", 499), 0.0)
+        self.assertAlmostEqual(cal.schedule_mult("adv", 750), 0.5, places=4)
+        self.assertEqual(cal.schedule_mult("adv", 1000), 1.0)
+        self.assertAlmostEqual(cal.schedule_mult("fft", 0), 0.25, places=4)
+        self.assertEqual(cal.schedule_mult("fft", 400), 1.0)
+
+        w = torch.nn.Parameter(torch.ones(3, 3, 1, 1))
+        x_in = torch.randn(1, 3, 8, 8)
+        y_out = F.conv2d(x_in, w)
+        tot, logs = cal.update_and_combine(0, {"l1": y_out.abs().mean(), "fft": (y_out * 0.2).pow(2).mean()}, w)
+        self.assertTrue(bool(torch.isfinite(tot).item()))
+        self.assertIn("lam_l1", logs)
+        self.assertIn("l1", cal.ema_norms)
+        cal2 = SRAdaptiveGradCalibrator()
+        cal2.load_state_dict(cal.state_dict())
+        self.assertAlmostEqual(cal2.ema_norms["l1"], cal.ema_norms["l1"], places=6)
+
+    def test_high04_ema_update_warm_start_preserves_pretrained_weights(self) -> None:
+        from tools.vs_methods.he_cut.train import ema_update
+
+        m_pre = torch.nn.Conv2d(3, 3, 1, bias=False)
+        m_ema = torch.nn.Conv2d(3, 3, 1, bias=False)
+        with torch.no_grad():
+            m_pre.weight.fill_(2.0)
+            m_ema.weight.fill_(1.0)
+        ema_update(m_ema, m_pre, decay=0.995, step=0, warm_started=True)
+        self.assertAlmostEqual(float(m_ema.weight.mean().item()), 1.005, places=5)
+
+        # Scratch mode still ramps quickly at step=0
+        with torch.no_grad():
+            m_ema.weight.fill_(1.0)
+        ema_update(m_ema, m_pre, decay=0.995, step=0, warm_started=False)
+        self.assertGreater(float(m_ema.weight.mean().item()), 1.85)
+
+    def test_high02_03_06_odd_dim_sr_infer_inplace_dust_lock_and_frc_guards(self) -> None:
+        torch.manual_seed(77)
+        gen = ResnetSR25xGenerator(ngf=8, n_blocks=2, antialias=True, scale=2.5, use_base_head=True).eval()
+
+        # 1) Odd-dimension 2.5x tiled inference: zero -0.5px phase seam + in-place memmap dust_lock
+        with tempfile.TemporaryDirectory(prefix="test_sr_odd_") as td:
+            out_mm = Path(td) / "odd_out.npy"
+            flat_odd = np.full((129, 161, 3), 192, dtype=np.uint8)
+            out = sr_infer_tiled(
+                gen,
+                flat_odd,
+                tile_in=64,
+                overlap_in=16,
+                scale=2.5,
+                device="cpu",
+                blend="cosine",
+                amp=False,
+                max_ram_pixels=1000,
+                dust_lock=400,
+                out_memmap_path=out_mm,
+            )
+            self.assertEqual(out.shape, (322, 402, 3))
+            self.assertIsInstance(out, np.memmap)
+            interior = out[20:-20, 20:-20].astype(np.int32)
+            self.assertLessEqual(int(np.abs(np.diff(interior, axis=0)).max()), 1)
+            self.assertLessEqual(int(np.abs(np.diff(interior, axis=1)).max()), 1)
+
+        # 2) FRC on flat glass must never explode to 1e+17, and uncorrelated noise returns 0.0 (not 3/L)
+        flat_glass = np.full((128, 128, 3), 205, dtype=np.uint8)
+        noisy_pred = np.clip(flat_glass.astype(np.int32) + np.random.default_rng(1).integers(-2, 3, size=flat_glass.shape), 0, 255).astype(np.uint8)
+        frc_glass = compute_cross_frc(noisy_pred, flat_glass)
+        self.assertTrue(np.isfinite(frc_glass["frc_hf_halluc_excess"]))
+        self.assertLess(frc_glass["frc_hf_halluc_excess"], 100.0)
+
+        rng = np.random.default_rng(9)
+        wn1 = rng.integers(80, 200, size=(128, 128, 3), dtype=np.uint8)
+        wn2 = rng.integers(80, 200, size=(128, 128, 3), dtype=np.uint8)
+        frc_wn = compute_cross_frc(wn1, wn2)
+        self.assertEqual(frc_wn["frc_f_1_7_cyc_px"], 0.0)
+
+    def test_guard_v2_gray_glass_r5_dust_scratch_and_tissue_zero_fp(self) -> None:
+        # Reproduce NX3 exact failure case: gray CTU_P glass (lum=178/255=0.70 < 0.86)
+        # where old local_std31 bloated r=5px (81 px^2) dust into 1,481 px^2 > 400!
+        h, w = 320, 320
+        rng = np.random.default_rng(303)
+        rgb_in = np.clip(178 + rng.integers(-2, 3, size=(h, w, 3)), 0, 255).astype(np.uint8)
+        rgb_out = np.full((h, w, 3), 178, dtype=np.uint8)
+
+        # Real textured tissue block in bottom-right (140x140) with an internal dark stromal cleft
+        rgb_in[160:300, 160:300] = rng.integers(95, 165, size=(140, 140, 3), dtype=np.uint8)
+        cv2.circle(rgb_in, (230, 230), 4, (50, 50, 50), thickness=-1)  # intra-tissue nucleus/cleft
+        rgb_out[160:300, 160:300] = np.array([185, 92, 168], dtype=np.uint8)
+
+        # (1) r=5px dark dust speck on open gray glass (area ~81 px^2) + hallucinated purple bloom
+        cv2.circle(rgb_in, (55, 55), 5, (52, 52, 52), thickness=-1)
+        cv2.circle(rgb_out, (55, 55), 7, (145, 25, 178), thickness=-1)
+
+        # (2) Thin achromatic glass scratch (length 52 px, width 2 px) on open gray glass
+        cv2.line(rgb_in, (170, 55), (222, 58), (80, 80, 80), thickness=2)
+        cv2.line(rgb_out, (170, 55), (222, 58), (150, 35, 182), thickness=3)
+
+        locked = apply_isolated_micro_dust_lock(
+            rgb_in, rgb_out, max_dust_area=400, min_glass_surround=0.85, feather_px=2
+        )
+        # r=5px dust speck on gray glass MUST be restored (diff < 5 vs input)
+        dust_diff = float(np.abs(locked[52:58, 52:58].astype(np.float32) - rgb_in[52:58, 52:58].astype(np.float32)).mean())
+        self.assertLess(dust_diff, 5.0)
+        # Thin glass scratch MUST be restored (diff < 12 vs input)
+        scratch_diff = float(np.abs(locked[55:58, 180:212].astype(np.float32) - rgb_in[55:58, 180:212].astype(np.float32)).mean())
+        self.assertLess(scratch_diff, 12.0)
+        # Real tissue interior + internal dark cleft MUST remain 100% untouched (0.00% FP)
+        tissue_max_diff = float(np.abs(locked[168:292, 168:292].astype(np.float32) - rgb_out[168:292, 168:292].astype(np.float32)).max())
+        self.assertEqual(tissue_max_diff, 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()

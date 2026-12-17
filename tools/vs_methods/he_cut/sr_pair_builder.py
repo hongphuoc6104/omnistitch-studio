@@ -316,6 +316,18 @@ def homography_geometry_stats(
     return True, det_val, scale_ratio, anisotropy, overlap_frac
 
 
+def _pixel_center_scale_matrix(sx: float, sy: float) -> np.ndarray:
+    """Exact 3x3 pixel-center scaling matrix matching ``cv2.resize(..., INTER_AREA)``."""
+    return np.array(
+        [
+            [float(sx), 0.0, 0.5 * (float(sx) - 1.0)],
+            [0.0, float(sy), 0.5 * (float(sy) - 1.0)],
+            [0.0, 0.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+
+
 def _evaluate_alignment_metrics(
     gray4: np.ndarray,
     grad4: np.ndarray,
@@ -351,8 +363,8 @@ def _evaluate_alignment_metrics(
     else:
         g10_e, e10_e = gray10, grad10
 
-    S_out = np.diag([sx4, sy4, 1.0])
-    S_in_inv = np.diag([1.0 / sx10, 1.0 / sy10, 1.0])
+    S_out = _pixel_center_scale_matrix(sx4, sy4)
+    S_in_inv = _pixel_center_scale_matrix(1.0 / sx10, 1.0 / sy10)
     H_eval = S_out @ H_10x_to_4x @ S_in_inv
 
     ones10 = np.ones((eh10, ew10), dtype=np.uint8)
@@ -414,8 +426,8 @@ def _feature_ransac_candidate(
         detectors.append(("sift_ransac", cv2.SIFT_create(nfeatures=4000), cv2.NORM_L2))
     detectors.append(("orb_ransac", cv2.ORB_create(nfeatures=4000), cv2.NORM_HAMMING))
 
-    S4_inv = np.diag([1.0 / sx4, 1.0 / sy4, 1.0])
-    S10 = np.diag([sx10, sy10, 1.0])
+    S4_inv = _pixel_center_scale_matrix(1.0 / sx4, 1.0 / sy4)
+    S10 = _pixel_center_scale_matrix(sx10, sy10)
 
     for name, det, norm_type in detectors:
         kp4, des4 = det.detectAndCompute(u4_eq, None)
@@ -483,14 +495,12 @@ def _template_multiscale_candidate(
         if float(max_val) > best_score:
             best_score = float(max_val)
             tx_c, ty_c = float(max_loc[0]), float(max_loc[1])
-            tx_full = tx_c / sx4
-            ty_full = ty_c / sy4
-            scale_x = (float(tw) / sx4) / float(w10)
-            scale_y = (float(th) / sy4) / float(h10)
-            best_H = np.array(
-                [[scale_x, 0.0, tx_full], [0.0, scale_y, ty_full], [0.0, 0.0, 1.0]],
-                dtype=np.float64,
-            )
+            sx10_t, sy10_t = float(tw) / float(w10), float(th) / float(h10)
+            S4_inv = _pixel_center_scale_matrix(1.0 / sx4, 1.0 / sy4)
+            T_c = np.array([[1.0, 0.0, tx_c], [0.0, 1.0, ty_c], [0.0, 0.0, 1.0]], dtype=np.float64)
+            S10_t = _pixel_center_scale_matrix(sx10_t, sy10_t)
+            best_H = S4_inv @ T_c @ S10_t
+            best_H /= float(best_H[2, 2])
 
     if best_H is None:
         return None
@@ -526,8 +536,10 @@ def _refine_homography_ecc(
         cv2.resize(gray10, (w10_e, h10_e), interpolation=cv2.INTER_AREA), (3, 3), 0.8
     )
 
-    S_out = np.diag([sx4, sy4, 1.0])
-    S_in_inv = np.diag([1.0 / sx10, 1.0 / sy10, 1.0])
+    S_out = _pixel_center_scale_matrix(sx4, sy4)
+    S_out_inv = _pixel_center_scale_matrix(1.0 / sx4, 1.0 / sy4)
+    S_in_inv = _pixel_center_scale_matrix(1.0 / sx10, 1.0 / sy10)
+    S_in = _pixel_center_scale_matrix(sx10, sy10)
     H_e = S_out @ H_init @ S_in_inv
     H_e = H_e / float(H_e[2, 2])
 
@@ -552,7 +564,7 @@ def _refine_homography_ecc(
     H_ref_e = warp_refined.astype(np.float64)
     if not np.all(np.isfinite(H_ref_e)) or abs(float(H_ref_e[2, 2])) < 1e-9:
         return None
-    H_ref_full = np.diag([1.0 / sx4, 1.0 / sy4, 1.0]) @ H_ref_e @ np.diag([sx10, sy10, 1.0])
+    H_ref_full = S_out_inv @ H_ref_e @ S_in
     if abs(float(H_ref_full[2, 2])) < 1e-12:
         return None
     return H_ref_full / float(H_ref_full[2, 2])
@@ -878,7 +890,8 @@ def build_sr_pair_bank(
     crop_4x: int = DEFAULT_CROP_4X,
     crop_10x: int = DEFAULT_CROP_10X,
     target_pairs: int = 2000,
-    max_crops_per_pair: int = 48,
+    max_crops_per_pair: int = 8,
+    balance_patients: bool = True,
     border_ratio: float = 0.20,
     scale_min: float = 2.25,
     scale_max: float = 2.75,
@@ -940,6 +953,7 @@ def build_sr_pair_bank(
     all_x4: List[np.ndarray] = []
     all_x10: List[np.ndarray] = []
     all_lap10: List[float] = []
+    all_pat_ids: List[str] = []
     accepted_pair_logs: List[Dict[str, Any]] = []
     candidate_pairs = 0
     rejected_pairs = 0
@@ -950,11 +964,19 @@ def build_sr_pair_bank(
     drop_frac = max(0.0, min(0.5, float(blur_drop_pct) / 100.0))
     eff_target = int(math.ceil(float(target_pairs) / max(0.25, 1.0 - drop_frac)))
 
-    for pat in common_patients:
-        if len(all_x4) >= eff_target:
+    for pat_idx, pat in enumerate(common_patients):
+        rem_total = eff_target - len(all_x4)
+        if rem_total <= 0:
             break
+        if balance_patients and len(common_patients) > 1:
+            rem_pats = max(1, len(common_patients) - pat_idx)
+            pat_quota = max(1, int(math.ceil(float(rem_total) / float(rem_pats))))
+        else:
+            pat_quota = rem_total
+
         slides_4x = sorted(by_pat_4x[pat], key=lambda r: str(r.path))
         slides_10x = sorted(by_pat_10x[pat], key=lambda r: str(r.path))
+        rng.shuffle(slides_10x)
 
         loaded_4x: List[Tuple[SlideRecord, np.ndarray]] = []
         for s4 in slides_4x:
@@ -963,8 +985,9 @@ def build_sr_pair_bank(
                 rescaled_2688 += 1
             loaded_4x.append((s4, img4))
 
+        pat_got = 0
         for s10 in slides_10x:
-            if len(all_x4) >= eff_target:
+            if pat_got >= pat_quota or len(all_x4) >= eff_target:
                 break
             img10, did_rescale = normalize_pixel_pitch(load_native_rgb_01(s10.path))
             if did_rescale:
@@ -994,7 +1017,7 @@ def build_sr_pair_bank(
                 continue
 
             s4_rec, img4 = best_s4_pair
-            rem = eff_target - len(all_x4)
+            rem = min(pat_quota - pat_got, eff_target - len(all_x4))
             want = min(int(max_crops_per_pair), rem)
             crops = extract_isotopic_sr_crops(
                 img4,
@@ -1014,6 +1037,8 @@ def build_sr_pair_bank(
                 all_x4.append(c4)
                 all_x10.append(c10)
                 all_lap10.append(lap_v)
+                all_pat_ids.append(pat)
+            pat_got += len(crops)
 
             accepted_pair_logs.append(
                 {
@@ -1071,8 +1096,14 @@ def build_sr_pair_bank(
         keep_idx = np.arange(n_before_qc)
 
     if keep_idx.size > target_pairs:
-        keep_idx = keep_idx[:target_pairs]
+        # Stride-sample evenly across keep_idx so every patient stays proportionally represented
+        sel = np.linspace(0, keep_idx.size - 1, num=int(target_pairs), dtype=np.int64)
+        keep_idx = keep_idx[sel]
     n_keep = int(keep_idx.size)
+    kept_pat_counts: Dict[str, int] = {}
+    for idx_i in keep_idx:
+        pid = all_pat_ids[int(idx_i)]
+        kept_pat_counts[pid] = kept_pat_counts.get(pid, 0) + 1
 
     dev = _resolve_device(device)
     if teacher_model is not None:
@@ -1142,7 +1173,12 @@ def build_sr_pair_bank(
         "qc_blur_drop_pct": float(blur_drop_pct),
         "qc_lap_var_threshold": round(thr, 4),
         "qc_lap_var_median_kept": round(float(np.median(laps[keep_idx])), 4),
-        "patients": len(matched_patients),
+        "patients": len(kept_pat_counts),
+        "eligible_patients": len(common_patients),
+        "balance_patients": bool(balance_patients),
+        "crops_per_patient_min": int(min(kept_pat_counts.values())) if kept_pat_counts else 0,
+        "crops_per_patient_median": round(float(np.median(list(kept_pat_counts.values()))), 2) if kept_pat_counts else 0.0,
+        "crops_per_patient_max": int(max(kept_pat_counts.values())) if kept_pat_counts else 0,
         "candidate_pairs": candidate_pairs,
         "accepted_pairs": len(accepted_pair_logs),
         "rejected_pairs": rejected_pairs,
@@ -1170,7 +1206,8 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--crop-4x", type=int, default=DEFAULT_CROP_4X)
     ap.add_argument("--crop-10x", type=int, default=DEFAULT_CROP_10X)
     ap.add_argument("--target-pairs", type=int, default=2000)
-    ap.add_argument("--max-crops-per-pair", type=int, default=48)
+    ap.add_argument("--max-crops-per-pair", type=int, default=8)
+    ap.add_argument("--balance-patients", type=int, default=1, help="Evenly budget target_pairs across all eligible patients (1/0)")
     ap.add_argument("--border-ratio", type=float, default=0.20)
     ap.add_argument("--scale-min", type=float, default=2.25)
     ap.add_argument("--scale-max", type=float, default=2.75)
@@ -1200,6 +1237,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         crop_10x=a.crop_10x,
         target_pairs=a.target_pairs,
         max_crops_per_pair=a.max_crops_per_pair,
+        balance_patients=bool(a.balance_patients),
         border_ratio=a.border_ratio,
         scale_min=a.scale_min,
         scale_max=a.scale_max,

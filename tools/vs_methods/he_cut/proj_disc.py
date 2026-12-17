@@ -970,13 +970,24 @@ class ProjectedDiscriminator(nn.Module):
                 )
         return groups
 
-    def preprocess(self, x_m11: torch.Tensor, *, resize: bool = True) -> torch.Tensor:
+    def _use_stochastic_aug(
+        self, x_m11: torch.Tensor, stochastic: Optional[bool] = None
+    ) -> bool:
+        if stochastic is not None:
+            return bool(stochastic)
+        # Keep shift jitter & random native crops active during G-step (D.eval() freezes SN only),
+        # while staying strictly deterministic under torch.no_grad() or leaf eval inputs.
+        return bool(self.training or (torch.is_grad_enabled() and x_m11.requires_grad))
+
+    def preprocess(
+        self, x_m11: torch.Tensor, *, resize: bool = True, stochastic: Optional[bool] = None
+    ) -> torch.Tensor:
         """RAW RGB ``[-1, 1]`` -> optional reflection shift -> optional resize + channel norm.
 
         Zero white balance and zero stain/color normalization are applied.
         """
         x01 = (x_m11.clamp(-1.0, 1.0) + 1.0) * 0.5
-        if self.shift_jitter > 0 and self.training:
+        if self.shift_jitter > 0 and self._use_stochastic_aug(x_m11, stochastic):
             j = min(self.shift_jitter, x01.shape[-2] - 1, x01.shape[-1] - 1)
             if j > 0:
                 dy = int(torch.randint(-j, j + 1, (1,)).item())
@@ -1017,20 +1028,23 @@ class ProjectedDiscriminator(nn.Module):
             )
         return [head(f) for head, f in zip(self.heads, feats)]
 
-    def _extract_native_view(self, x_m11: torch.Tensor) -> torch.Tensor:
+    def _extract_native_view(
+        self, x_m11: torch.Tensor, *, stochastic: Optional[bool] = None
+    ) -> torch.Tensor:
         """Extract a synchronized 1:1 native ``(input_size, input_size)`` crop (zero downsampling)."""
         h, w = int(x_m11.shape[-2]), int(x_m11.shape[-1])
         s = self.input_size
+        use_aug = self._use_stochastic_aug(x_m11, stochastic)
         if h > s and w > s:
-            if self.training:
+            if use_aug:
                 y0 = int(torch.randint(0, h - s + 1, (1,)).item())
                 x0 = int(torch.randint(0, w - s + 1, (1,)).item())
             else:
                 y0 = (h - s) // 2
                 x0 = (w - s) // 2
             crop = x_m11[..., y0 : y0 + s, x0 : x0 + s]
-            return self.preprocess(crop, resize=False)
-        return self.preprocess(x_m11, resize=True)
+            return self.preprocess(crop, resize=False, stochastic=use_aug)
+        return self.preprocess(x_m11, resize=True, stochastic=use_aug)
 
     def forward(self, x_m11: torch.Tensor) -> List[torch.Tensor]:
         outs_global = self._run_view(self.preprocess(x_m11, resize=True))

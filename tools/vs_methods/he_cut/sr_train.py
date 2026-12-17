@@ -261,25 +261,35 @@ def focal_log_fft_amp_loss(
     alpha: float = 1.0,
     beta: float = 4.0,
 ) -> torch.Tensor:
-    """Phase-shift-invariant local-STFT 2D Log-FFT amplitude loss with dynamic focal weights.
+    """Mean-normalized, nuclear-band-emphasized Local-STFT 2D Log-FFT amplitude loss.
 
-    Explicitly casts to ``float32`` before ``torch.fft.rfft2`` to remain safe on non-pow2
-    window sizes (e.g. 80, 400) under CUDA ``bf16``/``fp16`` autocast.
+    Explicitly disables autocast and casts to ``float32`` before ``torch.fft.rfft2`` to
+    remain safe on non-pow2 window sizes (e.g. 80, 400). Replaces ``wf.amax()`` normalization
+    with mean normalization + nuclear-band radial weighting so FFT gradient does not collapse.
     """
-    p, t = pred.float(), target.detach().float()
-    _, c, h, w = p.shape
-    ws = min(int(win_size), h, w)
-    st = max(1, ws // 2)
-    h1 = torch.hann_window(ws, periodic=False, device=p.device, dtype=torch.float32)
-    w2 = (h1[:, None] * h1[None, :]).view(1, 1, ws, ws)
-    pu = F.unfold(p, kernel_size=ws, stride=st).transpose(1, 2).reshape(-1, c, ws, ws) * w2
-    tu = F.unfold(t, kernel_size=ws, stride=st).transpose(1, 2).reshape(-1, c, ws, ws) * w2
-    pf, tf = torch.fft.rfft2(pu, norm="ortho"), torch.fft.rfft2(tu, norm="ortho")
-    lp = torch.log1p(float(beta) * torch.sqrt(pf.real.pow(2) + pf.imag.pow(2) + 1e-12))
-    lt = torch.log1p(float(beta) * torch.sqrt(tf.real.pow(2) + tf.imag.pow(2) + 1e-12))
-    diff = (lp - lt).abs()
-    wf = diff.detach().pow(float(alpha))
-    return ((wf / wf.amax(dim=(-2, -1), keepdim=True).clamp_min(1e-6)) * diff).mean()
+    with torch.autocast(device_type=pred.device.type, enabled=False):
+        p, t = pred.float(), target.detach().float()
+        _, c, h, w = p.shape
+        ws = min(int(win_size), h, w)
+        st = max(1, ws // 2)
+        h1 = torch.hann_window(ws, periodic=False, device=p.device, dtype=torch.float32)
+        w2 = (h1[:, None] * h1[None, :]).view(1, 1, ws, ws)
+        pu = F.unfold(p, kernel_size=ws, stride=st).transpose(1, 2).reshape(-1, c, ws, ws) * w2
+        tu = F.unfold(t, kernel_size=ws, stride=st).transpose(1, 2).reshape(-1, c, ws, ws) * w2
+        pf, tf = torch.fft.rfft2(pu, norm="ortho"), torch.fft.rfft2(tu, norm="ortho")
+        lp = torch.log1p(float(beta) * torch.sqrt(pf.real.pow(2) + pf.imag.pow(2) + 1e-8))
+        lt = torch.log1p(float(beta) * torch.sqrt(tf.real.pow(2) + tf.imag.pow(2) + 1e-8))
+        diff = (lp - lt).abs()
+
+        # Radial emphasis: attenuate DC/LF (<0.06, owned by opt4x/L1), emphasize chromatin/HF (>=0.08)
+        fy = torch.fft.fftfreq(ws, device=p.device, dtype=torch.float32)[:, None]
+        fx = torch.fft.rfftfreq(ws, device=p.device, dtype=torch.float32)[None, :]
+        fr = torch.sqrt(fy.pow(2) + fx.pow(2))
+        band_w = torch.clamp((fr - 0.04) / 0.08, 0.15, 1.50).view(1, 1, ws, ws // 2 + 1)
+
+        wf = diff.detach().pow(float(alpha)) * band_w
+        wf = (wf / wf.mean(dim=(-2, -1), keepdim=True).clamp_min(1e-6)).clamp(0.10, 4.00)
+        return (wf * diff).mean()
 
 
 def kaiko_patch_token_cobi_loss(
@@ -386,9 +396,10 @@ class _L2Pool2d(nn.Module):
         self.register_buffer("filt", k)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x2 = F.pad(x * x, (self.pad, self.pad, self.pad, self.pad), mode="reflect")
-        out = F.conv2d(x2, self.filt.to(dtype=x.dtype), stride=self.stride, groups=x.shape[1])
-        return torch.sqrt(out.clamp_min(1e-12))
+        xf = x.float()
+        x2 = F.pad(xf * xf, (self.pad, self.pad, self.pad, self.pad), mode="reflect")
+        out = F.conv2d(x2, self.filt.to(device=xf.device, dtype=torch.float32), stride=self.stride, groups=xf.shape[1])
+        return torch.sqrt(out.clamp_min(0.0) + 1e-12)
 
 
 class VGGDistsLoss(nn.Module):
@@ -443,35 +454,46 @@ class VGGDistsLoss(nn.Module):
     ) -> torch.Tensor:
         if not self.enabled:
             return torch.zeros((), device=pred_m11.device, dtype=torch.float32)
-        p01 = (pred_m11.float().clamp(-1.0, 1.0) + 1.0) * 0.5
-        t01 = (target_m11.detach().float().clamp(-1.0, 1.0) + 1.0) * 0.5
-        fp = self._extract(p01)
-        with torch.no_grad():
-            ft = self._extract(t01)
-        total = torch.zeros((), device=pred_m11.device, dtype=torch.float32)
-        for idx, (a, b) in enumerate(zip(fp, ft)):
-            if m_tissue is not None:
-                w = 1.0 + 2.0 * F.adaptive_avg_pool2d(m_tissue.detach().float().clamp(0.0, 1.0), a.shape[-2:])
-            else:
-                w = torch.ones_like(a[:, :1])
-            wn = w / w.mean(dim=(2, 3), keepdim=True).clamp_min(1e-6)
-            mu_a = (a * wn).mean(dim=(2, 3), keepdim=True)
-            mu_b = (b * wn).mean(dim=(2, 3), keepdim=True)
-            va = ((a - mu_a).pow(2) * wn).mean(dim=(2, 3), keepdim=True)
-            vb = ((b - mu_b).pow(2) * wn).mean(dim=(2, 3), keepdim=True)
-            s_tex = 0.5 * (
-                (2.0 * mu_a * mu_b + 1e-6) / (mu_a.pow(2) + mu_b.pow(2) + 1e-6)
-                + (2.0 * torch.sqrt((va * vb).clamp_min(1e-12)) + 1e-6) / (va + vb + 1e-6)
-            )
-            if idx < 2:
-                # stride=1 stages (raw RGB & relu1_2): texture-only, omit shift-fragile zero-lag cov
-                total = total + (1.0 - s_tex).mean()
-            else:
-                # Hanning L2Pool2d coarse stages (stride 2..16): texture + spatial structure cov
-                cov = ((a - mu_a) * (b - mu_b) * wn).mean(dim=(2, 3), keepdim=True)
-                s_str = (2.0 * cov + 1e-6) / (va + vb + 1e-6)
-                total = total + (1.0 - 0.5 * (s_tex + s_str)).mean()
-        return total / float(len(fp))
+        with torch.autocast(device_type=pred_m11.device.type, enabled=False):
+            p01 = (pred_m11.float().clamp(-1.0, 1.0) + 1.0) * 0.5
+            t01 = (target_m11.detach().float().clamp(-1.0, 1.0) + 1.0) * 0.5
+            fp = self._extract(p01)
+            with torch.no_grad():
+                ft = self._extract(t01)
+            total = torch.zeros((), device=pred_m11.device, dtype=torch.float32)
+            for idx, (a, b) in enumerate(zip(fp, ft)):
+                a = a.float()
+                b = b.float()
+                if m_tissue is not None:
+                    w = 1.0 + 2.0 * F.adaptive_avg_pool2d(m_tissue.detach().float().clamp(0.0, 1.0), a.shape[-2:])
+                else:
+                    w = torch.ones_like(a[:, :1])
+                wn = w / w.mean(dim=(2, 3), keepdim=True).clamp_min(1e-6)
+                mu_a = (a * wn).mean(dim=(2, 3), keepdim=True)
+                mu_b = (b * wn).mean(dim=(2, 3), keepdim=True)
+                va = ((a - mu_a).pow(2) * wn).mean(dim=(2, 3), keepdim=True)
+                vb = ((b - mu_b).pow(2) * wn).mean(dim=(2, 3), keepdim=True)
+
+                c1 = (0.01 * mu_b.detach().pow(2).mean() + 1e-3).clamp_min(1e-3)
+                c2 = (0.01 * vb.detach().mean() + 1e-3).clamp_min(1e-3)
+                sa = torch.sqrt(va + c2)
+                sb = torch.sqrt(vb + c2)
+                s_mu = (2.0 * mu_a * mu_b + c1) / (mu_a.pow(2) + mu_b.pow(2) + c1)
+                s_var = (2.0 * sa * sb) / (va + vb + 2.0 * c2)
+                s_tex = 0.5 * (s_mu + s_var)
+
+                active = (vb.detach() > 1e-4).float()
+                denom = active.sum().clamp_min(1.0)
+                if idx < 2:
+                    # stride=1 stages (raw RGB & relu1_2): texture-only, omit shift-fragile zero-lag cov
+                    st = ((1.0 - s_tex) * active).sum() / denom
+                else:
+                    # Hanning L2Pool2d coarse stages (stride 2..16): texture + spatial structure cov
+                    cov = ((a - mu_a) * (b - mu_b) * wn).mean(dim=(2, 3), keepdim=True)
+                    s_str = (2.0 * cov + c2) / (va + vb + c2)
+                    st = ((1.0 - 0.5 * (s_tex + s_str)) * active).sum() / denom
+                total = total + st
+            return total / float(len(fp))
 
 
 class LowPassOpticalConsistencyLoss(nn.Module):
@@ -533,6 +555,141 @@ def masked_glass_loss(
     return ((l1_glass + pen_chroma) * m_glass_eroded).sum() / denom.clamp_min(1.0)
 
 
+class SRAdaptiveGradCalibrator:
+    """VQGAN-extended EMA gradient-norm balancer + 3-stage conflict-free SR warmup.
+
+    Measures exact last-layer (``sr_head.out_conv.weight``) gradient norms every
+    ``update_every`` steps (<2% GPU overhead) and calibrates effective multipliers toward an
+    orthogonal multi-band gradient budget, preventing any single loss from hijacking or
+    vanishing.
+    """
+
+    DEFAULT_BUDGET: Dict[str, float] = {
+        "l1": 0.24,
+        "opt4x": 0.14,
+        "glass": 0.08,
+        "dists": 0.14,
+        "fft": 0.12,
+        "kaiko_feat": 0.12,
+        "adv": 0.12,
+        "grad": 0.04,
+    }
+    DEFAULT_CLAMPS: Dict[str, Tuple[float, float]] = {
+        "l1": (1.80, 1.80),
+        "opt4x": (0.40, 2.50),
+        "glass": (0.25, 1.50),
+        "dists": (0.015, 0.25),
+        "fft": (0.10, 1.50),
+        "kaiko_feat": (0.02, 0.35),
+        "adv": (0.05, 1.50),
+        "grad": (0.05, 0.80),
+    }
+
+    def __init__(
+        self,
+        anchor_key: str = "l1",
+        anchor_lambda: float = 1.80,
+        d_prewarm_start: int = 400,
+        adv_ramp_start: int = 500,
+        adv_ramp_end: int = 1000,
+        fft_ramp_end: int = 400,
+        update_every: int = 25,
+        ema_decay: float = 0.95,
+        budget: Optional[Dict[str, float]] = None,
+    ) -> None:
+        self.anchor_key = anchor_key
+        self.anchor_lambda = float(anchor_lambda)
+        self.d_prewarm_start = int(d_prewarm_start)
+        self.adv_ramp_start = int(adv_ramp_start)
+        self.adv_ramp_end = int(adv_ramp_end)
+        self.fft_ramp_end = int(fft_ramp_end)
+        self.update_every = max(1, int(update_every))
+        self.ema_decay = float(ema_decay)
+        self.budget = dict(budget or self.DEFAULT_BUDGET)
+        self.ema_norms: Dict[str, float] = {}
+        self.eff_lambdas: Dict[str, float] = {
+            "l1": self.anchor_lambda,
+            "opt4x": 1.20,
+            "glass": 0.60,
+            "dists": 0.05,
+            "fft": 0.40,
+            "kaiko_feat": 0.08,
+            "adv": 0.50,
+            "grad": 0.25,
+        }
+
+    def should_train_d(self, it: int) -> bool:
+        return int(it) >= self.d_prewarm_start
+
+    def schedule_mult(self, key: str, it: int) -> float:
+        if key == "adv":
+            if it < self.adv_ramp_start:
+                return 0.0
+            if it >= self.adv_ramp_end:
+                return 1.0
+            prog = float(it - self.adv_ramp_start) / float(max(1, self.adv_ramp_end - self.adv_ramp_start))
+            return 0.5 * (1.0 - math.cos(math.pi * prog))
+        if key == "fft":
+            if it >= self.fft_ramp_end:
+                return 1.0
+            return 0.25 + 0.75 * (float(it) / float(max(1, self.fft_ramp_end)))
+        return 1.0
+
+    def update_and_combine(
+        self,
+        it: int,
+        losses: Dict[str, torch.Tensor],
+        last_layer_param: torch.nn.Parameter,
+    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        """Update EMA last-layer gradient norms every ``update_every`` steps & return total loss."""
+        do_measure = (int(it) % self.update_every == 0) and last_layer_param.requires_grad
+        if do_measure:
+            for k, lv in losses.items():
+                if not lv.requires_grad or float(lv.detach().item()) <= 1e-12:
+                    continue
+                if self.schedule_mult(k, it) <= 0.0:
+                    continue
+                g = torch.autograd.grad(lv.float(), last_layer_param, retain_graph=True, allow_unused=True)[0]
+                if g is None:
+                    continue
+                gn = float(g.detach().float().norm().item())
+                if math.isfinite(gn) and gn > 1e-12:
+                    if k not in self.ema_norms:
+                        self.ema_norms[k] = gn
+                    else:
+                        self.ema_norms[k] = self.ema_decay * self.ema_norms[k] + (1.0 - self.ema_decay) * gn
+
+            g_anc = self.ema_norms.get(self.anchor_key, 0.0)
+            p_anc = self.budget.get(self.anchor_key, 0.24)
+            if g_anc > 1e-12:
+                target_total_g = self.anchor_lambda * g_anc / max(1e-6, p_anc)
+                for k, p_k in self.budget.items():
+                    if k == self.anchor_key:
+                        self.eff_lambdas[k] = self.anchor_lambda
+                        continue
+                    gk = self.ema_norms.get(k, 0.0)
+                    if gk > 1e-12:
+                        raw_lam = (p_k * target_total_g) / gk
+                        lo, hi = self.DEFAULT_CLAMPS.get(k, (0.01, 5.0))
+                        self.eff_lambdas[k] = float(min(hi, max(lo, raw_lam)))
+
+        total = torch.zeros((), device=last_layer_param.device, dtype=torch.float32)
+        lam_logs: Dict[str, float] = {}
+        for k, lv in losses.items():
+            w = self.eff_lambdas.get(k, 0.0) * self.schedule_mult(k, it)
+            if w > 0.0:
+                total = total + w * lv.float()
+            lam_logs[f"lam_{k}"] = round(w, 5)
+        return total, lam_logs
+
+    def state_dict(self) -> Dict[str, Any]:
+        return {"ema_norms": dict(self.ema_norms), "eff_lambdas": dict(self.eff_lambdas)}
+
+    def load_state_dict(self, st: Dict[str, Any]) -> None:
+        self.ema_norms = {str(k): float(v) for k, v in dict(st.get("ema_norms", {})).items()}
+        self.eff_lambdas.update({str(k): float(v) for k, v in dict(st.get("eff_lambdas", {})).items()})
+
+
 # ----------------------------------------------------------------------------- trainer
 class SRTrainer:
     """End-to-end trainer for ``4X THÔ -> 10X H&E`` 2.5x Optical Super-Resolution."""
@@ -557,6 +714,7 @@ class SRTrainer:
         ).to(self.dev)
 
         init_4x = str(getattr(a, "init_4x_ckpt", "") or "").strip()
+        self._warm_started = bool(init_4x)
         if init_4x:
             rep = self.G.load_from_resnet_generator(init_4x)
             print(f"[sr_init] ({sr_arch}) warm-start from 4X ckpt {init_4x}: {rep}", flush=True)
@@ -593,6 +751,16 @@ class SRTrainer:
         self.opt_cons_loss = LowPassOpticalConsistencyLoss(sigma=float(a.opt_sigma)).to(self.dev)
         self.dists_loss = VGGDistsLoss(load_weights=(float(a.lambda_dists) > 0.0)).to(self.dev)
         self.lecam = LeCamEMA(decay=0.99)
+        self.use_adaptive_grad = bool(getattr(a, "adaptive_grad", 1))
+        self.grad_cal = SRAdaptiveGradCalibrator(
+            anchor_key="l1",
+            anchor_lambda=float(a.lambda_l1),
+            d_prewarm_start=int(getattr(a, "d_prewarm_start", 400)),
+            adv_ramp_start=int(getattr(a, "adv_ramp_start", 500)),
+            adv_ramp_end=int(getattr(a, "adv_ramp_end", 1000)),
+            fft_ramp_end=int(getattr(a, "fft_ramp_end", 400)),
+            update_every=int(getattr(a, "grad_cal_every", 25)),
+        )
 
         self.amp = self.dev.type == "cuda" and bool(a.amp)
         self.amp_dtype = torch.bfloat16 if (self.amp and torch.cuda.is_bf16_supported()) else torch.float16
@@ -630,6 +798,16 @@ class SRTrainer:
         for pg in self.opt_d.param_groups:
             pg["lr"] = lr * d_scale * float(pg.get("lr_mult", 1.0))
 
+    def _get_last_layer_param(self) -> nn.Parameter:
+        sr_head = getattr(self.G, "sr_head", None)
+        out_conv = getattr(sr_head, "out_conv", None) if sr_head is not None else None
+        if out_conv is not None and hasattr(out_conv, "weight") and out_conv.weight.requires_grad:
+            return out_conv.weight
+        trainable = [p for p in self.G.parameters() if p.requires_grad]
+        if not trainable:
+            raise RuntimeError("SR generator has no trainable parameters")
+        return trainable[-1]
+
     def _checkpoint_payload(self) -> Dict[str, Any]:
         return {
             "it": self.it,
@@ -640,6 +818,9 @@ class SRTrainer:
             "opt_g": self.opt_g.state_dict(),
             "opt_d": self.opt_d.state_dict(),
             "lecam": self.lecam.state_dict(),
+            "grad_cal": self.grad_cal.state_dict(),
+            "scaler_g": self.scaler_g.state_dict(),
+            "scaler_d": self.scaler_d.state_dict(),
             "args": vars(self.a),
         }
 
@@ -709,6 +890,18 @@ class SRTrainer:
         self.opt_d.load_state_dict(ck["opt_d"])
         if "lecam" in ck:
             self.lecam.load_state_dict(ck["lecam"])
+        if "grad_cal" in ck:
+            self.grad_cal.load_state_dict(ck["grad_cal"])
+        if "scaler_g" in ck:
+            try:
+                self.scaler_g.load_state_dict(ck["scaler_g"])
+            except Exception:
+                pass
+        if "scaler_d" in ck:
+            try:
+                self.scaler_d.load_state_dict(ck["scaler_d"])
+            except Exception:
+                pass
         self.it = int(ck["it"])
         self.best_val_l1 = float(ck.get("best_val_l1", float("inf")))
         print(f"[sr_resume] from {newest} at iter {self.it} (best_val_l1={self.best_val_l1:.4f})", flush=True)
@@ -741,7 +934,10 @@ class SRTrainer:
         # 1) Discriminator step (mix 50% Real 10X H&E + 50% Teacher 10X H&E when real bank provided)
         loss_d_gan = torch.zeros((), device=self.dev)
         loss_lecam = torch.zeros((), device=self.dev)
-        if float(a.lambda_adv) > 0.0:
+        run_d_step = float(a.lambda_adv) > 0.0 and (
+            (not self.use_adaptive_grad) or self.grad_cal.should_train_d(self.it)
+        )
+        if run_d_step:
             if real_10x_he is not None and real_10x_he.shape[0] > 0:
                 r10 = real_10x_he.to(self.dev, non_blocking=True)
                 n_half = max(1, bsz // 2)
@@ -766,9 +962,12 @@ class SRTrainer:
             self.scaler_d.step(self.opt_d)
             self.scaler_d.update()
 
-        # 2) Generator step (SR-Loss-v2: shift-tolerant CoBi-Patch-L1 + Focal Log-FFT + Masked Coarse-DISTS + Kaiko-CoBi)
+        # 2) Generator step (SR-Loss-v2.1: stabilized DISTS + mean-norm nuclear FFT + adaptive grad calibrator)
         self.D.eval()
         self.D.requires_grad_(False)
+        adv_active = float(a.lambda_adv) > 0.0 and (
+            (not self.use_adaptive_grad) or self.grad_cal.schedule_mult("adv", self.it) > 0.0
+        )
         with ac:
             l_l1 = shift_tolerant_patch_l1_loss(
                 pred_10x,
@@ -799,7 +998,7 @@ class SRTrainer:
                 if float(getattr(a, "lambda_kaiko_feat", 0.25)) > 0.0
                 else torch.zeros((), device=self.dev)
             )
-            l_adv = lsgan_g_loss(self.D(pred_10x)) if float(a.lambda_adv) > 0.0 else torch.zeros((), device=self.dev)
+            l_adv = lsgan_g_loss(self.D(pred_10x)) if adv_active else torch.zeros((), device=self.dev)
             l_opt = (
                 self.opt_cons_loss(pred_10x, y10, lr_hw=lr_hw)
                 if float(a.lambda_opt) > 0.0
@@ -811,15 +1010,38 @@ class SRTrainer:
                 else torch.zeros((), device=self.dev)
             )
 
+        lam_logs: Dict[str, float] = {}
+        if self.use_adaptive_grad:
+            active_losses: Dict[str, torch.Tensor] = {}
+            if float(a.lambda_l1) > 0.0:
+                active_losses["l1"] = l_l1
+            if float(a.lambda_opt) > 0.0:
+                active_losses["opt4x"] = l_opt
+            if float(a.lambda_glass) > 0.0:
+                active_losses["glass"] = l_glass
+            if float(a.lambda_dists) > 0.0 and self.dists_loss.enabled:
+                active_losses["dists"] = l_dists
+            if float(getattr(a, "lambda_fft", 0.35)) > 0.0:
+                active_losses["fft"] = l_fft
+            if float(getattr(a, "lambda_kaiko_feat", 0.25)) > 0.0:
+                active_losses["kaiko_feat"] = l_kaiko_feat
+            if float(a.lambda_adv) > 0.0:
+                active_losses["adv"] = l_adv
+            if float(a.lambda_grad) > 0.0:
+                active_losses["grad"] = l_grad
+            loss_g, lam_logs = self.grad_cal.update_and_combine(
+                self.it, active_losses, self._get_last_layer_param()
+            )
+        else:
             loss_g = (
-                float(a.lambda_l1) * l_l1
-                + float(getattr(a, "lambda_fft", 0.35)) * l_fft
-                + float(a.lambda_grad) * l_grad
-                + float(a.lambda_dists) * l_dists
-                + float(getattr(a, "lambda_kaiko_feat", 0.25)) * l_kaiko_feat
-                + float(a.lambda_adv) * l_adv
-                + float(a.lambda_opt) * l_opt
-                + float(a.lambda_glass) * l_glass
+                float(a.lambda_l1) * l_l1.float()
+                + float(getattr(a, "lambda_fft", 0.35)) * l_fft.float()
+                + float(a.lambda_grad) * l_grad.float()
+                + float(a.lambda_dists) * l_dists.float()
+                + float(getattr(a, "lambda_kaiko_feat", 0.25)) * l_kaiko_feat.float()
+                + float(a.lambda_adv) * l_adv.float()
+                + float(a.lambda_opt) * l_opt.float()
+                + float(a.lambda_glass) * l_glass.float()
             )
 
         self.opt_g.zero_grad(set_to_none=True)
@@ -827,9 +1049,9 @@ class SRTrainer:
         self.scaler_g.step(self.opt_g)
         self.scaler_g.update()
 
-        ema_update(self.G_ema, self.G, float(a.ema), step=self.it)
+        ema_update(self.G_ema, self.G, float(a.ema), step=self.it, warm_started=self._warm_started)
 
-        vals = {
+        vals: Dict[str, float] = {
             "d": float(loss_d_gan.detach().item()),
             "lecam": float(loss_lecam.detach().item()),
             "g_total": float(loss_g.detach().item()),
@@ -843,6 +1065,7 @@ class SRTrainer:
             "glass": float(l_glass.detach().item()),
             "lr": lr,
         }
+        vals.update(lam_logs)
         self.it += 1
         if not all(math.isfinite(v) for v in vals.values()):
             raise FloatingPointError(f"non-finite SR loss at iter {self.it}: {vals}")
@@ -1034,7 +1257,13 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--lr-d", type=float, default=1e-4)
     ap.add_argument("--trunk-lr-mult", type=float, default=0.25)
     ap.add_argument("--freeze-trunk-iters", type=int, default=300)
-    ap.add_argument("--ema", type=float, default=0.995)
+    ap.add_argument("--ema", "--ema-decay", dest="ema", type=float, default=0.995)
+    ap.add_argument("--adaptive-grad", type=int, default=1, help="Enable SRAdaptiveGradCalibrator + 3-stage warmup (1/0)")
+    ap.add_argument("--d-prewarm-start", type=int, default=400, help="Iter to start discriminator prewarm when --adaptive-grad=1")
+    ap.add_argument("--adv-ramp-start", type=int, default=500, help="Iter to begin cosine Adv ramp for G")
+    ap.add_argument("--adv-ramp-end", type=int, default=1000, help="Iter when cosine Adv ramp reaches 1.0")
+    ap.add_argument("--fft-ramp-end", type=int, default=400, help="Iter when nuclear-band Log-FFT ramp reaches 1.0")
+    ap.add_argument("--grad-cal-every", type=int, default=25, help="Interval (iters) to measure last-layer grad norms")
     ap.add_argument("--ngf", type=int, default=64)
     ap.add_argument("--n-blocks", type=int, default=9)
     ap.add_argument("--ndf", type=int, default=64)

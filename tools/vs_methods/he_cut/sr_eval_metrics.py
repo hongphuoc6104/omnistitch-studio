@@ -155,7 +155,12 @@ def compute_cross_frc(
     if abs(dy) > 1e-6 or abs(dx) > 1e-6:
         fy_u = np.fft.fftfreq(h, d=1.0)[:, None]
         fx_u = np.fft.fftfreq(w, d=1.0)[None, :]
-        F1_u = F1_u * np.exp(1j * 2.0 * math.pi * (fy_u * dy + fx_u * dx))
+        phase = np.exp(1j * 2.0 * math.pi * (fy_u * dy + fx_u * dx))
+        if h % 2 == 0:
+            phase[h // 2, :] = 1.0
+        if w % 2 == 0:
+            phase[:, w // 2] = 1.0
+        F1_u = F1_u * phase
 
     F1 = np.fft.fftshift(F1_u)
     F2 = np.fft.fftshift(np.fft.fft2(u2))
@@ -184,7 +189,7 @@ def compute_cross_frc(
         diff = curve - thr
         s = min(start_idx, len(diff) - 1)
         if diff[s] < 0.0:
-            return float(freqs[s])
+            return 0.0
         for i in range(s + 1, len(diff)):
             if diff[i] < 0.0:
                 d0, d1 = float(diff[i - 1]), float(diff[i])
@@ -199,8 +204,11 @@ def compute_cross_frc(
 
     hf_sel = (freqs >= 0.20) & (freqs <= 0.45)
     if bool(hf_sel.any()):
-        incoh_power = np.sum(p1_r[hf_sel] * (1.0 - np.maximum(frc_raw[hf_sel], 0.0) ** 2))
-        hf_halluc = float(incoh_power / (np.sum(p2_r[hf_sel]) + 1e-12))
+        ref_hf_power = float(np.sum(p2_r[hf_sel]))
+        ref_total_power = float(np.sum(p2_r))
+        parseval_floor = 1e-5 * float(h * w) * float(h * w)
+        incoh_power = float(np.sum(p1_r[hf_sel] * (1.0 - np.maximum(frc_raw[hf_sel], 0.0) ** 2)))
+        hf_halluc = float(incoh_power / max(ref_hf_power, 1e-4 * ref_total_power, parseval_floor))
     else:
         hf_halluc = 0.0
 
@@ -410,16 +418,19 @@ def evaluate_isotopic_triplet(
     pixel_size_um: float = 0.85,
 ) -> Dict[str, Any]:
     """Full Q1 evaluation on one co-registered ``(Arm A, Arm B, Arm C)`` triplet at 10X pitch."""
-    dy, dx = estimate_shared_lowpass_subpixel_shift(arm_a_10x, arm_c_10x, m_glass=m_glass_10x)
-    frc_ac = compute_cross_frc(arm_a_10x, arm_c_10x, m_glass=m_glass_10x, pixel_size_um=pixel_size_um, align_shift=(dy, dx))
-    frc_bc = compute_cross_frc(arm_b_10x, arm_c_10x, m_glass=m_glass_10x, pixel_size_um=pixel_size_um, align_shift=(dy, dx))
+    dy_a, dx_a = estimate_shared_lowpass_subpixel_shift(arm_a_10x, arm_c_10x, m_glass=m_glass_10x)
+    dy_b, dx_b = estimate_shared_lowpass_subpixel_shift(arm_b_10x, arm_c_10x, m_glass=m_glass_10x)
+    frc_ac = compute_cross_frc(arm_a_10x, arm_c_10x, m_glass=m_glass_10x, pixel_size_um=pixel_size_um, align_shift=(dy_a, dx_a))
+    frc_bc = compute_cross_frc(arm_b_10x, arm_c_10x, m_glass=m_glass_10x, pixel_size_um=pixel_size_um, align_shift=(dy_b, dx_b))
     morph_ac = compute_morphometry_parity(arm_a_10x, arm_c_10x, m_tissue=m_tissue_10x, m_glass=m_glass_10x)
     morph_bc = compute_morphometry_parity(arm_b_10x, arm_c_10x, m_tissue=m_tissue_10x, m_glass=m_glass_10x)
     opt_a = compute_optical_reproj_and_lapvar(arm_a_10x, arm_c_10x, pred_4x_native, m_tissue_10x)
     opt_b = compute_optical_reproj_and_lapvar(arm_b_10x, arm_c_10x, pred_4x_native, m_tissue_10x)
 
     return {
-        "shared_lowpass_shift_px": [round(dy, 3), round(dx, 3)],
+        "shared_lowpass_shift_px": [round(dy_a, 3), round(dx_a, 3)],
+        "arm_a_shift_px": [round(dy_a, 3), round(dx_a, 3)],
+        "arm_b_shift_px": [round(dy_b, 3), round(dx_b, 3)],
         "arm_a": {"frc_vs_c": frc_ac, "morph_vs_c": morph_ac, "optics": opt_a},
         "arm_b": {"frc_vs_c": frc_bc, "morph_vs_c": morph_bc, "optics": opt_b},
         "sr_gain_b_minus_a": {

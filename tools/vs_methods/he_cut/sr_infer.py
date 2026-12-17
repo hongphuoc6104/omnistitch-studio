@@ -183,10 +183,25 @@ def sr_infer_tiled(
     h_out = int(round(float(h_in) * eff_scale))
     w_out = int(round(float(w_in) * eff_scale))
 
-    th = min(int(tile_in), h_in)
-    tw = min(int(tile_in), w_in)
+    # Enforce even/mult-4 tile grid parity so y0 * 2.5 is always exact integer (zero -0.5px seam).
+    pad_b = (-h_in) % 4 if abs(eff_scale - 2.5) < 1e-3 else 0
+    pad_r = (-w_in) % 4 if abs(eff_scale - 2.5) < 1e-3 else 0
+    h_work, w_work = h_in + pad_b, w_in + pad_r
+    if pad_b > 0 or pad_r > 0:
+        rgb_work = np.pad(rgb, ((0, pad_b), (0, pad_r), (0, 0)), mode="reflect")
+    else:
+        rgb_work = rgb
+
+    th = min(int(tile_in), h_work)
+    tw = min(int(tile_in), w_work)
+    if abs(eff_scale - 2.5) < 1e-3:
+        th = max(4, (th // 4) * 4) if h_work >= 4 else h_work
+        tw = max(4, (tw // 4) * 4) if w_work >= 4 else w_work
     ov_y = min(int(overlap_in), th - 1) if th > 1 else 0
     ov_x = min(int(overlap_in), tw - 1) if tw > 1 else 0
+    if abs(eff_scale - 2.5) < 1e-3:
+        ov_y = (ov_y // 4) * 4 if th > 4 else ov_y
+        ov_x = (ov_x // 4) * 4 if tw > 4 else ov_x
 
     if device is None:
         p = next(model.parameters(), None)
@@ -199,33 +214,35 @@ def sr_infer_tiled(
     use_amp = dev.type == "cuda" and bool(amp)
     amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
 
-    y_starts = compute_tile_starts(h_in, th, ov_y)
-    x_starts = compute_tile_starts(w_in, tw, ov_x)
+    y_starts = compute_tile_starts(h_work, th, ov_y)
+    x_starts = compute_tile_starts(w_work, tw, ov_x)
+    h_work_out = int(round(float(h_work) * eff_scale))
+    w_work_out = int(round(float(w_work) * eff_scale))
 
     y_out_spans: List[Tuple[int, int]] = [
-        (int(round(y0 * eff_scale)), min(h_out, int(round((y0 + th) * eff_scale)))) for y0 in y_starts
+        (int(round(y0 * eff_scale)), min(h_work_out, int(round((y0 + th) * eff_scale)))) for y0 in y_starts
     ]
     x_out_spans: List[Tuple[int, int]] = [
-        (int(round(x0 * eff_scale)), min(w_out, int(round((x0 + tw) * eff_scale)))) for x0 in x_starts
+        (int(round(x0 * eff_scale)), min(w_work_out, int(round((x0 + tw) * eff_scale)))) for x0 in x_starts
     ]
 
-    use_memmap = (h_out * w_out) > int(max_ram_pixels)
+    use_memmap = (h_work_out * w_work_out) > int(max_ram_pixels)
     tmpdir_ctx = tempfile.TemporaryDirectory(prefix="he_cut_sr_infer_") if use_memmap else None
     acc: Any = None
     wsum: Any = None
     try:
         if use_memmap and tmpdir_ctx is not None:
             td = Path(tmpdir_ctx.name)
-            acc = np.memmap(str(td / "acc.dat"), dtype=np.float32, mode="w+", shape=(h_out, w_out, 3))
-            wsum = np.memmap(str(td / "wsum.dat"), dtype=np.float32, mode="w+", shape=(h_out, w_out))
+            acc = np.memmap(str(td / "acc.dat"), dtype=np.float32, mode="w+", shape=(h_work_out, w_work_out, 3))
+            wsum = np.memmap(str(td / "wsum.dat"), dtype=np.float32, mode="w+", shape=(h_work_out, w_work_out))
             # Zero in row chunks to avoid peaking RAM during memmap init
-            for rs in range(0, h_out, 512):
-                re = min(h_out, rs + 512)
+            for rs in range(0, h_work_out, 512):
+                re = min(h_work_out, rs + 512)
                 acc[rs:re] = 0.0
                 wsum[rs:re] = 0.0
         else:
-            acc = np.zeros((h_out, w_out, 3), dtype=np.float32)
-            wsum = np.zeros((h_out, w_out), dtype=np.float32)
+            acc = np.zeros((h_work_out, w_work_out, 3), dtype=np.float32)
+            wsum = np.zeros((h_work_out, w_work_out), dtype=np.float32)
 
         for yi, y0 in enumerate(y_starts):
             yo0, yo1 = y_out_spans[yi]
@@ -242,7 +259,7 @@ def sr_infer_tiled(
                 wx = make_1d_blend_weights(two, prev_xo_end, next_xo_start, xo0, mode=blend)
                 w2d = wy[:, None] * wx[None, :]  # (tho, two)
 
-                patch = np.ascontiguousarray(rgb[y0 : y0 + th, x0 : x0 + tw])
+                patch = np.ascontiguousarray(rgb_work[y0 : y0 + th, x0 : x0 + tw])
                 t = torch.from_numpy(patch).permute(2, 0, 1).unsqueeze(0).to(dev, dtype=torch.float32)
                 t = (t / 127.5 - 1.0) if is_u8 else (t * 2.0 - 1.0)
                 t_pad, ph, pw = _pad_to_multiple(t, mult=4)
@@ -277,28 +294,21 @@ def sr_infer_tiled(
         row_step = 512
         for rs in range(0, h_out, row_step):
             re = min(h_out, rs + row_step)
-            blk = np.clip(acc[rs:re] / np.maximum(wsum[rs:re, :, None], 1e-8), 0.0, 1.0)
+            blk = np.clip(acc[rs:re, :w_out] / np.maximum(wsum[rs:re, :w_out, None], 1e-8), 0.0, 1.0)
             if is_u8:
                 out[rs:re] = np.clip(blk * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
             else:
                 out[rs:re] = blk.astype(np.float32)
 
         if int(dust_lock) > 0:
-            locked = apply_isolated_micro_dust_lock(
+            out = apply_isolated_micro_dust_lock(
                 rgb,
                 out,
                 max_dust_area=int(dust_lock),
                 min_glass_surround=float(min_glass_surround),
                 feather_px=int(feather_px),
+                in_place=(out_memmap_path is not None),
             )
-            if out_memmap_path is not None:
-                for rs in range(0, h_out, row_step):
-                    re = min(h_out, rs + row_step)
-                    out[rs:re] = locked[rs:re]
-                if hasattr(out, "flush"):
-                    out.flush()
-            else:
-                out = locked
         elif out_memmap_path is not None and hasattr(out, "flush"):
             out.flush()
 

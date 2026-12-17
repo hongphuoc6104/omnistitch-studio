@@ -42,6 +42,7 @@ import importlib
 import json
 import math
 from pathlib import Path
+import re
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
 import cv2
@@ -1124,7 +1125,8 @@ class FrozenValBank:
                 "Refusing to open sealed 'test' split without explicit allow_sealed_test=True "
                 "(pass --allow-sealed-test only for the final locked 1-shot test evaluation)."
             )
-        if self.split == "val" and "test" in self.bank_dir.name.lower().split("_"):
+        path_tokens = [tok for part in self.bank_dir.parts for tok in re.split(r"[^a-z0-9]+", part.lower()) if tok]
+        if self.split == "val" and "test" in path_tokens:
             raise ValueError(f"Refusing to score on test bank directory: {self.bank_dir}")
 
         meta_path = self.bank_dir / f"{self.split}_meta.json"
@@ -1226,26 +1228,37 @@ def kid_bootstrap_ci(
             "n_boot": int(n_boot),
         }
 
+    # Exact unbiased U-statistic point estimate on full feature sets (precomputed Gram matrices).
+    kxx_full = (f1_d @ f1_d.T / float(d) + 1.0) ** 3
+    kyy_full = (f2_d @ f2_d.T / float(d) + 1.0) ** 3
+    kxy_full = (f1_d @ f2_d.T / float(d) + 1.0) ** 3
+    point_kid = float(
+        (kxx_full.sum() - kxx_full.diag().sum()) / float(n1 * (n1 - 1))
+        + (kyy_full.sum() - kyy_full.diag().sum()) / float(n2 * (n2 - 1))
+        - 2.0 * kxy_full.mean()
+    )
+
     rng = np.random.default_rng(seed)
     vals: List[float] = []
     for _ in range(int(n_boot)):
         idx1 = rng.integers(0, n1, size=m)
         idx2 = rng.integers(0, n2, size=m)
-        x = f1_d[idx1]
-        y = f2_d[idx2]
-        kxx = (x @ x.T / d + 1.0) ** 3
-        kyy = (y @ y.T / d + 1.0) ** 3
-        kxy = (x @ y.T / d + 1.0) ** 3
-        s = (
-            (kxx.sum() - kxx.diag().sum() + kyy.sum() - kyy.diag().sum()) / (m * (m - 1))
-            - 2.0 * kxy.mean()
-        )
+        # Mask out ALL duplicate-index self-collisions (idx[a] == idx[b]) so with-replacement
+        # bootstrap replicates remain strictly unbiased (zero +O(1/N) collision inflation).
+        m1 = torch.from_numpy(idx1[:, None] != idx1[None, :])
+        m2 = torch.from_numpy(idx2[:, None] != idx2[None, :])
+        if not bool(m1.any()) or not bool(m2.any()):
+            continue
+        kxx = kxx_full[idx1][:, idx1]
+        kyy = kyy_full[idx2][:, idx2]
+        kxy = kxy_full[idx1][:, idx2]
+        s = kxx[m1].mean() + kyy[m2].mean() - 2.0 * kxy.mean()
         vals.append(float(s))
 
-    arr = np.asarray(vals, dtype=np.float64)
+    arr = np.asarray(vals, dtype=np.float64) if vals else np.asarray([point_kid], dtype=np.float64)
     ci_low, ci_high = np.percentile(arr, [2.5, 97.5])
     return {
-        "kid": float(arr.mean()),
+        "kid": point_kid,
         "std": float(arr.std(ddof=1)) if len(arr) > 1 else 0.0,
         "ci_low": float(ci_low),
         "ci_high": float(ci_high),
@@ -1673,8 +1686,9 @@ class TournamentScorer:
             )
             half = self._real_phikon.shape[0] // 2
             if half >= 2:
+                perm = np.random.default_rng(self.seed + 17).permutation(self._real_phikon.shape[0])
                 floors["kid_phikon_v2_he_split"] = kid_bootstrap_ci(
-                    self._real_phikon[:half], self._real_phikon[half:], self.n_boot, self.sub_size, self.seed
+                    self._real_phikon[perm[:half]], self._real_phikon[perm[half:]], self.n_boot, self.sub_size, self.seed
                 )
         if self._real_inception is not None and self._tho_inception is not None:
             floors["kid_inception_tho_vs_he"] = kid_bootstrap_ci(
@@ -1682,8 +1696,9 @@ class TournamentScorer:
             )
             half = self._real_inception.shape[0] // 2
             if half >= 2:
+                perm = np.random.default_rng(self.seed + 17).permutation(self._real_inception.shape[0])
                 floors["kid_inception_he_split"] = kid_bootstrap_ci(
-                    self._real_inception[:half], self._real_inception[half:], self.n_boot, self.sub_size, self.seed
+                    self._real_inception[perm[:half]], self._real_inception[perm[half:]], self.n_boot, self.sub_size, self.seed
                 )
         self._ref_floors = floors
 

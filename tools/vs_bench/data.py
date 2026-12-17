@@ -922,8 +922,11 @@ def align_misaligned_pair_3x3(
         except cv2.error:
             pass
 
-    S_up = np.array([[float(ds), 0.0, 0.0], [0.0, float(ds), 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-    S_dn = np.array([[1.0 / float(ds), 0.0, 0.0], [0.0, 1.0 / float(ds), 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    sx = float(w) / float(sh_w)
+    sy = float(h) / float(sh_h)
+    inv_sx, inv_sy = 1.0 / sx, 1.0 / sy
+    S_up = np.array([[sx, 0.0, 0.5 * (sx - 1.0)], [0.0, sy, 0.5 * (sy - 1.0)], [0.0, 0.0, 1.0]], dtype=np.float64)
+    S_dn = np.array([[inv_sx, 0.0, 0.5 * (inv_sx - 1.0)], [0.0, inv_sy, 0.5 * (inv_sy - 1.0)], [0.0, 0.0, 1.0]], dtype=np.float64)
     H_native_3x3 = S_up @ best_H_small @ S_dn
     H_native_3x3 /= H_native_3x3[2, 2]
 

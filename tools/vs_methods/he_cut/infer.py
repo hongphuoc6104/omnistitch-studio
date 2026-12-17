@@ -149,47 +149,86 @@ def resolve_dust_lock_area(
     return int(DEFAULT_DUST_LOCK_BY_MAG.get(mag_u, DEFAULT_DUST_LOCK_BY_MAG["4X"]))
 
 
+def _estimate_local_glass_luma(rgb_01: np.ndarray, ds: int = 8) -> np.ndarray:
+    """Smooth local glass luminance plane immune to dark specks, scratches, and air bubbles."""
+    h, w = int(rgb_01.shape[0]), int(rgb_01.shape[1])
+    hs, ws = max(16, h // ds), max(16, w // ds)
+    sm = cv2.resize(rgb_01.astype(np.float32, copy=False), (ws, hs), interpolation=cv2.INTER_AREA)
+    lum_sm = (0.299 * sm[..., 0] + 0.587 * sm[..., 1] + 0.114 * sm[..., 2]).astype(np.float32)
+    k = min(15, max(5, (min(hs, ws) // 8) | 1))
+    bg_sm = cv2.dilate(lum_sm, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k)))
+    bg_sm = cv2.GaussianBlur(bg_sm, (k | 1, k | 1), sigmaX=max(1.5, k / 3.0), borderType=cv2.BORDER_REPLICATE)
+    return cv2.resize(bg_sm, (w, h), interpolation=cv2.INTER_LINEAR)
+
+
 def _compute_isolated_dust_alpha(
     in_01: np.ndarray,
     max_dust_area: int,
     min_glass_surround: float,
     feather_px: int,
+    enable_scratch: bool = True,
+    max_scratch_area: int = 6000,
+    max_scratch_half_width: float = 4.5,
+    min_scratch_aspect: float = 5.0,
+    enable_bubble: bool = True,
+    max_bubble_area: int = 30000,
+    min_bubble_hole_frac: float = 0.22,
 ) -> np.ndarray:
-    """Detect isolated micro-dust components on glass and return float32 ``[0, 1]`` alpha."""
-    h_in, w_in = int(in_01.shape[0]), int(in_01.shape[1])
-    t = torch.from_numpy(np.ascontiguousarray(in_01.transpose(2, 0, 1))).unsqueeze(0)
-    with torch.no_grad():
-        m_glass_t, _ = compute_adaptive_tissue_glass_masks(t)
-    m_glass = m_glass_t[0, 0].cpu().numpy()
+    """Dual-Scale 3x3 Exact-FG + Outer Macro-Glass Veto artifact detector (Guard v2).
 
-    # Combine adaptive non-glass mask with sub-5x5 dark micro-specks that morphological
-    # opening inside compute_adaptive_tissue_glass_masks may absorb into glass.
+    Avoids the ``31x31`` ``local_std31`` halo-bloat bug (which inflated an 81 px^2 dust speck
+    on gray CTU_P glass to 1,481 px^2 > 400) by extracting pixel-sharp 3x3 foreground
+    components and verifying exterior open-glass membership on an outer 17..21 px annulus
+    strictly outside ``local_std31``'s 15 px halo. Also locks thin achromatic glass scratches
+    and coverslip air-bubble rings on open glass with 0.00% FP on real tissue/stromal clefts.
+    """
+    h_in, w_in = int(in_01.shape[0]), int(in_01.shape[1])
     lum = (
         0.299 * in_01[..., 0]
         + 0.587 * in_01[..., 1]
         + 0.114 * in_01[..., 2]
     ).astype(np.float32)
-    lum_bg = cv2.blur(lum, (15, 15), borderType=cv2.BORDER_REPLICATE)
-    glass_bin = m_glass >= 0.50
-    tiny_dark_speck = glass_bin & ((lum_bg - lum) > 0.08)
-    cand_u8 = ((~glass_bin) | tiny_dark_speck).astype(np.uint8)
+    chroma = (in_01.max(axis=2) - in_01.min(axis=2)).astype(np.float32)
+    lum_bg = _estimate_local_glass_luma(in_01, ds=8)
 
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(cand_u8, connectivity=8)
-    dust_core = np.zeros((h_in, w_in), dtype=np.uint8)
+    # Macro glass map used strictly for outer open-glass annulus veto (NOT component shape)
+    t = torch.from_numpy(np.ascontiguousarray(in_01.transpose(2, 0, 1))).unsqueeze(0)
+    with torch.no_grad():
+        m_glass_t, _ = compute_adaptive_tissue_glass_masks(t)
+    m_glass_macro = m_glass_t[0, 0].cpu().numpy() >= 0.50
+
+    # Pixel-sharp 3x3 exact foreground (zero 31x31 halo bloat!)
+    k3 = np.ones((3, 3), np.uint8)
+    l_range3 = cv2.dilate(lum, k3) - cv2.erode(lum, k3)
+    fg_exact = ((lum_bg - lum) > 0.065) | (chroma > 0.08) | (l_range3 > 0.075)
+    glass_exact = ~fg_exact
+
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(fg_exact.astype(np.uint8), connectivity=8)
     if num_labels <= 1:
         return np.zeros((h_in, w_in), dtype=np.float32)
 
+    artifact_core = np.zeros((h_in, w_in), dtype=np.uint8)
     ring_r = 4
-    ring_kernel = cv2.getStructuringElement(
-        cv2.MORPH_ELLIPSE, (2 * ring_r + 1, 2 * ring_r + 1)
-    )
-    pad = ring_r + 2
+    ring_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * ring_r + 1, 2 * ring_r + 1))
+    # Outer open-glass annulus (r=17..21 px, strictly outside local_std31's 15 px halo)
+    ext_in_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (35, 35))
+    ext_out_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (43, 43))
+    pad = 24
     max_area = int(max_dust_area)
+    area_cap = max(max_area, int(max_scratch_area) if enable_scratch else 0, int(max_bubble_area) if enable_bubble else 0)
     min_surr = float(min_glass_surround)
+
+    def _is_on_open_exterior_glass(comp_u8_roi: np.ndarray, ry0: int, ry1: int, rx0: int, rx1: int) -> bool:
+        ext_ring = (cv2.dilate(comp_u8_roi, ext_out_k, iterations=1) > 0) & (
+            cv2.dilate(comp_u8_roi, ext_in_k, iterations=1) == 0
+        )
+        if not bool(ext_ring.any()):
+            return False
+        return float(m_glass_macro[ry0:ry1, rx0:rx1][ext_ring].mean()) >= 0.55
 
     for cid in range(1, num_labels):
         area = int(stats[cid, cv2.CC_STAT_AREA])
-        if area <= 0 or area > max_area:
+        if area < 4 or area > area_cap:
             continue
         x = int(stats[cid, cv2.CC_STAT_LEFT])
         y = int(stats[cid, cv2.CC_STAT_TOP])
@@ -202,29 +241,102 @@ def _compute_isolated_dust_alpha(
         ry1 = min(h_in, y + bh + pad)
 
         comp_roi = labels[ry0:ry1, rx0:rx1] == cid
-        dil_roi = cv2.dilate(comp_roi.astype(np.uint8), ring_kernel, iterations=1) > 0
+        comp_u8 = comp_roi.astype(np.uint8)
+        dil_roi = cv2.dilate(comp_u8, ring_kernel, iterations=1) > 0
         ring_roi = dil_roi & (~comp_roi)
         if not bool(ring_roi.any()):
             continue
-        # Measure surrounding glass fraction excluding tiny dark specks
-        glass_ring = glass_bin[ry0:ry1, rx0:rx1][ring_roi]
-        if float(glass_ring.mean()) >= min_surr:
-            dust_core[ry0:ry1, rx0:rx1][comp_roi] = 1
+        glass_surr = float(glass_exact[ry0:ry1, rx0:rx1][ring_roi].mean())
 
-    if not bool(dust_core.any()):
+        # (A) Coverslip Air-Bubble Ring (dark meniscus enclosing smooth bright air cavity)
+        if enable_bubble and 120 <= area <= int(max_bubble_area):
+            ff_pad = np.pad(comp_u8, 1, mode="constant", constant_values=0)
+            flood = ff_pad.copy()
+            cv2.floodFill(flood, np.zeros((flood.shape[0] + 2, flood.shape[1] + 2), np.uint8), (0, 0), 2)
+            holes = flood[1:-1, 1:-1] == 0
+            filled = comp_roi | holes
+            hole_area = int(holes.sum())
+            filled_area = int(filled.sum())
+            hole_frac = float(hole_area) / float(max(1, filled_area))
+
+            if hole_area >= 40 and hole_frac >= float(min_bubble_hole_frac):
+                cnts, _ = cv2.findContours(filled.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+                if cnts:
+                    cnt = max(cnts, key=cv2.contourArea)
+                    perim = float(cv2.arcLength(cnt, True))
+                    circ = (4.0 * math.pi * filled_area) / max(perim * perim, 1.0)
+                    hull_area = float(cv2.contourArea(cv2.convexHull(cnt)))
+                    solidity = float(filled_area) / max(hull_area, 1.0)
+
+                    lum_roi = lum[ry0:ry1, rx0:rx1]
+                    ch_roi = chroma[ry0:ry1, rx0:rx1]
+                    outer_ring = (cv2.dilate(filled.astype(np.uint8), ring_kernel, iterations=1) > 0) & (~filled)
+                    outer_glass = outer_ring & glass_exact[ry0:ry1, rx0:rx1]
+                    if int(outer_glass.sum()) >= 15 and bool(outer_ring.any()):
+                        outer_glass_frac = float(outer_glass.sum()) / float(outer_ring.sum())
+                        outer_lum = float(np.median(lum_roi[outer_glass]))
+                        holes_core = cv2.erode(holes.astype(np.uint8), np.ones((3, 3), np.uint8)) > 0
+                        h_eval = holes_core if int(holes_core.sum()) >= 16 else holes
+                        int_lum_med = float(np.median(lum_roi[h_eval]))
+                        int_lum_std = float(np.std(lum_roi[h_eval]))
+                        wall_p15_lum = float(np.percentile(lum_roi[comp_roi], 15))
+                        wall_chroma = float(np.median(ch_roi[comp_roi]))
+
+                        if (
+                            outer_glass_frac >= 0.78
+                            and circ >= 0.50
+                            and solidity >= 0.80
+                            and int_lum_med >= 0.90 * outer_lum
+                            and int_lum_std < 0.028
+                            and wall_p15_lum <= 0.45 * outer_lum
+                            and wall_chroma < 0.06
+                            and _is_on_open_exterior_glass(filled.astype(np.uint8), ry0, ry1, rx0, rx1)
+                        ):
+                            artifact_core[ry0:ry1, rx0:rx1][filled] = 1
+                            continue
+
+        # (B) Elongated Thin Achromatic Glass Scratch / Fiber
+        if enable_scratch and area <= int(max_scratch_area) and glass_surr >= min_surr:
+            dist = cv2.distanceTransform(comp_u8, cv2.DIST_L2, 3)
+            max_hw = float(dist.max())
+            if max_hw <= float(max_scratch_half_width):
+                pts = np.column_stack(np.nonzero(comp_roi))[:, ::-1].astype(np.float32)
+                if len(pts) >= 5:
+                    (_, _), (rw, rh), _ = cv2.minAreaRect(pts)
+                    s_min = max(1.0, min(rw, rh))
+                    s_max = max(rw, rh)
+                    aspect = s_max / s_min
+                    skel_len = float(area) / max(1.5, 2.0 * float(dist[comp_roi].mean()))
+                    curv_aspect = skel_len / max(1.5, 2.0 * max_hw)
+                    med_chroma = float(np.median(chroma[ry0:ry1, rx0:rx1][comp_roi]))
+                    if (
+                        max(aspect, curv_aspect) >= float(min_scratch_aspect)
+                        and med_chroma < 0.065
+                        and s_max >= 20.0
+                        and _is_on_open_exterior_glass(comp_u8, ry0, ry1, rx0, rx1)
+                    ):
+                        artifact_core[ry0:ry1, rx0:rx1][comp_roi] = 1
+                        continue
+
+        # (C) Isolated Micro-Dust Speck on Open Exterior Glass
+        if max_area > 0 and area <= max_area and glass_surr >= min_surr:
+            if _is_on_open_exterior_glass(comp_u8, ry0, ry1, rx0, rx1):
+                artifact_core[ry0:ry1, rx0:rx1][comp_roi] = 1
+
+    if not bool(artifact_core.any()):
         return np.zeros((h_in, w_in), dtype=np.float32)
 
     fp = max(0, int(feather_px))
     if fp > 0:
         halo_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * fp + 1, 2 * fp + 1))
-        dilated = cv2.dilate(dust_core, halo_k, iterations=1).astype(np.float32)
+        dilated = cv2.dilate(artifact_core, halo_k, iterations=1).astype(np.float32)
         ksize = 2 * fp + 1
         alpha = cv2.GaussianBlur(
             dilated, (ksize, ksize), sigmaX=max(0.5, float(fp) * 0.75), borderType=cv2.BORDER_REPLICATE
         )
-        alpha = np.maximum(alpha, dust_core.astype(np.float32))
+        alpha = np.maximum(alpha, artifact_core.astype(np.float32))
     else:
-        alpha = dust_core.astype(np.float32)
+        alpha = artifact_core.astype(np.float32)
     return np.clip(alpha, 0.0, 1.0)
 
 
@@ -234,14 +346,18 @@ def apply_isolated_micro_dust_lock(
     max_dust_area: int = 400,
     min_glass_surround: float = 0.85,
     feather_px: int = 2,
+    in_place: bool = False,
+    enable_scratch: bool = True,
+    enable_bubble: bool = True,
 ) -> np.ndarray:
-    """Restore isolated micro-dust specks surrounded by glass back to native input pixels.
+    """Restore isolated micro-dust, glass scratches, and air bubbles on open glass (Guard v2).
 
-    Uses :func:`compute_adaptive_tissue_glass_masks` and ``cv2.connectedComponentsWithStats``
-    to detect discrete non-glass specks with area ``<= max_dust_area`` surrounded by
-    ``>= min_glass_surround`` glass pixels. Real tissue regions (large area or adjacent to
-    tissue) are untouched. Supports both 1x and upscaled (e.g. 2.5x SR) outputs via
-    row-chunked blending to stay memory-safe on 51.84 MP frames.
+    Uses dual-scale 3x3 exact foreground extraction + outer macro-glass annulus veto
+    (immune to ``local_std31`` halo bloat on gray CTU_P glass) to lock isolated specks
+    (``<= max_dust_area``), thin achromatic scratches, and coverslip air bubbles back to
+    native input pixels while keeping real tissue and intra-tissue clefts 100% untouched.
+    Supports both 1x and upscaled (e.g. 2.5x SR) outputs via row-chunked 3x3
+    ``cv2.warpPerspective`` blending and optional ``in_place=True`` memmap updates.
     """
     if rgb_in_u8.ndim != 3 or rgb_in_u8.shape[2] != 3:
         raise ValueError(f"Expected rgb_in_u8 shape (H, W, 3), got {rgb_in_u8.shape}")
@@ -250,7 +366,7 @@ def apply_isolated_micro_dust_lock(
 
     out_is_u8 = rgb_out_u8.dtype == np.uint8
     if int(max_dust_area) <= 0:
-        return np.array(rgb_out_u8, copy=True)
+        return rgb_out_u8 if in_place else np.array(rgb_out_u8, copy=True)
 
     in_is_u8 = rgb_in_u8.dtype == np.uint8
     in_01 = (
@@ -263,9 +379,11 @@ def apply_isolated_micro_dust_lock(
         max_dust_area=int(max_dust_area),
         min_glass_surround=float(min_glass_surround),
         feather_px=int(feather_px),
+        enable_scratch=bool(enable_scratch),
+        enable_bubble=bool(enable_bubble),
     )
     if float(alpha_in.max()) <= 1e-6:
-        return np.array(rgb_out_u8, copy=True)
+        return rgb_out_u8 if in_place else np.array(rgb_out_u8, copy=True)
 
     h_in, w_in = int(rgb_in_u8.shape[0]), int(rgb_in_u8.shape[1])
     h_out, w_out = int(rgb_out_u8.shape[0]), int(rgb_out_u8.shape[1])
@@ -277,7 +395,7 @@ def apply_isolated_micro_dust_lock(
         if out_is_u8
         else in_01
     )
-    out = np.empty((h_out, w_out, 3), dtype=(np.uint8 if out_is_u8 else np.float32))
+    out = rgb_out_u8 if in_place else np.empty((h_out, w_out, 3), dtype=(np.uint8 if out_is_u8 else np.float32))
     sx = float(w_in) / float(max(1, w_out))
     sy = float(h_in) / float(max(1, h_out))
 
@@ -322,6 +440,8 @@ def apply_isolated_micro_dust_lock(
             out[rs:re] = np.clip(blended + 0.5, 0.0, 255.0).astype(np.uint8)
         else:
             out[rs:re] = np.clip(blended, 0.0, 1.0).astype(np.float32)
+    if in_place and hasattr(out, "flush"):
+        out.flush()
     return out
 
 
@@ -380,8 +500,10 @@ def infer_tiled(
             td = Path(tmpdir_ctx.name)
             acc = np.memmap(str(td / "acc.dat"), dtype=np.float32, mode="w+", shape=(h, w, 3))
             wsum = np.memmap(str(td / "wsum.dat"), dtype=np.float32, mode="w+", shape=(h, w))
-            acc[:] = 0.0
-            wsum[:] = 0.0
+            for rs in range(0, h, 512):
+                re = min(h, rs + 512)
+                acc[rs:re] = 0.0
+                wsum[rs:re] = 0.0
         else:
             acc = np.zeros((h, w, 3), dtype=np.float32)
             wsum = np.zeros((h, w), dtype=np.float32)

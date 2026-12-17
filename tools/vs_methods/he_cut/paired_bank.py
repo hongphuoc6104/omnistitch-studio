@@ -335,8 +335,9 @@ def align_serial_pair_3x3(
 
     sx = float(w) / float(sh_w)
     sy = float(h) / float(sh_h)
-    S_up = np.array([[sx, 0.0, 0.0], [0.0, sy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-    S_dn = np.array([[1.0 / sx, 0.0, 0.0], [0.0, 1.0 / sy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    inv_sx, inv_sy = 1.0 / sx, 1.0 / sy
+    S_up = np.array([[sx, 0.0, 0.5 * (sx - 1.0)], [0.0, sy, 0.5 * (sy - 1.0)], [0.0, 0.0, 1.0]], dtype=np.float64)
+    S_dn = np.array([[inv_sx, 0.0, 0.5 * (inv_sx - 1.0)], [0.0, inv_sy, 0.5 * (inv_sy - 1.0)], [0.0, 0.0, 1.0]], dtype=np.float64)
     H_native = S_up @ H_small @ S_dn
     H_native /= float(H_native[2, 2])
     is_mirrored = bool(np.linalg.det(H_native[:2, :2]) < 0.0)
@@ -755,8 +756,9 @@ def build_paired_bank(
         sh_w = max(1, w // ds) if ds > 1 else w
         sh_h = max(1, h // ds) if ds > 1 else h
         sx, sy = float(w) / float(sh_w), float(h) / float(sh_h)
-        S_up = np.array([[sx, 0.0, 0.0], [0.0, sy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
-        S_dn = np.array([[1.0 / sx, 0.0, 0.0], [0.0, 1.0 / sy, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        inv_sx, inv_sy = 1.0 / sx, 1.0 / sy
+        S_up = np.array([[sx, 0.0, 0.5 * (sx - 1.0)], [0.0, sy, 0.5 * (sy - 1.0)], [0.0, 0.0, 1.0]], dtype=np.float64)
+        S_dn = np.array([[inv_sx, 0.0, 0.5 * (inv_sx - 1.0)], [0.0, inv_sy, 0.5 * (inv_sy - 1.0)], [0.0, 0.0, 1.0]], dtype=np.float64)
         H_native = S_up @ H_s @ S_dn
         H_native /= float(H_native[2, 2])
 

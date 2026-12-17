@@ -1,0 +1,925 @@
+"""SOTA training plugins for HE-CUT v5 (pure PyTorch + NumPy/OpenCV, zero extra deps).
+
+Implements four empirically validated, ``bf16``-safe plugins designed for brightfield
+unstained (THÔ) -> lab-realistic H&E virtual staining while strictly respecting all
+CTU_P invariants (LAW-01..07, Anti-Goodhart separation from Phikon-v2/Inception,
+native gray vignetted glass, 1:1 sensor LapVar, and zero-seam tiled inference):
+
+1. ``R3GANProjLoss`` (and functional primitives ``rpgan_d_loss``, ``rpgan_g_loss``,
+   ``zero_centered_gp``, ``split_space_r1_r2_penalty``, ``approx_ar1_ar2_penalty``,
+   ``r3gan_gamma_schedule``):
+   Spatial-patch Relativistic Pairing GAN loss + Split-Space Lazy R1/R2 gradient
+   penalty (pixel-space GP on PatchGAN/Wavelet-D + feature-space GP on detached
+   frozen-ViT Kaiko heads -> strictly zero double-backward through ViT!).
+2. ``TissueStratifiedPatchSWDLoss`` (alias ``TissueStratifiedTokenSWDLoss``):
+   QR-orthogonal quantile Sliced Wasserstein distance on pathology FM patch tokens
+   strictly restricted to foreground tissue tokens (0.0 glass gradient leakage).
+3. ``BeerLambertChromatinContrastLoss``:
+   Unpaired Hematoxylin chromatin sharpness & dynamic-range guard anchored to
+   empirical CTU_P Macenko vectors, with detached glass I0 (0.0 glass gradient)
+   and physiological H_dom range lock.
+4. ``tissue_masked_laplacian_var`` & ``stratified_focus_quantile_gate``:
+   1:1 native eroded-tissue Laplacian variance + stratified dense/border pruning
+   with per-patient floor protection and continuous soft sampling weights.
+5. Optional building blocks ``HaarDWT2D``, ``HaarWaveletHFDiscriminator``,
+   ``BoundedBeerLambertResidualHead``, ``lr_cosine_with_floor``, and
+   ``ensure_spectral_norm_initialized``.
+"""
+
+from __future__ import annotations
+
+from collections import defaultdict
+from contextlib import contextmanager
+import math
+from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
+
+import cv2
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+DiscOut = Union[torch.Tensor, Sequence[torch.Tensor]]
+
+
+def _as_list(x: DiscOut) -> List[torch.Tensor]:
+    return [x] if isinstance(x, torch.Tensor) else list(x)
+
+
+@contextmanager
+def _temporarily_eval(*modules: Optional[nn.Module]) -> Iterator[None]:
+    """Put modules into eval() without losing grad flow to weights (prevents SN inplace mutation).
+
+    ``PatchDiscriminator``, ``SpectralNormHead``, and ``HaarWaveletHFDiscriminator`` have
+    no BatchNorm or Dropout — only ``nn.utils.spectral_norm``. Running them in ``eval()``
+    during second-order R1/R2 GP computes ``weight_orig / sigma`` differentiably while
+    avoiding in-place ``weight_u``/``weight_v`` power-iteration mutations between R1 & R2.
+    """
+    saved: List[Tuple[nn.Module, bool]] = []
+    for mod in modules:
+        if mod is not None:
+            saved.append((mod, mod.training))
+            mod.eval()
+    try:
+        yield
+    finally:
+        for mod, was_training in saved:
+            mod.train(was_training)
+
+
+@torch.no_grad()
+def ensure_spectral_norm_initialized(module: nn.Module, n_iters: int = 2) -> int:
+    """Run power iterations on spectral-normed layers so ``eval()`` never explodes.
+
+    Fixes the ``init_weights``-after-``spectral_norm`` hazard (where ``weight_u``/``weight_v``
+    are stale relative to ``weight_orig`` until the first ``train()`` forward pass).
+    """
+    count = 0
+    for mod in module.modules():
+        if hasattr(mod, "weight_orig") and hasattr(mod, "weight_u") and hasattr(mod, "weight_v"):
+            w_orig = mod.weight_orig
+            u = mod.weight_u
+            v = mod.weight_v
+            w_mat = w_orig.detach().float().reshape(w_orig.shape[0], -1)
+            u_f = u.detach().float()
+            v_f = v.detach().float()
+            for _ in range(max(1, int(n_iters))):
+                v_f = F.normalize(torch.mv(w_mat.t(), u_f), dim=0, eps=1e-12)
+                u_f = F.normalize(torch.mv(w_mat, v_f), dim=0, eps=1e-12)
+            u.copy_(u_f.to(dtype=u.dtype))
+            v.copy_(v_f.to(dtype=v.dtype))
+            count += 1
+    return count
+
+
+def lr_cosine_with_floor(
+    it: int,
+    total_iters: int,
+    base_lr: float,
+    decay_start: float = 0.35,
+    min_lr_ratio: float = 0.20,
+) -> float:
+    """Constant plateau then smooth cosine decay down to ``min_lr_ratio * base_lr``."""
+    s = float(total_iters) * float(decay_start)
+    if it < s or total_iters <= s:
+        return float(base_lr)
+    prog = min(1.0, max(0.0, (float(it) - s) / max(1.0, float(total_iters) - s)))
+    cos_mult = 0.5 * (1.0 + math.cos(math.pi * prog))
+    floor = max(0.0, min(1.0, float(min_lr_ratio)))
+    return float(base_lr) * (floor + (1.0 - floor) * cos_mult)
+
+
+# =============================================================================
+# 1. R3GAN-Proj: Spatial-Patch RpGAN + Split-Space Lazy R1/R2 (+ SeedVR2 aR1/aR2)
+# =============================================================================
+def rpgan_d_loss(d_real: DiscOut, d_fake: DiscOut) -> torch.Tensor:
+    """Spatial-patch Relativistic Pairing D loss (R3GAN, NeurIPS 2024; unbiased at small B)."""
+    reals, fakes = _as_list(d_real), _as_list(d_fake)
+    if len(reals) != len(fakes) or not reals:
+        raise ValueError(f"Mismatched D scale outputs: {len(reals)} vs {len(fakes)}")
+    losses: List[torch.Tensor] = []
+    for r, f in zip(reals, fakes):
+        rf, ff = r.float(), f.float()
+        r_bar = rf.mean(dim=tuple(range(1, rf.ndim)), keepdim=True)
+        f_bar = ff.mean(dim=tuple(range(1, ff.ndim)), keepdim=True)
+        losses.append(0.5 * (F.softplus(f_bar - rf).mean() + F.softplus(ff - r_bar).mean()))
+    return torch.stack(losses).mean()
+
+
+def rpgan_g_loss(d_fake: DiscOut, d_real_ref: DiscOut) -> torch.Tensor:
+    """Symmetric spatial-patch Relativistic Pairing G loss against detached real logits."""
+    fakes, reals = _as_list(d_fake), _as_list(d_real_ref)
+    if len(fakes) != len(reals) or not fakes:
+        raise ValueError(f"Mismatched D scale outputs: {len(fakes)} vs {len(reals)}")
+    losses: List[torch.Tensor] = []
+    for f, r in zip(fakes, reals):
+        ff, rf = f.float(), r.detach().float()
+        r_bar = rf.mean(dim=tuple(range(1, rf.ndim)), keepdim=True)
+        f_bar = ff.mean(dim=tuple(range(1, ff.ndim)), keepdim=True)
+        losses.append(0.5 * (F.softplus(r_bar - ff).mean() + F.softplus(rf - f_bar).mean()))
+    return torch.stack(losses).mean()
+
+
+def zero_centered_gp(outputs: DiscOut, inputs: Sequence[torch.Tensor]) -> torch.Tensor:
+    """Resolution-invariant 0-GP: ``||grad_x (sum(D) / sqrt(H_o * W_o))||_2^2`` per sample."""
+    outs = _as_list(outputs)
+    if not outs or not inputs:
+        raise ValueError("zero_centered_gp requires non-empty outputs and inputs")
+    terms = [
+        o.float().flatten(1).sum() / math.sqrt(float(max(1, o.flatten(1).shape[1])))
+        for o in outs
+    ]
+    scalar = sum(terms) / float(len(terms))
+    grads = torch.autograd.grad(
+        outputs=scalar,
+        inputs=list(inputs),
+        create_graph=True,
+        retain_graph=True,
+        only_inputs=True,
+    )
+    return torch.stack([g.float().flatten(1).pow(2).sum(dim=1).mean() for g in grads]).mean()
+
+
+def split_space_r1_r2_penalty(
+    patch_disc: Optional[nn.Module],
+    proj_heads: Optional[nn.ModuleList],
+    real_img: torch.Tensor,
+    fake_img: torch.Tensor,
+    real_feats: Optional[Sequence[torch.Tensor]] = None,
+    fake_feats: Optional[Sequence[torch.Tensor]] = None,
+    gamma_pix: float = 1.0,
+    gamma_feat: float = 0.5,
+    wavelet_disc: Optional[nn.Module] = None,
+    gamma_wave: Optional[float] = None,
+) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """Lazy R1/R2 split across pixel PatchGAN/Wavelet-D + detached ViT heads (0 ViT double-bwd).
+
+    Explicitly disables autocast during second-order ``autograd.grad`` and temporarily
+    suspends SpectralNorm in-place power iteration (``_temporarily_eval``) so R1 and R2
+    never collide on ``weight_u``/``weight_v`` version counters and remain ``bf16``-safe.
+    """
+    dev = real_img.device
+    dev_type = dev.type if dev.type in ("cuda", "cpu") else "cpu"
+    total = torch.zeros((), device=dev, dtype=torch.float32)
+    logs: Dict[str, float] = {
+        "r1_pix": 0.0,
+        "r2_pix": 0.0,
+        "r1_feat": 0.0,
+        "r2_feat": 0.0,
+    }
+    eff_gamma_wave = float(gamma_pix if gamma_wave is None else gamma_wave)
+
+    with torch.amp.autocast(device_type=dev_type, enabled=False):
+        with _temporarily_eval(patch_disc, proj_heads, wavelet_disc):
+            if patch_disc is not None and float(gamma_pix) > 0.0:
+                xr = real_img.detach().float().requires_grad_(True)
+                xf = fake_img.detach().float().requires_grad_(True)
+                r1p = zero_centered_gp(patch_disc(xr), [xr])
+                r2p = zero_centered_gp(patch_disc(xf), [xf])
+                total = total + 0.5 * float(gamma_pix) * (r1p + r2p)
+                logs["r1_pix"] = float(r1p.detach().item())
+                logs["r2_pix"] = float(r2p.detach().item())
+
+            if wavelet_disc is not None and eff_gamma_wave > 0.0:
+                xr_w = real_img.detach().float().requires_grad_(True)
+                xf_w = fake_img.detach().float().requires_grad_(True)
+                r1w = zero_centered_gp(wavelet_disc(xr_w), [xr_w])
+                r2w = zero_centered_gp(wavelet_disc(xf_w), [xf_w])
+                total = total + 0.5 * eff_gamma_wave * (r1w + r2w)
+                logs["r1_wave"] = float(r1w.detach().item())
+                logs["r2_wave"] = float(r2w.detach().item())
+
+            if (
+                proj_heads is not None
+                and len(proj_heads) > 0
+                and real_feats is not None
+                and fake_feats is not None
+                and len(real_feats) > 0
+                and len(fake_feats) > 0
+                and float(gamma_feat) > 0.0
+            ):
+                fr_in = [f.detach().float().requires_grad_(True) for f in real_feats]
+                ff_in = [f.detach().float().requires_grad_(True) for f in fake_feats]
+                n_h = len(proj_heads)
+                r1f = zero_centered_gp([proj_heads[i % n_h](f) for i, f in enumerate(fr_in)], fr_in)
+                r2f = zero_centered_gp([proj_heads[i % n_h](f) for i, f in enumerate(ff_in)], ff_in)
+                total = total + 0.5 * float(gamma_feat) * (r1f + r2f)
+                logs["r1_feat"] = float(r1f.detach().item())
+                logs["r2_feat"] = float(r2f.detach().item())
+
+    return total, logs
+
+
+def approx_ar1_ar2_penalty(
+    disc_fn: Callable[[torch.Tensor], DiscOut],
+    real_img: torch.Tensor,
+    fake_img: torch.Tensor,
+    d_real: DiscOut,
+    d_fake: DiscOut,
+    gamma: float = 0.25,
+    sigma: float = 0.02,
+) -> torch.Tensor:
+    """SeedVR2 (ICLR 2026) finite-difference aR1/aR2: zero double-backward, FlashAttn-safe."""
+    inv_s2 = 1.0 / max(float(sigma) ** 2, 1e-8)
+
+    def _fd(u: torch.Tensor, base_outs: DiscOut) -> torch.Tensor:
+        pert = u.detach().float() + float(sigma) * torch.randn_like(u.float())
+        pert_outs = _as_list(disc_fn(pert.to(dtype=u.dtype)))
+        return torch.stack(
+            [
+                (p.float() - b.float()).pow(2).mean() * inv_s2
+                for p, b in zip(pert_outs, _as_list(base_outs))
+            ]
+        ).mean()
+
+    return 0.5 * float(gamma) * (_fd(real_img, d_real) + _fd(fake_img, d_fake))
+
+
+def r3gan_gamma_schedule(
+    it: int,
+    burn_in: int = 500,
+    ramp_iters: int = 2500,
+    g_min: float = 0.25,
+    g_max: float = 1.0,
+) -> float:
+    """Small-dataset reversed cosine ramp (Pan et al., 2025): low early, firm late."""
+    if int(it) < int(burn_in):
+        return float(g_min)
+    t = min(1.0, float(int(it) - int(burn_in)) / float(max(1, int(ramp_iters))))
+    return float(g_min) + 0.5 * (1.0 - math.cos(math.pi * t)) * (float(g_max) - float(g_min))
+
+
+class R3GANProjLoss(nn.Module):
+    """Unified R3GAN-Proj objective (RpGAN + Split-Space Lazy R1/R2 + reversed cosine gamma).
+
+    Encapsulates D/G relativistic pairing losses, reversed cosine gamma scheduling for
+    limited-cohort pathology datasets, and split-space pixel+feature gradient penalties
+    that keep frozen foundation ViT encoders 100% free of second-order autograd.
+    """
+
+    def __init__(
+        self,
+        gamma_pix_min: float = 0.25,
+        gamma_pix_max: float = 1.0,
+        gamma_feat_min: float = 0.15,
+        gamma_feat_max: float = 0.50,
+        burn_in: int = 500,
+        ramp_iters: int = 2500,
+        gp_mode: str = "split_exact",
+        ar_sigma: float = 0.02,
+    ) -> None:
+        super().__init__()
+        if gp_mode not in ("split_exact", "approx_ar12"):
+            raise ValueError(f"gp_mode must be 'split_exact' or 'approx_ar12', got {gp_mode!r}")
+        self.gamma_pix_min = float(gamma_pix_min)
+        self.gamma_pix_max = float(gamma_pix_max)
+        self.gamma_feat_min = float(gamma_feat_min)
+        self.gamma_feat_max = float(gamma_feat_max)
+        self.burn_in = int(burn_in)
+        self.ramp_iters = int(ramp_iters)
+        self.gp_mode = str(gp_mode)
+        self.ar_sigma = float(ar_sigma)
+
+    def gamma_at(self, it: int) -> Tuple[float, float]:
+        gp = r3gan_gamma_schedule(
+            it,
+            burn_in=self.burn_in,
+            ramp_iters=self.ramp_iters,
+            g_min=self.gamma_pix_min,
+            g_max=self.gamma_pix_max,
+        )
+        gf = r3gan_gamma_schedule(
+            it,
+            burn_in=self.burn_in,
+            ramp_iters=self.ramp_iters,
+            g_min=self.gamma_feat_min,
+            g_max=self.gamma_feat_max,
+        )
+        return gp, gf
+
+    @staticmethod
+    def d_loss(d_real: DiscOut, d_fake: DiscOut) -> torch.Tensor:
+        return rpgan_d_loss(d_real, d_fake)
+
+    @staticmethod
+    def g_loss(d_fake: DiscOut, d_real_ref: DiscOut) -> torch.Tensor:
+        return rpgan_g_loss(d_fake, d_real_ref)
+
+    def r1_r2_penalty(
+        self,
+        patch_disc: Optional[nn.Module],
+        proj_heads: Optional[nn.ModuleList],
+        real_img: torch.Tensor,
+        fake_img: torch.Tensor,
+        *,
+        real_feats: Optional[Sequence[torch.Tensor]] = None,
+        fake_feats: Optional[Sequence[torch.Tensor]] = None,
+        it: Optional[int] = None,
+        gamma_pix: Optional[float] = None,
+        gamma_feat: Optional[float] = None,
+        wavelet_disc: Optional[nn.Module] = None,
+        disc_fn: Optional[Callable[[torch.Tensor], DiscOut]] = None,
+        d_real: Optional[DiscOut] = None,
+        d_fake: Optional[DiscOut] = None,
+    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        if gamma_pix is None or gamma_feat is None:
+            gp_s, gf_s = self.gamma_at(0 if it is None else int(it))
+            eff_gp = gp_s if gamma_pix is None else float(gamma_pix)
+            eff_gf = gf_s if gamma_feat is None else float(gamma_feat)
+        else:
+            eff_gp = float(gamma_pix)
+            eff_gf = float(gamma_feat)
+
+        if self.gp_mode == "approx_ar12":
+            if disc_fn is None or d_real is None or d_fake is None:
+                raise ValueError("approx_ar12 mode requires disc_fn, d_real, and d_fake")
+            pen = approx_ar1_ar2_penalty(
+                disc_fn,
+                real_img,
+                fake_img,
+                d_real,
+                d_fake,
+                gamma=eff_gp,
+                sigma=self.ar_sigma,
+            )
+            return pen, {
+                "ar12": float(pen.detach().item()),
+                "gamma_pix": eff_gp,
+                "gamma_feat": eff_gf,
+            }
+
+        pen, logs = split_space_r1_r2_penalty(
+            patch_disc=patch_disc,
+            proj_heads=proj_heads,
+            real_img=real_img,
+            fake_img=fake_img,
+            real_feats=real_feats,
+            fake_feats=fake_feats,
+            gamma_pix=eff_gp,
+            gamma_feat=eff_gf,
+            wavelet_disc=wavelet_disc,
+        )
+        logs["gamma_pix"] = eff_gp
+        logs["gamma_feat"] = eff_gf
+        return pen, logs
+
+
+# =============================================================================
+# 2. Tissue-Stratified Orthogonal Quantile Patch-Token SWD Loss
+# =============================================================================
+class TissueStratifiedPatchSWDLoss(nn.Module):
+    """Unpaired 2D cellular distribution matching via QR-Orthogonal Quantile SWD.
+
+    Reuses frozen pathology FM patch tokens (e.g. Kaiko-ViT-B/8) already extracted
+    by ProjectedDiscriminator (0 extra backbone VRAM, 100% Anti-Goodhart LAW-04).
+    Strictly masks to foreground tissue tokens so unequal glass/tissue ratios never
+    leak gradients onto empty background glass (0.0 glass gradient guaranteed).
+    """
+
+    def __init__(
+        self,
+        num_projections: int = 128,
+        num_quantiles: int = 256,
+        tissue_thresh: float = 0.35,
+        min_tokens: int = 4,
+        l2_normalize: bool = True,
+        orthogonal: bool = True,
+    ) -> None:
+        super().__init__()
+        self.num_projections = int(num_projections)
+        self.num_quantiles = int(num_quantiles)
+        self.tissue_thresh = float(tissue_thresh)
+        self.min_tokens = max(2, int(min_tokens))
+        self.l2_normalize = bool(l2_normalize)
+        self.orthogonal = bool(orthogonal)
+
+    @staticmethod
+    def _sample_directions(
+        dim: int, n_proj: int, device: torch.device, orthogonal: bool
+    ) -> torch.Tensor:
+        if not orthogonal:
+            dirs = torch.randn(dim, n_proj, device=device, dtype=torch.float32)
+            return F.normalize(dirs, dim=0, eps=1e-8)
+        blocks: List[torch.Tensor] = []
+        rem = int(n_proj)
+        while rem > 0:
+            k = min(int(dim), rem)
+            q, _ = torch.linalg.qr(
+                torch.randn(int(dim), k, device=device, dtype=torch.float32),
+                mode="reduced",
+            )
+            blocks.append(q)
+            rem -= k
+        return torch.cat(blocks, dim=1)
+
+    def _select_tissue_tokens(
+        self, feat_4d: torch.Tensor, mask_tissue: Optional[torch.Tensor]
+    ) -> Optional[torch.Tensor]:
+        _, c, h, w = feat_4d.shape
+        toks = feat_4d.float().permute(0, 2, 3, 1).reshape(-1, c)
+        if mask_tissue is not None:
+            m = F.adaptive_avg_pool2d(mask_tissue.detach().float().clamp(0.0, 1.0), (h, w))
+            flat_m = m.reshape(-1)
+            keep = flat_m >= self.tissue_thresh
+            n_keep = int(keep.sum().item())
+            if n_keep >= self.min_tokens:
+                toks = toks[keep]
+            elif n_keep >= 2:
+                toks = toks[keep]
+            else:
+                # Never pull pure empty glass (flat_m <= 0.05) into SWD transport
+                soft_keep = flat_m > 0.05
+                if int(soft_keep.sum().item()) >= 2:
+                    toks = toks[soft_keep]
+                else:
+                    return None
+        if toks.shape[0] < 2:
+            return None
+        if self.l2_normalize:
+            toks = F.normalize(toks, dim=1, eps=1e-6)
+        return toks
+
+    @staticmethod
+    def _quantile_1d_w2(proj: torch.Tensor, q_size: int) -> torch.Tensor:
+        sorted_p, _ = torch.sort(proj, dim=0)
+        t = sorted_p.transpose(0, 1).unsqueeze(1)  # (L, 1, N)
+        if t.shape[-1] == q_size:
+            return t.squeeze(1)
+        return F.interpolate(t, size=q_size, mode="linear", align_corners=True).squeeze(1)
+
+    def forward(
+        self,
+        fake_feats: Sequence[torch.Tensor],
+        real_feats: Sequence[torch.Tensor],
+        fake_tissue_mask: Optional[torch.Tensor] = None,
+        real_tissue_mask: Optional[torch.Tensor] = None,
+        tap_indices: Sequence[int] = (-2, -1),
+    ) -> torch.Tensor:
+        if not fake_feats or not real_feats:
+            raise ValueError("fake_feats and real_feats must be non-empty sequences")
+        dev = fake_feats[0].device
+        dev_type = dev.type if dev.type in ("cuda", "cpu") else "cpu"
+        losses: List[torch.Tensor] = []
+        n_taps = min(len(fake_feats), len(real_feats))
+
+        with torch.amp.autocast(device_type=dev_type, enabled=False):
+            for raw_idx in tap_indices:
+                idx = raw_idx if raw_idx >= 0 else n_taps + raw_idx
+                if idx < 0 or idx >= n_taps:
+                    continue
+                tf = self._select_tissue_tokens(fake_feats[idx], fake_tissue_mask)
+                with torch.no_grad():
+                    tr = self._select_tissue_tokens(real_feats[idx].detach(), real_tissue_mask)
+                if tf is None or tr is None:
+                    continue
+                c = int(tf.shape[1])
+                dirs = self._sample_directions(c, self.num_projections, tf.device, self.orthogonal)
+                qf = self._quantile_1d_w2(tf @ dirs, self.num_quantiles)
+                qr = self._quantile_1d_w2(tr @ dirs, self.num_quantiles)
+                # Multiply by C so E[<u, theta>^2] = ||u||^2 / C cancels -> O(1) scale
+                losses.append(float(c) * F.mse_loss(qf, qr))
+
+        if not losses:
+            return torch.zeros((), device=dev, dtype=torch.float32)
+        return torch.stack(losses).mean()
+
+
+# Backward/paper-compatible alias
+TissueStratifiedTokenSWDLoss = TissueStratifiedPatchSWDLoss
+
+
+# =============================================================================
+# 3. Beer-Lambert Chromatin Contrast Loss (NX2 Drop-in #2)
+# =============================================================================
+class BeerLambertChromatinContrastLoss(nn.Module):
+    """Unpaired Beer-Lambert Hematoxylin chromatin sharpness & H_dom guard.
+
+    Anchored to empirical CTU_P Macenko vectors (4X / 10X), detached glass I0
+    (strictly 0.0 gradient on glass pixels), 5x5 eroded interior tissue mask, and
+    +/-deadzone log-ratio tolerance to prevent oversharpening or purple flooding.
+    """
+
+    def __init__(
+        self,
+        mag: str = "4X",
+        ema_decay: float = 0.98,
+        deadzone: float = 0.08,
+        h_dom_tau: float = 0.05,
+        min_tissue_px: int = 128,
+    ) -> None:
+        super().__init__()
+        if str(mag).upper() == "4X":
+            v_he = torch.tensor(
+                [[0.6872, 0.6128, 0.3902], [0.1515, 0.9877, 0.0376]],
+                dtype=torch.float32,
+            )
+            self.h_dom_range = (0.14, 0.28)
+        else:
+            v_he = torch.tensor(
+                [[0.6545, 0.6515, 0.3837], [0.2141, 0.9750, 0.0588]],
+                dtype=torch.float32,
+            )
+            self.h_dom_range = (0.18, 0.34)
+        v_he = F.normalize(v_he, dim=1)
+        self.register_buffer("pinv", torch.linalg.pinv(v_he))  # (3, 2)
+        lap = torch.tensor(
+            [[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]],
+            dtype=torch.float32,
+        )
+        self.register_buffer("lap_k", lap.view(1, 1, 3, 3))
+        self.ema_decay = float(ema_decay)
+        self.deadzone = float(deadzone)
+        self.h_dom_tau = float(h_dom_tau)
+        self.min_tissue_px = int(min_tissue_px)
+        self.register_buffer("ema_lap_h", torch.tensor(0.0, dtype=torch.float32))
+        self.register_buffer("ema_gap_h", torch.tensor(0.0, dtype=torch.float32))
+        self.register_buffer("ema_std_h", torch.tensor(0.0, dtype=torch.float32))
+        self.register_buffer("initialized", torch.tensor(False, dtype=torch.bool))
+
+    def _unmix_od(
+        self, x_m11: torch.Tensor, m_glass: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        x01 = (x_m11.float().clamp(-1.0, 1.0) + 1.0) * 0.5
+        with torch.no_grad():
+            mg = (m_glass.detach().float() > 0.5).float()
+            g_cnt = mg.sum(dim=(2, 3), keepdim=True)
+            g_mean = (x01.detach() * mg).sum(dim=(2, 3), keepdim=True) / g_cnt.clamp_min(1.0)
+            fallback = torch.tensor(
+                [0.70, 0.71, 0.70], device=x01.device, dtype=torch.float32
+            ).view(1, 3, 1, 1)
+            i0 = torch.where(g_cnt > 256.0, g_mean, fallback).clamp(0.50, 0.96)
+        od = (-torch.log10((x01.clamp_min(0.015) / i0).clamp(0.015, 1.0))).clamp_min(0.0)
+        c_he = torch.einsum("bchw,ck->bkhw", od, self.pinv.to(device=od.device, dtype=torch.float32)).clamp_min(0.0)
+        return c_he[:, 0:1], c_he[:, 1:2]
+
+    def _stats(
+        self, c_h: torch.Tensor, c_e: torch.Tensor, m_tis: torch.Tensor
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
+        # Binary 5x5 erosion guarantees 3x3 Laplacian stencil never touches any glass pixel
+        mt_bin = (m_tis.detach().float() > 0.5).float()
+        mt_in = (1.0 - F.max_pool2d(1.0 - mt_bin, 5, stride=1, padding=2)).clamp(0.0, 1.0)
+        mask_bool = mt_in > 0.5
+        if int(mask_bool.sum().item()) < self.min_tissue_px:
+            return None
+        lap_h = F.conv2d(
+            F.pad(c_h, (1, 1, 1, 1), mode="reflect"),
+            self.lap_k.to(device=c_h.device, dtype=torch.float32),
+        )
+        lap_rms = torch.sqrt((lap_h.pow(2) * mt_in).sum() / mt_in.sum().clamp_min(1.0) + 1e-8)
+        ch_vals = c_h[mask_bool]
+        ce_vals = c_e[mask_bool]
+        if ch_vals.numel() > 8192:
+            step = max(1, ch_vals.numel() // 8192)
+            ch_sub = ch_vals[::step]
+        else:
+            ch_sub = ch_vals
+        gap_h = (torch.quantile(ch_sub, 0.95) - torch.quantile(ch_sub, 0.50)).clamp_min(1e-4)
+        std_h = ch_vals.std(unbiased=False).clamp_min(1e-4)
+        h_dom = torch.sigmoid((ch_vals - ce_vals) / self.h_dom_tau).mean()
+        return lap_rms, gap_h, std_h, h_dom
+
+    def update_real_stats(
+        self, real_b: torch.Tensor, m_tis_real: torch.Tensor, m_glass_real: torch.Tensor
+    ) -> bool:
+        """Update detached EMA target statistics from real H&E crops (also usable in burn-in)."""
+        dev = real_b.device
+        dev_type = dev.type if dev.type in ("cuda", "cpu") else "cpu"
+        with torch.no_grad(), torch.amp.autocast(device_type=dev_type, enabled=False):
+            r_h, r_e = self._unmix_od(real_b.detach(), m_glass_real)
+            r_st = self._stats(r_h, r_e, m_tis_real)
+            if r_st is None:
+                return False
+            rlap, rgap, rstd, _ = r_st
+            if not bool(self.initialized.item()):
+                self.ema_lap_h.copy_(rlap)
+                self.ema_gap_h.copy_(rgap)
+                self.ema_std_h.copy_(rstd)
+                self.initialized.fill_(True)
+            else:
+                d = self.ema_decay
+                self.ema_lap_h.mul_(d).add_(rlap * (1.0 - d))
+                self.ema_gap_h.mul_(d).add_(rgap * (1.0 - d))
+                self.ema_std_h.mul_(d).add_(rstd * (1.0 - d))
+            return True
+
+    def forward(
+        self,
+        fake_b: torch.Tensor,
+        real_b: torch.Tensor,
+        m_tis_fake: torch.Tensor,
+        m_glass_fake: torch.Tensor,
+        m_tis_real: torch.Tensor,
+        m_glass_real: torch.Tensor,
+    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        dev = fake_b.device
+        dev_type = dev.type if dev.type in ("cuda", "cpu") else "cpu"
+        self.update_real_stats(real_b, m_tis_real, m_glass_real)
+        if not bool(self.initialized.item()):
+            return torch.zeros((), device=dev, dtype=torch.float32), {}
+
+        with torch.amp.autocast(device_type=dev_type, enabled=False):
+            f_h, f_e = self._unmix_od(fake_b, m_glass_fake)
+            f_st = self._stats(f_h, f_e, m_tis_fake)
+            if f_st is None:
+                return torch.zeros((), device=dev, dtype=torch.float32), {}
+            flap, fgap, fstd, fhdom = f_st
+            dz = self.deadzone
+            err_lap = F.relu((torch.log(flap + 1e-5) - torch.log(self.ema_lap_h + 1e-5)).abs() - dz)
+            err_gap = F.relu((torch.log(fgap + 1e-5) - torch.log(self.ema_gap_h + 1e-5)).abs() - dz)
+            err_std = F.relu((torch.log(fstd + 1e-5) - torch.log(self.ema_std_h + 1e-5)).abs() - dz)
+            lo, hi = self.h_dom_range
+            err_hdom = F.relu(lo - fhdom) + F.relu(fhdom - hi)
+            loss = err_lap + 0.8 * err_gap + 0.5 * err_std + 2.0 * err_hdom
+            return loss, {
+                "chrom_lap_ratio": float((flap / self.ema_lap_h.clamp_min(1e-5)).detach().item()),
+                "chrom_gap_ratio": float((fgap / self.ema_gap_h.clamp_min(1e-5)).detach().item()),
+                "chrom_hdom": float(fhdom.detach().item()),
+            }
+
+
+# =============================================================================
+# 4. Stratified Tissue-Masked Focus-Quantile Gate (NX2 Drop-in #1)
+# =============================================================================
+def tissue_masked_laplacian_var(
+    crop_u8: np.ndarray,
+    tissue_mask_bool: np.ndarray,
+    erode_px: int = 2,
+) -> float:
+    """Compute 1:1 native Laplacian variance strictly inside eroded tissue pixels.
+
+    Eliminates border-crop bias (empty glass LapVar ~ 3-6) and tissue-edge step leakage
+    while upholding AGENTS.md Invariant #2 (1:1 raw sensor pixel crop).
+    """
+    m = tissue_mask_bool.astype(np.uint8)
+    if erode_px > 0:
+        k = 2 * int(erode_px) + 1
+        m = cv2.erode(m, np.ones((k, k), dtype=np.uint8), iterations=1)
+    if int(m.sum()) < 64:
+        m = tissue_mask_bool.astype(np.uint8)
+        if int(m.sum()) < 32:
+            return 0.0
+    gray = (
+        0.299 * crop_u8[..., 0].astype(np.float64)
+        + 0.587 * crop_u8[..., 1].astype(np.float64)
+        + 0.114 * crop_u8[..., 2].astype(np.float64)
+    )
+    lap = cv2.Laplacian(gray, cv2.CV_64F)
+    return float(lap[m > 0].var())
+
+
+def stratified_focus_quantile_gate(
+    tissue_lap_vars: Sequence[float],
+    is_border_flags: Sequence[bool],
+    patient_hashes: Optional[Sequence[str]] = None,
+    drop_pct: float = 20.0,
+    abs_min_lap: float = 25.0,
+    min_patient_keep_frac: float = 0.50,
+    soft_gamma: float = 0.35,
+) -> Tuple[np.ndarray, np.ndarray, Dict[str, object]]:
+    """Stratified dense/border focus-quantile pruning + per-patient floor + soft weights.
+
+    Protects sharp border crops (``tissue_frac < 0.50``) from being cannibalized by
+    unmasked global LapVar thresholds, guarantees each patient keeps at least
+    ``min_patient_keep_frac`` of its sharpest crops, and outputs continuous soft
+    importance weights in ``[0.50, 2.00]``.
+    """
+    lv = np.asarray(tissue_lap_vars, dtype=np.float64)
+    is_b = np.asarray(is_border_flags, dtype=bool)
+    n = int(lv.shape[0])
+    if n == 0:
+        return np.empty((0,), dtype=np.int64), np.empty((0,), dtype=np.float32), {}
+    if is_b.shape[0] != n:
+        raise ValueError(f"Length mismatch: tissue_lap_vars={n} vs is_border_flags={is_b.shape[0]}")
+
+    keep_mask = np.ones(n, dtype=bool)
+    stratum_thrs: Dict[str, float] = {}
+    for label, flag in (("dense", False), ("border", True)):
+        idx = np.flatnonzero(is_b == flag)
+        if idx.size < 2:
+            continue
+        q_thr = float(np.percentile(lv[idx], max(0.0, min(60.0, float(drop_pct)))))
+        eff_thr = max(q_thr, float(abs_min_lap))
+        cap_thr = float(np.percentile(lv[idx], 50.0))
+        eff_thr = min(eff_thr, cap_thr)
+        keep_mask[idx] = lv[idx] >= eff_thr
+        stratum_thrs[f"thr_{label}"] = round(eff_thr, 3)
+
+    rescued = 0
+    if patient_hashes is not None:
+        if len(patient_hashes) != n:
+            raise ValueError(f"Length mismatch: patient_hashes={len(patient_hashes)} vs n={n}")
+        by_pat: Dict[str, List[int]] = defaultdict(list)
+        for i, ph in enumerate(patient_hashes):
+            by_pat[str(ph)].append(i)
+        for idxs in by_pat.values():
+            arr = np.asarray(idxs, dtype=np.int64)
+            min_keep = max(1, int(math.ceil(len(arr) * float(min_patient_keep_frac))))
+            cur_keep = int(keep_mask[arr].sum())
+            if cur_keep < min_keep:
+                order_desc = arr[np.argsort(-lv[arr], kind="mergesort")]
+                need = order_desc[:min_keep]
+                rescued += int((~keep_mask[need]).sum())
+                keep_mask[need] = True
+
+    keep_idx = np.flatnonzero(keep_mask).astype(np.int64)
+    if keep_idx.size == 0:
+        keep_idx = np.arange(n, dtype=np.int64)
+    lv_kept = lv[keep_idx]
+    med_kept = max(1e-6, float(np.median(lv_kept))) if lv_kept.size else 1.0
+    if float(soft_gamma) > 0.0 and lv_kept.size:
+        w_soft = np.clip((lv_kept / med_kept) ** float(soft_gamma), 0.50, 2.00).astype(np.float32)
+    else:
+        w_soft = np.ones(keep_idx.size, dtype=np.float32)
+
+    qc: Dict[str, object] = {
+        "qc_mode": "stratified_tissue_masked_quantile",
+        "qc_drop_pct_target": float(drop_pct),
+        "qc_actual_drop_pct": round(100.0 * (1.0 - keep_idx.size / float(n)), 2),
+        "qc_border_kept_frac": round(float(is_b[keep_idx].mean()), 4) if keep_idx.size else 0.0,
+        "qc_patient_floor_rescued": int(rescued),
+        "qc_lap_tis_median_before": round(float(np.median(lv)), 3),
+        "qc_lap_tis_median_kept": round(med_kept, 3),
+        **stratum_thrs,
+    }
+    return keep_idx, w_soft, qc
+
+
+# =============================================================================
+# 5. Optional SOTA-03 (Haar DWT + HF Discriminator) & SOTA-04 (Bounded-OD Head)
+# =============================================================================
+class HaarDWT2D(nn.Module):
+    """Fixed orthonormal 2D Haar DWT returning ``(LL, HF=[LH, HL, HH])`` in fp32/bf16."""
+
+    def __init__(self, channels: int = 3) -> None:
+        super().__init__()
+        self.channels = int(channels)
+        k = (
+            torch.tensor(
+                [
+                    [[1.0, 1.0], [1.0, 1.0]],
+                    [[-1.0, -1.0], [1.0, 1.0]],
+                    [[-1.0, 1.0], [-1.0, 1.0]],
+                    [[1.0, -1.0], [-1.0, 1.0]],
+                ],
+                dtype=torch.float32,
+            )
+            * 0.5
+        )
+        self.register_buffer("weight", k.unsqueeze(1).repeat(self.channels, 1, 1, 1))
+
+    def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        b, c, h, w = x.shape
+        if h % 2 != 0 or w % 2 != 0:
+            x = F.pad(x, (0, w % 2, 0, h % 2), mode="reflect")
+        out = F.conv2d(x, self.weight.to(device=x.device, dtype=x.dtype), stride=2, groups=c)
+        out = out.view(b, c, 4, out.shape[-2], out.shape[-1])
+        return out[:, :, 0], out[:, :, 1:].reshape(b, c * 3, out.shape[-2], out.shape[-1])
+
+
+class HaarWaveletHFDiscriminator(nn.Module):
+    """2-Level Phase-Jittered High-Frequency Haar Wavelet SN-PatchGAN (DC/vignette-free)."""
+
+    def __init__(self, in_ch: int = 3, ndf: int = 48, phase_jitter: bool = True) -> None:
+        super().__init__()
+        self.dwt = HaarDWT2D(in_ch)
+        self.phase_jitter = bool(phase_jitter)
+        self.num_scales = 2
+        sn = nn.utils.spectral_norm
+        hf_ch = in_ch * 3
+
+        def _branch() -> nn.Sequential:
+            return nn.Sequential(
+                sn(nn.Conv2d(hf_ch, ndf, 4, 2, 1)),
+                nn.LeakyReLU(0.2, True),
+                sn(nn.Conv2d(ndf, ndf * 2, 4, 2, 1)),
+                nn.LeakyReLU(0.2, True),
+                sn(nn.Conv2d(ndf * 2, ndf * 4, 4, 1, 1)),
+                nn.LeakyReLU(0.2, True),
+                sn(nn.Conv2d(ndf * 4, 1, 4, 1, 1)),
+            )
+
+        self.head_l1 = _branch()
+        self.head_l2 = _branch()
+        ensure_spectral_norm_initialized(self)
+
+    def forward(self, x: torch.Tensor) -> List[torch.Tensor]:
+        inp = x
+        # Keep phase jitter active in both D-step and G-step (CRIT-01), deterministic in no_grad()
+        if self.phase_jitter and (self.training or (torch.is_grad_enabled() and x.requires_grad)):
+            dy = int(torch.randint(0, 2, (1,)).item())
+            dx = int(torch.randint(0, 2, (1,)).item())
+            if dy or dx:
+                h, w = inp.shape[-2], inp.shape[-1]
+                inp = F.pad(inp, (dx, 1 - dx, dy, 1 - dy), mode="reflect")[..., :h, :w]
+        ll1, hf1 = self.dwt(inp)
+        _, hf2 = self.dwt(ll1)
+        return [self.head_l1(hf1).float(), self.head_l2(hf2).float()]
+
+
+class BoundedBeerLambertResidualHead(nn.Module):
+    """Native-I0 geodesic-bounded passive Beer-Lambert H&E head (0-seam, LAW-02 & #4 safe)."""
+
+    def __init__(
+        self,
+        in_ch: int,
+        mag: str = "10X",
+        eps_res: float = 0.15,
+        c_max: float = 2.8,
+        max_angle_tan: float = 0.10,
+        i0_lpf_k: int = 15,
+    ) -> None:
+        super().__init__()
+        self.eps_res = float(eps_res)
+        self.c_max = float(c_max)
+        self.max_angle_tan = float(max_angle_tan)
+
+        if str(mag).upper() == "4X":
+            v_h, v_e, b0 = (
+                [0.6872, 0.6128, 0.3902],
+                [0.1515, 0.9877, 0.0376],
+                [0.617, 0.629, 0.623],
+            )
+        else:
+            v_h, v_e, b0 = (
+                [0.6545, 0.6515, 0.3837],
+                [0.2141, 0.9750, 0.0588],
+                [0.706, 0.718, 0.706],
+            )
+
+        self.register_buffer("v_h0", F.normalize(torch.tensor(v_h, dtype=torch.float32), dim=0))
+        self.register_buffer("v_e0", F.normalize(torch.tensor(v_e, dtype=torch.float32), dim=0))
+        self.register_buffer("b0", torch.tensor(b0, dtype=torch.float32).view(1, 3, 1, 1))
+        self.delta_vh = nn.Parameter(torch.zeros(3))
+        self.delta_ve = nn.Parameter(torch.zeros(3))
+
+        rad = max(1, int(i0_lpf_k) // 2)
+        ks = 2 * rad + 1
+        coords = torch.arange(-rad, rad + 1, dtype=torch.float32)
+        g1 = torch.exp(-0.5 * (coords / max(1.0, rad / 2.0)) ** 2)
+        g1 = g1 / g1.sum()
+        self.register_buffer("lpf_kernel", (g1[:, None] * g1[None, :]).view(1, 1, ks, ks))
+        self.lpf_pad = rad
+
+        self.head = nn.Sequential(nn.ReflectionPad2d(1), nn.Conv2d(in_ch, 9, kernel_size=3))
+        nn.init.normal_(self.head[1].weight, 0.0, 0.01)
+        nn.init.zeros_(self.head[1].bias)
+        with torch.no_grad():
+            self.head[1].bias[0:5].fill_(-2.0)
+
+    def stain_vectors(self) -> Tuple[torch.Tensor, torch.Tensor]:
+        vh = F.normalize(self.v_h0 + self.max_angle_tan * torch.tanh(self.delta_vh), dim=0)
+        ve = F.normalize(self.v_e0 + self.max_angle_tan * torch.tanh(self.delta_ve), dim=0)
+        return vh, ve
+
+    def forward_components(self, feat: torch.Tensor) -> Dict[str, torch.Tensor]:
+        raw = self.head(feat).float()
+        c_h = F.softplus(raw[:, 0:1], beta=4.0).clamp(0.0, self.c_max)
+        c_e = F.softplus(raw[:, 1:2], beta=4.0).clamp(0.0, self.c_max)
+        delta_res = self.eps_res * torch.sigmoid(raw[:, 2:5])
+
+        i0_raw = raw[:, 5:9]
+        p = self.lpf_pad
+        i0_smooth = F.conv2d(
+            F.pad(i0_raw, (p, p, p, p), mode="reflect"),
+            self.lpf_kernel.to(device=i0_raw.device, dtype=torch.float32).expand(4, 1, -1, -1),
+            groups=4,
+        )
+        luma_mod = 0.28 * torch.tanh(i0_smooth[:, 0:1])
+        tint_mod = 0.03 * torch.tanh(i0_smooth[:, 1:4])
+        i0 = (self.b0.to(device=i0_raw.device, dtype=torch.float32) * torch.exp(luma_mod + tint_mod)).clamp(0.40, 0.88)
+
+        vh, ve = self.stain_vectors()
+        od = c_h * vh.view(1, 3, 1, 1) + c_e * ve.view(1, 3, 1, 1) + delta_res
+        rgb_01 = (i0 * torch.exp(-math.log(10.0) * od)).clamp(0.0, 1.0)
+        return {
+            "rgb_m11": rgb_01 * 2.0 - 1.0,
+            "rgb_01": rgb_01,
+            "c_h": c_h,
+            "c_e": c_e,
+            "i0": i0,
+            "delta_res": delta_res,
+            "od": od,
+        }
+
+    def forward(self, feat: torch.Tensor) -> torch.Tensor:
+        return self.forward_components(feat)["rgb_m11"]

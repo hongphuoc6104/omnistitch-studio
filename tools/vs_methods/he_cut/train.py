@@ -89,9 +89,18 @@ def _freeze_bn_stats(module: nn.Module) -> Iterator[None]:
 
 
 @torch.no_grad()
-def ema_update(ema: nn.Module, model: nn.Module, decay: float, step: Optional[int] = None) -> None:
-    """Update EMA weights and floating-point BN buffers via lerp (with optional ramp-up)."""
-    eff_decay = min(decay, (1.0 + step) / (10.0 + step)) if step is not None else decay
+def ema_update(
+    ema: nn.Module,
+    model: nn.Module,
+    decay: float,
+    step: Optional[int] = None,
+    warm_started: bool = False,
+) -> None:
+    """Update EMA weights and floating-point BN buffers via lerp (warm-start safe)."""
+    if warm_started or step is None:
+        eff_decay = float(decay)
+    else:
+        eff_decay = min(float(decay), (1.0 + float(step)) / (10.0 + float(step)))
     alpha = 1.0 - eff_decay
     for pe, pm in zip(ema.parameters(), model.parameters()):
         pe.lerp_(pm.detach().to(pe.dtype), alpha)
@@ -216,6 +225,7 @@ class Trainer:
         self.G = ResnetGenerator(ngf=a.ngf, antialias=antialias).to(self.dev)
         self.G.configure_nce_layers(nce_mode)
         init_ckpt = getattr(a, "init_ckpt", "") or ""
+        self._warm_started = bool(init_ckpt)
         if init_ckpt:
             rep = load_partial_init(
                 self.G,
@@ -565,7 +575,7 @@ class Trainer:
             self.phase2.step(self.scaler_g)
         self.scaler_g.update()
 
-        ema_update(self.G_ema, self.G, a.ema, step=self.it)
+        ema_update(self.G_ema, self.G, a.ema, step=self.it, warm_started=self._warm_started)
         vals = {
             "d": float(loss_d_gan.detach().item()),
             "lecam": float(loss_lecam.detach().item()),
@@ -811,7 +821,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--nce-mode", choices=["all", "deep", "deep_pool2"], default="all", help="PatchNCE taps ('all'=5 taps, 'deep'=stride-4 only, 'deep_pool2'=stride-4 + 2x avgpool)")
     ap.add_argument("--nce-tau", type=float, default=0.07)
     ap.add_argument("--num-patches", type=int, default=256)
-    ap.add_argument("--ema", type=float, default=0.999)
+    ap.add_argument("--ema", "--ema-decay", dest="ema", type=float, default=0.999)
     ap.add_argument("--amp", type=int, default=1)
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--tho-gain-min", type=float, default=0.85, help="Min THÔ-only exposure gain aug (0.85..1.20 covers bright glass)")

@@ -1,0 +1,1289 @@
+"""Real-Time Edge & WebGPU Distillation for HE-CUT (EDGE-01 / EDGE-02 / EDGE-03).
+
+Compresses a frozen ``HE-CUT ResnetGenerator`` teacher (11.38M params) into ultra-light
+sub-megabyte real-time students using 0.00-px paired online distillation on native ``THÔ``
+memmap banks or raw slides:
+
+1. **``RepAttoHE`` (~0.61M deployed params, ~1.2 MB FP16 ONNX)**:
+   - Anti-aliased stride-2 stem with **ZERO 1:1 raw skip connection** (eliminates dry-slide
+     Mie–Fresnel grit leakage per ``LAW-03``).
+   - Multi-branch RepVGG depthwise + NAFNet ``SimpleGate`` trunk at 1/4 & 1/8 scale.
+   - Two-stage ICNR-initialized ``PixelShuffle(2)`` (``DepthToSpace``) decoder.
+   - **ZERO ``ReflectionPad2d`` nodes**; algebraic ``.deploy_fuse()`` folds all multi-branch
+     convs, ``BatchNorm2d``, and residual scales into single standard zero-padded ``Conv2d``
+     layers with bit-exact equivalence (``max_diff < 1e-4``).
+2. **``MicroHEWebGPU`` (~0.16M deployed params, ~320 KB FP16 ONNX)**:
+   - Strictly WebGPU Tier-1 WGSL operators (``Conv``, ``Mul``, ``Add``, ``Sigmoid``,
+     ``DepthToSpace``, ``Clip`` — zero ``ReflectPad``, zero WASM CPU fallback).
+3. **Distillation Objective**:
+   - Frozen Teacher + **Diagnostic-Safe Guard v2** dust/scratch/bubble lock
+     (``apply_isolated_micro_dust_lock`` from ``infer.py``) so students internalize clean
+     dust rejection at 0 ms inference overhead.
+   - **2D Haar Wavelet HF Loss** (2-level orthonormal Haar DWT on ``LH, HL, HH``) + **L1**
+     + optional 1/4-scale intermediate feature distillation.
+   - **$3\\times 3$ Sub-Pixel & Exposure Temporal Equivariance Loss (EDGE-03)**:
+     Enforces stability under planar $3\\times 3$ stage motion (``±6.5 px``, ``±0.4 deg``),
+     MKTV8 auto-exposure breathing (``±9%``), and CMOS sensor noise at 0.00 ms extra cost.
+   - Automatic ``.pth`` (raw + deployed fused) and safe ``.onnx`` export (graceful fallback
+     when ``onnx`` is unavailable).
+
+Usage:
+    python3 -m tools.vs_methods.he_cut.distill_realtime \\
+        --arch repatto_he --mag 10X \\
+        --teacher-ckpt /path/to/morph_polish_kaiko_10x_v3_5k/g_ema_best.pth \\
+        --bank-dir /content/he_cut_bank/10X \\
+        --run-dir /content/he_cut_runs/repatto_he_10x_v1 --iters 6000
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import copy
+import importlib.util
+import inspect
+import json
+import math
+import os
+import random
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+
+import cv2
+import numpy as np
+from PIL import Image
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from tools.vs_bench.data import VALID_IMAGE_EXTS, load_native_rgb_01
+
+from .infer import (
+    apply_isolated_micro_dust_lock,
+    load_generator,
+    resolve_dust_lock_area,
+)
+from .patch_bank import _npy_shape, normalize_pixel_pitch
+from .sota_plugins import HaarDWT2D, lr_cosine_with_floor
+from .train import (
+    _atomic_copy,
+    _atomic_torch_save,
+    _freeze_bn_stats,
+    _make_grad_scaler,
+    _to_u8,
+    ema_update,
+)
+
+
+# =============================================================================
+# 1. Re-parameterizable, Zero-ReflectPad, WebGPU-Clean Building Blocks
+# =============================================================================
+def icnr_init_(weight: torch.Tensor, scale: int = 2) -> None:
+    """ICNR initialization (Aitken et al., 2017) for checkerboard-free PixelShuffle."""
+    out_ch, in_ch, kh, kw = weight.shape
+    s2 = int(scale) * int(scale)
+    if out_ch % s2 != 0:
+        nn.init.kaiming_normal_(weight, nonlinearity="linear")
+        return
+    sub = torch.empty(out_ch // s2, in_ch, kh, kw, dtype=weight.dtype, device=weight.device)
+    nn.init.kaiming_normal_(sub, nonlinearity="linear")
+    sub = sub.repeat_interleave(s2, dim=0)
+    with torch.no_grad():
+        weight.copy_(sub)
+
+
+def _fuse_conv_bn_fp64(
+    conv_w: torch.Tensor,
+    bn: nn.BatchNorm2d,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Algebraically fold ``Conv2d(bias=False) + BatchNorm2d`` in float64 for bit-exactness."""
+    w = conv_w.detach().double()
+    gamma = bn.weight.detach().double()
+    beta = bn.bias.detach().double()
+    mean = bn.running_mean.detach().double()
+    var = bn.running_var.detach().double()
+    scale = gamma / torch.sqrt(var + float(bn.eps))
+    w_fused = w * scale.view(-1, 1, 1, 1)
+    b_fused = beta - mean * scale
+    return w_fused, b_fused
+
+
+class WebGPUSiLU(nn.Module):
+    """Explicit ``x * sigmoid(x)`` using only Tier-1 WebGPU WGSL ops (``Sigmoid + Mul``)."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x * torch.sigmoid(x)
+
+
+class SimpleGate(nn.Module):
+    """NAFNet channel-split multiplicative gate (zero activation overhead, Tier-1 WebGPU)."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        u, v = x.chunk(2, dim=1)
+        return u * v
+
+
+class RepConvBN(nn.Module):
+    """Standard zero-padded ``Conv2d + BatchNorm2d`` (+ optional 1x1 branch) fusable into 1 Conv2d."""
+
+    def __init__(
+        self,
+        in_ch: int,
+        out_ch: int,
+        kernel_size: int = 3,
+        stride: int = 1,
+        padding: int = 0,
+        groups: int = 1,
+        add_1x1: bool = False,
+    ) -> None:
+        super().__init__()
+        self.in_ch = int(in_ch)
+        self.out_ch = int(out_ch)
+        self.kernel_size = int(kernel_size)
+        self.stride = int(stride)
+        self.padding = int(padding)
+        self.groups = int(groups)
+        self.fused = False
+
+        self.conv = nn.Conv2d(
+            self.in_ch,
+            self.out_ch,
+            kernel_size=self.kernel_size,
+            stride=self.stride,
+            padding=self.padding,
+            groups=self.groups,
+            bias=False,
+        )
+        self.bn = nn.BatchNorm2d(self.out_ch)
+        self.has_1x1 = bool(add_1x1 and self.kernel_size > 1 and self.stride == 1 and self.groups == 1)
+        if self.has_1x1:
+            self.conv1 = nn.Conv2d(self.in_ch, self.out_ch, kernel_size=1, stride=1, padding=0, bias=False)
+            self.bn1 = nn.BatchNorm2d(self.out_ch)
+        else:
+            self.conv1 = None
+            self.bn1 = None
+        self.fused_conv: Optional[nn.Conv2d] = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.fused and self.fused_conv is not None:
+            return self.fused_conv(x)
+        out = self.bn(self.conv(x))
+        if self.has_1x1 and self.conv1 is not None and self.bn1 is not None:
+            out = out + self.bn1(self.conv1(x))
+        return out
+
+    @torch.no_grad()
+    def deploy_fuse(self) -> "RepConvBN":
+        if self.fused:
+            return self
+        dev = self.conv.weight.device
+        dtype = self.conv.weight.dtype
+        w_sum, b_sum = _fuse_conv_bn_fp64(self.conv.weight, self.bn)
+        if self.has_1x1 and self.conv1 is not None and self.bn1 is not None:
+            w1, b1 = _fuse_conv_bn_fp64(self.conv1.weight, self.bn1)
+            pad = self.kernel_size // 2
+            w_sum = w_sum + F.pad(w1, (pad, pad, pad, pad))
+            b_sum = b_sum + b1
+        fc = nn.Conv2d(
+            self.in_ch,
+            self.out_ch,
+            kernel_size=self.kernel_size,
+            stride=self.stride,
+            padding=self.padding,
+            groups=self.groups,
+            bias=True,
+        ).to(device=dev, dtype=dtype)
+        fc.weight.copy_(w_sum.to(device=dev, dtype=dtype))
+        fc.bias.copy_(b_sum.to(device=dev, dtype=dtype))
+        self.fused_conv = fc
+        self.conv = None  # type: ignore[assignment]
+        self.bn = None  # type: ignore[assignment]
+        self.conv1 = None
+        self.bn1 = None
+        self.fused = True
+        return self
+
+
+class RepDWConv(nn.Module):
+    """Multi-branch RepVGG depthwise conv (``k×k + 3×3 + 1×1 + identity``) -> single DW ``Conv2d``."""
+
+    def __init__(self, channels: int, kernel_size: int = 7) -> None:
+        super().__init__()
+        k = int(kernel_size)
+        if k < 3 or k % 2 == 0:
+            raise ValueError(f"kernel_size must be odd >= 3, got {k}")
+        self.channels = int(channels)
+        self.kernel_size = k
+        self.fused = False
+
+        self.dw_main = nn.Conv2d(self.channels, self.channels, k, padding=k // 2, groups=self.channels, bias=False)
+        self.bn_main = nn.BatchNorm2d(self.channels)
+        self.has_3x3 = k > 3
+        if self.has_3x3:
+            self.dw_3 = nn.Conv2d(self.channels, self.channels, 3, padding=1, groups=self.channels, bias=False)
+            self.bn_3 = nn.BatchNorm2d(self.channels)
+        else:
+            self.dw_3 = None
+            self.bn_3 = None
+        self.dw_1 = nn.Conv2d(self.channels, self.channels, 1, padding=0, groups=self.channels, bias=False)
+        self.bn_1 = nn.BatchNorm2d(self.channels)
+        self.bn_id = nn.BatchNorm2d(self.channels)
+        self.fused_conv: Optional[nn.Conv2d] = None
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.fused and self.fused_conv is not None:
+            return self.fused_conv(x)
+        out = self.bn_main(self.dw_main(x)) + self.bn_1(self.dw_1(x)) + self.bn_id(x)
+        if self.has_3x3 and self.dw_3 is not None and self.bn_3 is not None:
+            out = out + self.bn_3(self.dw_3(x))
+        return out
+
+    @torch.no_grad()
+    def deploy_fuse(self) -> "RepDWConv":
+        if self.fused:
+            return self
+        dev = self.dw_main.weight.device
+        dtype = self.dw_main.weight.dtype
+        k = self.kernel_size
+        c = self.channels
+        w_sum, b_sum = _fuse_conv_bn_fp64(self.dw_main.weight, self.bn_main)
+
+        if self.has_3x3 and self.dw_3 is not None and self.bn_3 is not None:
+            w3, b3 = _fuse_conv_bn_fp64(self.dw_3.weight, self.bn_3)
+            p3 = (k - 3) // 2
+            w_sum = w_sum + F.pad(w3, (p3, p3, p3, p3))
+            b_sum = b_sum + b3
+
+        w1, b1 = _fuse_conv_bn_fp64(self.dw_1.weight, self.bn_1)
+        p1 = k // 2
+        w_sum = w_sum + F.pad(w1, (p1, p1, p1, p1))
+        b_sum = b_sum + b1
+
+        id_kernel = torch.zeros((c, 1, k, k), device=dev, dtype=torch.float64)
+        id_kernel[:, 0, k // 2, k // 2] = 1.0
+        w_id, b_id = _fuse_conv_bn_fp64(id_kernel, self.bn_id)
+        w_sum = w_sum + w_id
+        b_sum = b_sum + b_id
+
+        fc = nn.Conv2d(c, c, k, padding=k // 2, groups=c, bias=True).to(device=dev, dtype=dtype)
+        fc.weight.copy_(w_sum.to(device=dev, dtype=dtype))
+        fc.bias.copy_(b_sum.to(device=dev, dtype=dtype))
+        self.fused_conv = fc
+        self.dw_main = None  # type: ignore[assignment]
+        self.bn_main = None  # type: ignore[assignment]
+        self.dw_3 = None
+        self.bn_3 = None
+        self.dw_1 = None  # type: ignore[assignment]
+        self.bn_1 = None  # type: ignore[assignment]
+        self.bn_id = None  # type: ignore[assignment]
+        self.fused = True
+        return self
+
+
+class RepAttoBlock(nn.Module):
+    """RepDepthwise + NAFNet SimpleGate residual block (absorbs ``beta`` on ``deploy_fuse``)."""
+
+    def __init__(self, channels: int, kernel_size: int = 7, expand: int = 2) -> None:
+        super().__init__()
+        c = int(channels)
+        mid = max(c, int(round(c * float(expand))))
+        self.dw = RepDWConv(c, kernel_size=kernel_size)
+        self.pw1 = RepConvBN(c, mid * 2, kernel_size=1)
+        self.gate = SimpleGate()
+        self.pw2 = RepConvBN(mid, c, kernel_size=1)
+        self.beta: Optional[nn.Parameter] = nn.Parameter(torch.full((1, c, 1, 1), 0.1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.pw2(self.gate(self.pw1(self.dw(x))))
+        if self.beta is not None:
+            h = h * self.beta
+        return x + h
+
+    @torch.no_grad()
+    def deploy_fuse(self) -> "RepAttoBlock":
+        self.dw.deploy_fuse()
+        self.pw1.deploy_fuse()
+        self.pw2.deploy_fuse()
+        if self.beta is not None and self.pw2.fused_conv is not None:
+            b_scale = self.beta.detach().double().view(-1)
+            w2 = self.pw2.fused_conv.weight.detach().double() * b_scale.view(-1, 1, 1, 1)
+            bias2 = self.pw2.fused_conv.bias.detach().double() * b_scale
+            self.pw2.fused_conv.weight.copy_(w2.to(dtype=self.pw2.fused_conv.weight.dtype))
+            self.pw2.fused_conv.bias.copy_(bias2.to(dtype=self.pw2.fused_conv.bias.dtype))
+            self.beta = None
+        return self
+
+
+# =============================================================================
+# 2. Student Architectures: RepAttoHE (~0.61M) & MicroHEWebGPU (~0.16M)
+# =============================================================================
+class _BaseEdgeStudent(nn.Module):
+    """Shared zero-ReflectPad, zero-1:1-skip, PixelShuffle(2) virtual staining student."""
+
+    arch_name: str = "base"
+
+    def __init__(
+        self,
+        c1: int,
+        c2: int,
+        c3: int,
+        *,
+        n_blocks_s1: int,
+        n_blocks_s2: int,
+        expand_s1: int,
+        expand_s2: int,
+        dw_kernel: int,
+    ) -> None:
+        super().__init__()
+        self.c1 = int(c1)
+        self.c2 = int(c2)
+        self.c3 = int(c3)
+        self.is_fused = False
+
+        # Anti-aliased stride-2 stem (NO 1:1 skip -> suppresses dry-slide Mie grit per LAW-03)
+        self.stem1 = RepConvBN(3, self.c1, kernel_size=3, stride=2, padding=1)
+        self.act1 = WebGPUSiLU()
+        self.stem2 = RepConvBN(self.c1, self.c2, kernel_size=3, stride=2, padding=1)
+        self.act2 = WebGPUSiLU()
+
+        # 1/4 scale trunk
+        self.stage1 = nn.Sequential(
+            *[RepAttoBlock(self.c2, kernel_size=dw_kernel, expand=expand_s1) for _ in range(int(n_blocks_s1))]
+        )
+
+        # 1/4 -> 1/8 downsample + trunk
+        self.down2 = RepConvBN(self.c2, self.c3, kernel_size=3, stride=2, padding=1)
+        self.act3 = WebGPUSiLU()
+        self.stage2 = nn.Sequential(
+            *[RepAttoBlock(self.c3, kernel_size=dw_kernel, expand=expand_s2) for _ in range(int(n_blocks_s2))]
+        )
+
+        # 1/8 -> 1/4 PixelShuffle(2) + 1/4 skip merge + refine
+        self.up1_conv = RepConvBN(self.c3, self.c2 * 4, kernel_size=1, stride=1, padding=0)
+        self.ps1 = nn.PixelShuffle(2)
+        self.merge1 = RepConvBN(self.c2 * 2, self.c2, kernel_size=1, stride=1, padding=0)
+        self.act4 = WebGPUSiLU()
+        self.refine1 = RepAttoBlock(self.c2, kernel_size=dw_kernel, expand=1)
+
+        # 1/4 -> 1/2 PixelShuffle(2)
+        self.up2_conv = RepConvBN(self.c2, self.c1 * 4, kernel_size=3, stride=1, padding=1)
+        self.ps2 = nn.PixelShuffle(2)
+        self.act5 = WebGPUSiLU()
+
+        # 1/2 -> 1:1 ICNR-initialized PixelShuffle(2) RGB head
+        self.out_conv = nn.Conv2d(self.c1, 3 * 4, kernel_size=3, stride=1, padding=1, bias=True)
+        self.ps_out = nn.PixelShuffle(2)
+        icnr_init_(self.out_conv.weight, scale=2)
+        nn.init.zeros_(self.out_conv.bias)
+
+    def forward_with_feat(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Run student returning ``(rgb_m11, feat_1_4)``; zero-pads only if H/W not % 8."""
+        h_in, w_in = int(x.shape[-2]), int(x.shape[-1])
+        ph = (8 - h_in % 8) % 8
+        pw = (8 - w_in % 8) % 8
+        inp = F.pad(x, (0, pw, 0, ph), mode="constant", value=0.0) if (ph or pw) else x
+
+        s1 = self.act1(self.stem1(inp))
+        s2 = self.act2(self.stem2(s1))
+        f4 = self.stage1(s2)
+        f8 = self.stage2(self.act3(self.down2(f4)))
+
+        u4 = self.ps1(self.up1_conv(f8))
+        u4 = self.refine1(self.act4(self.merge1(torch.cat([u4, f4], dim=1))))
+        u2 = self.act5(self.ps2(self.up2_conv(u4)))
+        # FP32 output activation (CASE-035 safe); 2*sigmoid(2*y) - 1 == tanh(y) in WebGPU Tier-1 ops
+        raw_out = self.ps_out(self.out_conv(u2)).float()
+        rgb_m11 = (2.0 * torch.sigmoid(2.0 * raw_out) - 1.0).clamp(-1.0, 1.0)
+        if ph or pw:
+            rgb_m11 = rgb_m11[..., :h_in, :w_in]
+        return rgb_m11, u4
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out, _ = self.forward_with_feat(x)
+        return out
+
+    @torch.no_grad()
+    def deploy_fuse(self) -> "_BaseEdgeStudent":
+        """Algebraically fuse all multi-branch convs, BatchNorms & residual scales in-place."""
+        self.eval()
+        self.stem1.deploy_fuse()
+        self.stem2.deploy_fuse()
+        for blk in self.stage1:
+            if isinstance(blk, RepAttoBlock):
+                blk.deploy_fuse()
+        self.down2.deploy_fuse()
+        for blk in self.stage2:
+            if isinstance(blk, RepAttoBlock):
+                blk.deploy_fuse()
+        self.up1_conv.deploy_fuse()
+        self.merge1.deploy_fuse()
+        self.refine1.deploy_fuse()
+        self.up2_conv.deploy_fuse()
+        self.is_fused = True
+        return self
+
+    def count_parameters(self) -> int:
+        return sum(int(p.numel()) for p in self.parameters())
+
+
+class RepAttoHE(_BaseEdgeStudent):
+    """RepAtto-HE real-time student (~0.61M deployed params, PixelShuffle(2), 0 ReflectPad, 0 1:1 skip)."""
+
+    arch_name = "repatto_he"
+
+    def __init__(self) -> None:
+        super().__init__(
+            c1=32,
+            c2=64,
+            c3=128,
+            n_blocks_s1=2,
+            n_blocks_s2=6,
+            expand_s1=2,
+            expand_s2=1,
+            dw_kernel=7,
+        )
+
+
+class MicroHEWebGPU(_BaseEdgeStudent):
+    """Micro-HE-WebGPU browser student (~0.16M deployed params, ~320 KB FP16 ONNX, 100% WebGPU Tier-1)."""
+
+    arch_name = "micro_webgpu"
+
+    def __init__(self) -> None:
+        super().__init__(
+            c1=16,
+            c2=32,
+            c3=64,
+            n_blocks_s1=1,
+            n_blocks_s2=4,
+            expand_s1=1,
+            expand_s2=2,
+            dw_kernel=5,
+        )
+
+
+def build_student(arch: str) -> _BaseEdgeStudent:
+    key = str(arch or "repatto_he").strip().lower()
+    if key in ("repatto_he", "repatto", "repatto-he"):
+        return RepAttoHE()
+    if key in ("micro_webgpu", "micro", "micro-he-webgpu", "webgpu"):
+        return MicroHEWebGPU()
+    raise ValueError(f"Unsupported student arch={arch!r}; expected 'repatto_he' or 'micro_webgpu'")
+
+
+def load_student(
+    ckpt_path: Union[str, Path],
+    device: Optional[Union[str, torch.device]] = None,
+) -> _BaseEdgeStudent:
+    """Load a raw or ``.deploy_fuse()`` student checkpoint in ``eval()`` mode."""
+    dev = (
+        torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if device is None
+        else torch.device(device)
+    )
+    payload = torch.load(str(ckpt_path), map_location=dev, weights_only=False)
+    arch = str(payload.get("arch", "repatto_he"))
+    is_fused = bool(payload.get("is_fused", False))
+    sd = payload.get("student_ema") or payload.get("student") or payload
+    net = build_student(arch).to(dev)
+    if is_fused:
+        net.deploy_fuse()
+    net.load_state_dict(sd, strict=True)
+    net.eval()
+    for p in net.parameters():
+        p.requires_grad_(False)
+    return net
+
+
+# =============================================================================
+# 3. Distillation Losses: 2D Haar Wavelet HF + 3x3 Temporal Equivariance (EDGE-03)
+# =============================================================================
+class HaarWaveletHFLoss(nn.Module):
+    """2-Level orthonormal 2D Haar Wavelet HF (LH, HL, HH) + light LL distillation loss."""
+
+    def __init__(self, hf_weight: float = 3.0, ll_weight: float = 0.25) -> None:
+        super().__init__()
+        self.dwt = HaarDWT2D(channels=3)
+        self.hf_weight = float(hf_weight)
+        self.ll_weight = float(ll_weight)
+
+    def forward(self, pred_m11: torch.Tensor, target_m11: torch.Tensor) -> Tuple[torch.Tensor, Dict[str, float]]:
+        p = pred_m11.float()
+        t = target_m11.detach().float()
+        ll1_p, hf1_p = self.dwt(p)
+        ll1_t, hf1_t = self.dwt(t)
+        ll2_p, hf2_p = self.dwt(ll1_p)
+        ll2_t, hf2_t = self.dwt(ll1_t)
+        loss_hf = 0.5 * (F.l1_loss(hf1_p, hf1_t) + F.l1_loss(hf2_p, hf2_t))
+        loss_ll = F.l1_loss(ll2_p, ll2_t)
+        total = self.hf_weight * loss_hf + self.ll_weight * loss_ll
+        return total, {
+            "haar_hf": float(loss_hf.detach().item()),
+            "haar_ll": float(loss_ll.detach().item()),
+        }
+
+
+def sample_random_3x3_homography(
+    batch: int,
+    height: int,
+    width: int,
+    *,
+    max_shift_px: float = 6.5,
+    max_rot_deg: float = 0.4,
+    max_persp: float = 1e-5,
+    device: torch.device = torch.device("cpu"),
+) -> torch.Tensor:
+    """Sample planar $3\\times 3$ homogeneous matrices ``H_src_to_dst`` (AGENTS.md Invariant #1)."""
+    b = int(batch)
+    cx = 0.5 * float(width - 1)
+    cy = 0.5 * float(height - 1)
+    mats = torch.eye(3, device=device, dtype=torch.float32).unsqueeze(0).repeat(b, 1, 1)
+    angles = (torch.rand(b, device=device) * 2.0 - 1.0) * math.radians(float(max_rot_deg))
+    tx = (torch.rand(b, device=device) * 2.0 - 1.0) * float(max_shift_px)
+    ty = (torch.rand(b, device=device) * 2.0 - 1.0) * float(max_shift_px)
+    p1 = (torch.rand(b, device=device) * 2.0 - 1.0) * float(max_persp)
+    p2 = (torch.rand(b, device=device) * 2.0 - 1.0) * float(max_persp)
+
+    cos_a = torch.cos(angles)
+    sin_a = torch.sin(angles)
+    mats[:, 0, 0] = cos_a
+    mats[:, 0, 1] = -sin_a
+    mats[:, 0, 2] = (1.0 - cos_a) * cx + sin_a * cy + tx
+    mats[:, 1, 0] = sin_a
+    mats[:, 1, 1] = cos_a
+    mats[:, 1, 2] = -sin_a * cx + (1.0 - cos_a) * cy + ty
+    mats[:, 2, 0] = p1
+    mats[:, 2, 1] = p2
+    mats[:, 2, 2] = 1.0
+    return mats
+
+
+def warp_tensor_3x3(
+    x: torch.Tensor,
+    H_3x3: torch.Tensor,
+    *,
+    padding_mode: str = "border",
+    mode: str = "bilinear",
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Differentiable $3\\times 3$ perspective warp returning ``(warped, valid_mask_1ch)``."""
+    b, _, h, w = x.shape
+    dev = x.device
+    H_inv = torch.linalg.inv(H_3x3.to(device=dev, dtype=torch.float32))
+
+    ys = torch.arange(h, device=dev, dtype=torch.float32)
+    xs = torch.arange(w, device=dev, dtype=torch.float32)
+    grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
+    ones = torch.ones_like(grid_x)
+    hom = torch.stack([grid_x, grid_y, ones], dim=-1).view(1, h * w, 3).expand(b, -1, -1)
+
+    src = torch.bmm(hom, H_inv.transpose(1, 2))
+    denom = src[..., 2:3].clamp_min(1e-6)
+    sx = src[..., 0] / denom[..., 0]
+    sy = src[..., 1] / denom[..., 0]
+
+    # Exact pixel-center box coordinates matching align_corners=False
+    gx = (2.0 * (sx + 0.5) / float(w)) - 1.0
+    gy = (2.0 * (sy + 0.5) / float(h)) - 1.0
+    grid = torch.stack([gx, gy], dim=-1).view(b, h, w, 2)
+
+    warped = F.grid_sample(
+        x.float(),
+        grid,
+        mode=mode,
+        padding_mode=padding_mode,
+        align_corners=False,
+    )
+    in_bounds = ((sx >= 1.5) & (sx <= float(w) - 2.5) & (sy >= 1.5) & (sy <= float(h) - 2.5)).float()
+    valid = in_bounds.view(b, 1, h, w)
+    # Erode valid interior by 2 px so border interpolation never leaks into equivariance loss
+    valid = 1.0 - F.max_pool2d(1.0 - valid, kernel_size=5, stride=1, padding=2)
+    return warped, valid.clamp(0.0, 1.0)
+
+
+def _laplacian_3x3(x: torch.Tensor) -> torch.Tensor:
+    c = int(x.shape[1])
+    k = torch.tensor(
+        [[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]],
+        device=x.device,
+        dtype=torch.float32,
+    ).view(1, 1, 3, 3).repeat(c, 1, 1, 1)
+    return F.conv2d(F.pad(x.float(), (1, 1, 1, 1), mode="replicate"), k, groups=c)
+
+
+def temporal_equivariance_3x3_loss(
+    student: nn.Module,
+    x_tho_m11: torch.Tensor,
+    pred_curr_m11: torch.Tensor,
+    *,
+    max_shift_px: float = 6.5,
+    max_rot_deg: float = 0.4,
+    max_log_gain: float = 0.09,
+    noise_std: float = 0.012,
+    amp_enabled: bool = False,
+    amp_dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """EDGE-03 Zero-Cost $3\\times 3$ Sub-Pixel & Exposure Breathing Equivariance Loss.
+
+    Synthesizes realistic MKTV8 next-frame perturbations (planar 3x3 sub-pixel stage
+    motion + ±9% auto-exposure breathing + CMOS noise) and enforces intensity + Laplacian
+    equivariance on the student with 0.00 ms extra inference cost.
+    """
+    b, _, h, w = x_tho_m11.shape
+    dev = x_tho_m11.device
+    dev_type = dev.type if dev.type in ("cuda", "cpu") else "cpu"
+
+    with torch.no_grad():
+        H = sample_random_3x3_homography(
+            b, h, w, max_shift_px=max_shift_px, max_rot_deg=max_rot_deg, device=dev
+        )
+        x01 = (x_tho_m11.detach().float().clamp(-1.0, 1.0) + 1.0) * 0.5
+        log_g = (torch.rand((b, 1, 1, 1), device=dev) * 2.0 - 1.0) * float(max_log_gain)
+        x_photo = (x01 * torch.exp(log_g)).clamp(0.0, 1.0)
+        x_warp01, valid = warp_tensor_3x3(x_photo, H, padding_mode="border")
+        if float(noise_std) > 0.0:
+            sig = torch.rand((b, 1, 1, 1), device=dev) * float(noise_std)
+            x_warp01 = (x_warp01 + torch.randn_like(x_warp01) * sig).clamp(0.0, 1.0)
+        x_next_m11 = x_warp01 * 2.0 - 1.0
+
+    # Freeze BN running stats on synthetic warped/noisy next-frame so BN tracks pure native THÔ
+    with _freeze_bn_stats(student), torch.amp.autocast(
+        device_type=dev_type, dtype=amp_dtype, enabled=amp_enabled
+    ):
+        pred_next_m11 = student(x_next_m11)
+
+    with torch.amp.autocast(device_type=dev_type, enabled=False):
+        pred_curr_warped, _ = warp_tensor_3x3(pred_curr_m11.detach().float(), H, padding_mode="border")
+        denom = (valid.sum() * float(pred_next_m11.shape[1])).clamp_min(1.0)
+        l_pix = ((pred_next_m11.float() - pred_curr_warped).abs() * valid).sum() / denom
+        lap_next = _laplacian_3x3(pred_next_m11.float())
+        lap_curr_w, _ = warp_tensor_3x3(_laplacian_3x3(pred_curr_m11.detach().float()), H, padding_mode="border")
+        l_lap = ((lap_next - lap_curr_w).abs() * valid).sum() / denom
+        return l_pix + 0.5 * l_lap
+
+
+# =============================================================================
+# 4. THÔ Distillation Dataset (Memmap Bank or Raw Slide Directory)
+# =============================================================================
+class ThoDistillDataset(torch.utils.data.Dataset):
+    """Samples native ``THÔ`` patches from a memmap bank (``{split}_tho.npy``) or slide dir."""
+
+    def __init__(
+        self,
+        *,
+        bank_dir: Optional[str] = None,
+        slides_dir: Optional[str] = None,
+        split: str = "train",
+        crop: int = 256,
+        length: Optional[int] = None,
+        augment: bool = True,
+        seed: int = 2026,
+        offset: int = 0,
+        tho_gain_range: Tuple[float, float] = (0.85, 1.20),
+        tho_offset_range: float = 0.025,
+    ) -> None:
+        self.bank_dir = Path(bank_dir) if bank_dir else None
+        self.slides_dir = Path(slides_dir) if slides_dir else None
+        self.split = str(split)
+        self.crop = (int(crop) // 8) * 8
+        if self.crop < 32:
+            raise ValueError(f"crop must be >= 32 (divisible by 8), got {crop}")
+        self.augment = bool(augment)
+        self.seed = int(seed)
+        self.offset = int(offset)
+        self.tho_gain_range = (float(tho_gain_range[0]), float(tho_gain_range[1]))
+        self.tho_offset_range = float(tho_offset_range)
+
+        self._mm: Optional[np.ndarray] = None
+        self._pid: Optional[int] = None
+        self._slides: List[Path] = []
+        self._slide_cache: Dict[int, np.ndarray] = {}
+
+        if self.bank_dir is not None:
+            npy_path = self.bank_dir / f"{self.split}_tho.npy"
+            if not npy_path.is_file():
+                raise FileNotFoundError(f"THÔ memmap bank not found: {npy_path}")
+            shape = _npy_shape(npy_path)
+            self.n_items = int(shape[0])
+            if self.n_items == 0:
+                raise ValueError(f"Empty THÔ bank: {npy_path}")
+            if min(shape[1], shape[2]) < self.crop:
+                raise ValueError(f"crop={self.crop} exceeds bank patch size {shape[1:3]}")
+        elif self.slides_dir is not None:
+            self._slides = sorted(
+                p for p in self.slides_dir.rglob("*") if p.is_file() and p.suffix.lower() in VALID_IMAGE_EXTS
+            )
+            self.n_items = len(self._slides)
+            if self.n_items == 0:
+                raise ValueError(f"No valid slide images found in {self.slides_dir}")
+        else:
+            raise ValueError("Provide either bank_dir or slides_dir")
+
+        self.length = int(length) if length is not None else self.n_items
+
+    def _open(self) -> None:
+        if self.bank_dir is None:
+            return
+        pid = os.getpid()
+        if self._mm is None or self._pid != pid:
+            self._mm = np.load(str(self.bank_dir / f"{self.split}_tho.npy"), mmap_mode="r")
+            self._pid = pid
+
+    def _get_source_image(self, idx: int) -> np.ndarray:
+        if self.bank_dir is not None:
+            self._open()
+            assert self._mm is not None
+            return self._mm[idx]
+        if idx not in self._slide_cache:
+            if len(self._slide_cache) >= 8:
+                self._slide_cache.pop(next(iter(self._slide_cache)))
+            rgb01, _ = normalize_pixel_pitch(load_native_rgb_01(self._slides[idx]))
+            self._slide_cache[idx] = np.clip(rgb01 * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+        return self._slide_cache[idx]
+
+    def __len__(self) -> int:
+        return self.length
+
+    def __getitem__(self, idx: int) -> torch.Tensor:
+        eff_idx = int(idx) + self.offset
+        mix = ((self.seed * 1000003) ^ (eff_idx * 2654435761)) & 0xFFFFFFFFFFFFFFFF
+        rng = np.random.default_rng(mix)
+        src_idx = int(rng.integers(0, self.n_items)) if self.augment else (int(idx) % self.n_items)
+        img = self._get_source_image(src_idx)
+        h, w = int(img.shape[0]), int(img.shape[1])
+        if h < self.crop or w < self.crop:
+            pad_h = max(0, self.crop - h)
+            pad_w = max(0, self.crop - w)
+            img = cv2.copyMakeBorder(img, 0, pad_h, 0, pad_w, cv2.BORDER_REFLECT_101)
+            h, w = int(img.shape[0]), int(img.shape[1])
+        if self.augment:
+            y0 = int(rng.integers(0, h - self.crop + 1)) if h > self.crop else 0
+            x0 = int(rng.integers(0, w - self.crop + 1)) if w > self.crop else 0
+        else:
+            y0 = (h - self.crop) // 2
+            x0 = (w - self.crop) // 2
+        patch = np.array(img[y0 : y0 + self.crop, x0 : x0 + self.crop], dtype=np.uint8, copy=True)
+        t_01 = torch.from_numpy(patch).permute(2, 0, 1).float() / 255.0
+        if self.augment:
+            k = int(rng.integers(0, 4))
+            if k:
+                t_01 = torch.rot90(t_01, k, (1, 2))
+            if rng.random() < 0.5:
+                t_01 = torch.flip(t_01, (2,))
+            gain = float(rng.uniform(self.tho_gain_range[0], self.tho_gain_range[1]))
+            offs = rng.uniform(-self.tho_offset_range, self.tho_offset_range, size=(3, 1, 1)).astype(np.float32)
+            t_01 = (t_01 * gain + torch.from_numpy(offs)).clamp(0.0, 1.0)
+        return t_01 * 2.0 - 1.0
+
+
+# =============================================================================
+# 5. Safe ONNX Export (Graceful Fallback When onnx Is Missing)
+# =============================================================================
+def export_student_onnx(
+    student: _BaseEdgeStudent,
+    onnx_path: Path,
+    *,
+    input_hw: Tuple[int, int] = (1080, 1920),
+    opset: int = 17,
+    dynamic_axes: bool = True,
+) -> Dict[str, Any]:
+    """Fuse a copy of ``student`` and export WebGPU/TRT-clean ONNX (safe fallback if onnx absent)."""
+    status: Dict[str, Any] = {
+        "onnx_exported": False,
+        "onnx_path": str(onnx_path),
+        "arch": student.arch_name,
+        "opset": int(opset),
+    }
+    if importlib.util.find_spec("onnx") is None:
+        status["reason"] = "onnx package not installed; saved fused .pth instead"
+        return status
+
+    fused = copy.deepcopy(student).cpu().eval().deploy_fuse()
+    h, w = int(input_hw[0]), int(input_hw[1])
+    dummy = torch.randn(1, 3, h, w, dtype=torch.float32)
+    onnx_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = onnx_path.with_name(onnx_path.name + ".tmp")
+
+    export_kwargs: Dict[str, Any] = {
+        "opset_version": int(opset),
+        "input_names": ["tho_rgb_m11"],
+        "output_names": ["he_rgb_m11"],
+        "do_constant_folding": True,
+    }
+    if dynamic_axes:
+        export_kwargs["dynamic_axes"] = {
+            "tho_rgb_m11": {0: "batch", 2: "height", 3: "width"},
+            "he_rgb_m11": {0: "batch", 2: "height", 3: "width"},
+        }
+    # Prefer legacy TorchScript exporter when PyTorch 2.x exposes dynamo=False (no onnxscript req)
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        export_kwargs["dynamo"] = False
+
+    try:
+        with torch.no_grad():
+            torch.onnx.export(fused, (dummy,), str(tmp_path), **export_kwargs)
+        os.replace(tmp_path, onnx_path)
+        size_kb = round(onnx_path.stat().st_size / 1024.0, 2)
+        status.update(
+            {
+                "onnx_exported": True,
+                "fp32_size_kb": size_kb,
+                "params": fused.count_parameters(),
+                "estimated_fp16_kb": round(fused.count_parameters() * 2.0 / 1024.0, 2),
+            }
+        )
+        # Verify zero ReflectPad nodes via onnx graph inspection
+        try:
+            import onnx  # type: ignore[import-not-found]
+
+            model_proto = onnx.load(str(onnx_path))
+            reflect_nodes = [
+                n.name
+                for n in model_proto.graph.node
+                if n.op_type == "Pad"
+                and any(
+                    a.name == "mode" and a.s.decode("utf-8", errors="ignore") == "reflect"
+                    for a in n.attribute
+                )
+            ]
+            status["reflect_pad_nodes"] = len(reflect_nodes)
+            status["op_types"] = sorted({n.op_type for n in model_proto.graph.node})
+        except Exception:
+            pass
+    except Exception as exc:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        status["reason"] = f"onnx export failed gracefully: {exc}"
+    return status
+
+
+# =============================================================================
+# 6. Online Distillation Trainer
+# =============================================================================
+class RealtimeDistillTrainer:
+    """0.00-px paired online distiller: Frozen Teacher (+ Guard v2) -> RepAttoHE / MicroHEWebGPU."""
+
+    def __init__(self, a: argparse.Namespace) -> None:
+        self.a = a
+        self.dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        random.seed(a.seed)
+        np.random.seed(a.seed)
+        torch.manual_seed(a.seed)
+        if self.dev.type == "cuda":
+            torch.cuda.manual_seed_all(a.seed)
+
+        self.teacher = load_generator(a.teacher_ckpt, device=self.dev)
+        self.teacher.eval()
+        for p in self.teacher.parameters():
+            p.requires_grad_(False)
+        self._teacher_feat_layer = self.teacher._res_start + min(4, self.teacher.n_blocks)
+        teacher_ch = int(self.teacher.ngf) * 4
+
+        self.student = build_student(a.arch).to(self.dev)
+        self.student_ema = copy.deepcopy(self.student).eval()
+        for p in self.student_ema.parameters():
+            p.requires_grad_(False)
+
+        # Optional 1/4-scale intermediate feature projector (train-only; 0 inference cost!)
+        self.lambda_feat = float(getattr(a, "lambda_feat", 0.5))
+        self.feat_proj: Optional[nn.Conv2d] = None
+        if self.lambda_feat > 0.0:
+            self.feat_proj = nn.Conv2d(self.student.c2, teacher_ch, kernel_size=1).to(self.dev)
+
+        params: List[nn.Parameter] = list(self.student.parameters())
+        if self.feat_proj is not None:
+            params.extend(self.feat_proj.parameters())
+        self.opt = torch.optim.AdamW(params, lr=float(a.lr), betas=(0.9, 0.99), weight_decay=1e-4)
+
+        self.haar_loss = HaarWaveletHFLoss(
+            hf_weight=float(getattr(a, "lambda_haar_hf", 3.0)),
+            ll_weight=float(getattr(a, "lambda_haar_ll", 0.25)),
+        ).to(self.dev)
+        self.lambda_l1 = float(getattr(a, "lambda_l1", 1.0))
+        self.lambda_temp = float(getattr(a, "lambda_temp", 0.5))
+        self.dust_lock_area = resolve_dust_lock_area(
+            getattr(a, "dust_lock", None), mag=a.mag, ckpt_path=a.teacher_ckpt
+        )
+
+        self.amp = self.dev.type == "cuda" and bool(a.amp)
+        self.amp_dtype = torch.bfloat16 if (self.amp and torch.cuda.is_bf16_supported()) else torch.float16
+        use_scaler = self.amp and self.amp_dtype == torch.float16
+        self.scaler = _make_grad_scaler(enabled=use_scaler)
+
+        self.it = 0
+        self.best_val = float("inf")
+        self.run = Path(a.run_dir)
+        self.run.mkdir(parents=True, exist_ok=True)
+        (self.run / "panels").mkdir(exist_ok=True)
+        self.drive = Path(a.drive_dir) if getattr(a, "drive_dir", "") else None
+        self._dust_pool = ThreadPoolExecutor(max_workers=min(8, max(1, os.cpu_count() or 2)))
+
+    def lr_at(self, it: int) -> float:
+        return lr_cosine_with_floor(
+            it,
+            self.a.iters,
+            self.a.lr,
+            decay_start=0.10,
+            min_lr_ratio=float(getattr(self.a, "min_lr_ratio", 0.05)),
+        )
+
+    @torch.no_grad()
+    def _teacher_targets(self, x_tho: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Generate 0.00-px paired Teacher target (with Guard v2 dust-lock) & 1/4-scale feature."""
+        ac = torch.autocast(self.dev.type, dtype=self.amp_dtype, enabled=self.amp)
+        with ac:
+            y_tea, feats = self.teacher.forward_with_feats(x_tho, [self._teacher_feat_layer])
+        y_tea_f = y_tea.float().clamp(-1.0, 1.0)
+        feat_tea = feats[0].detach().float()
+
+        if self.dust_lock_area > 0:
+            x_np = ((x_tho.detach().float().clamp(-1.0, 1.0) + 1.0) * 0.5).permute(0, 2, 3, 1).cpu().numpy()
+            y_np = ((y_tea_f + 1.0) * 0.5).permute(0, 2, 3, 1).cpu().numpy()
+
+            def _lock_one(pair: Tuple[np.ndarray, np.ndarray]) -> np.ndarray:
+                in_01, out_01 = pair
+                return apply_isolated_micro_dust_lock(
+                    in_01,
+                    out_01,
+                    max_dust_area=self.dust_lock_area,
+                    enable_scratch=True,
+                    enable_bubble=True,
+                )
+
+            locked = list(self._dust_pool.map(_lock_one, [(x_np[i], y_np[i]) for i in range(x_np.shape[0])]))
+            locked_arr = np.stack(locked, axis=0).astype(np.float32)
+            y_tea_f = torch.from_numpy(locked_arr).permute(0, 3, 1, 2).to(self.dev) * 2.0 - 1.0
+
+        return y_tea_f, feat_tea
+
+    def step(self, x_tho: torch.Tensor) -> Dict[str, float]:
+        lr = self.lr_at(self.it)
+        for pg in self.opt.param_groups:
+            pg["lr"] = lr
+
+        self.student.train()
+        if self.feat_proj is not None:
+            self.feat_proj.train()
+
+        y_tea, feat_tea = self._teacher_targets(x_tho)
+        ac = torch.autocast(self.dev.type, dtype=self.amp_dtype, enabled=self.amp)
+
+        with ac:
+            y_stu, feat_stu = self.student.forward_with_feat(x_tho)
+            loss_l1 = F.l1_loss(y_stu.float(), y_tea.float())
+            loss_haar, haar_logs = self.haar_loss(y_stu, y_tea)
+
+            loss_feat = torch.zeros((), device=self.dev, dtype=torch.float32)
+            if self.feat_proj is not None and self.lambda_feat > 0.0:
+                proj_stu = self.feat_proj(feat_stu.float())
+                if proj_stu.shape[-2:] != feat_tea.shape[-2:]:
+                    proj_stu = F.interpolate(
+                        proj_stu, size=feat_tea.shape[-2:], mode="bilinear", align_corners=False
+                    )
+                loss_feat = F.l1_loss(
+                    F.normalize(proj_stu, dim=1, eps=1e-6),
+                    F.normalize(feat_tea, dim=1, eps=1e-6),
+                )
+
+            loss_temp = torch.zeros((), device=self.dev, dtype=torch.float32)
+            if self.lambda_temp > 0.0:
+                loss_temp = temporal_equivariance_3x3_loss(
+                    self.student,
+                    x_tho,
+                    y_stu,
+                    max_shift_px=float(getattr(self.a, "temp_shift_px", 6.5)),
+                    max_rot_deg=float(getattr(self.a, "temp_rot_deg", 0.4)),
+                    max_log_gain=float(getattr(self.a, "temp_log_gain", 0.09)),
+                    noise_std=float(getattr(self.a, "temp_noise_std", 0.012)),
+                    amp_enabled=self.amp,
+                    amp_dtype=self.amp_dtype,
+                )
+
+            loss = (
+                self.lambda_l1 * loss_l1
+                + loss_haar
+                + self.lambda_feat * loss_feat
+                + self.lambda_temp * loss_temp
+            )
+
+        self.opt.zero_grad(set_to_none=True)
+        self.scaler.scale(loss).backward()
+        self.scaler.unscale_(self.opt)
+        torch.nn.utils.clip_grad_norm_(self.student.parameters(), max_norm=5.0)
+        self.scaler.step(self.opt)
+        self.scaler.update()
+
+        ema_update(self.student_ema, self.student, float(getattr(self.a, "ema", 0.995)), step=self.it)
+
+        vals: Dict[str, float] = {
+            "loss": float(loss.detach().item()),
+            "l1": float(loss_l1.detach().item()),
+            "feat": float(loss_feat.detach().item()),
+            "temp": float(loss_temp.detach().item()),
+            "lr": lr,
+        }
+        vals.update(haar_logs)
+        self.it += 1
+        if not all(math.isfinite(v) for v in vals.values()):
+            raise FloatingPointError(f"non-finite distill loss at iter {self.it}: {vals}")
+        return vals
+
+    @torch.no_grad()
+    def evaluate_and_panel(self, val_ds: Optional[ThoDistillDataset], max_samples: int = 32) -> Optional[Dict[str, float]]:
+        if val_ds is None or len(val_ds) == 0:
+            return None
+        self.student_ema.eval()
+        n = min(int(max_samples), len(val_ds))
+        l1_vals: List[float] = []
+        hf_vals: List[float] = []
+        rows: List[np.ndarray] = []
+
+        for i in range(n):
+            x = val_ds[i].unsqueeze(0).to(self.dev)
+            y_tea, _ = self._teacher_targets(x)
+            y_stu = self.student_ema(x).float().clamp(-1.0, 1.0)
+            l1_vals.append(float(F.l1_loss(y_stu, y_tea).item()))
+            _, hlog = self.haar_loss(y_stu, y_tea)
+            hf_vals.append(float(hlog["haar_hf"]))
+            if len(rows) < 6:
+                rows.append(np.concatenate([_to_u8(x[0]), _to_u8(y_tea[0]), _to_u8(y_stu[0])], axis=1))
+
+        if rows:
+            panel_path = self.run / "panels" / f"iter_{self.it:06d}.png"
+            Image.fromarray(np.concatenate(rows, axis=0)).save(panel_path)
+            if self.drive:
+                try:
+                    _atomic_copy(panel_path, self.drive / "panels" / panel_path.name)
+                except OSError:
+                    pass
+
+        val_l1 = float(np.mean(l1_vals))
+        val_hf = float(np.mean(hf_vals))
+        score = val_l1 + 3.0 * val_hf
+        res = {"it": self.it, "val_l1": val_l1, "val_haar_hf": val_hf, "val_score": score}
+        with open(self.run / "eval.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(res) + "\n")
+        if score < self.best_val:
+            self.best_val = score
+            self.save(is_best=True)
+        return res
+
+    def save(self, *, is_best: bool = False, export_final: bool = False) -> Dict[str, Any]:
+        payload = {
+            "it": self.it,
+            "arch": self.student.arch_name,
+            "mag": self.a.mag,
+            "is_fused": False,
+            "best_val": self.best_val,
+            "student": self.student.state_dict(),
+            "student_ema": self.student_ema.state_dict(),
+            "opt": self.opt.state_dict(),
+            "args": vars(self.a),
+        }
+        if self.feat_proj is not None:
+            payload["feat_proj"] = self.feat_proj.state_dict()
+        _atomic_torch_save(payload, self.run / "student_last.pth")
+        if is_best:
+            _atomic_torch_save(payload, self.run / "student_best.pth")
+
+        export_info: Dict[str, Any] = {}
+        if export_final:
+            src_net = self.student_ema
+            if (self.run / "student_best.pth").is_file():
+                try:
+                    src_net = load_student(self.run / "student_best.pth", device="cpu")
+                except Exception:
+                    src_net = self.student_ema
+            fused = copy.deepcopy(src_net).cpu().eval().deploy_fuse()
+            fused_payload = {
+                "it": self.it,
+                "arch": fused.arch_name,
+                "mag": self.a.mag,
+                "is_fused": True,
+                "params": fused.count_parameters(),
+                "student_ema": fused.state_dict(),
+                "args": vars(self.a),
+            }
+            fused_pth = self.run / f"{fused.arch_name}_{self.a.mag.lower()}_fused.pth"
+            _atomic_torch_save(fused_payload, fused_pth)
+            onnx_path = self.run / f"{fused.arch_name}_{self.a.mag.lower()}.onnx"
+            export_info = export_student_onnx(
+                fused,
+                onnx_path,
+                input_hw=(int(getattr(self.a, "onnx_h", 1080)), int(getattr(self.a, "onnx_w", 1920))),
+                opset=int(getattr(self.a, "onnx_opset", 17)),
+            )
+            export_info["fused_pth"] = str(fused_pth)
+            export_info["params"] = fused.count_parameters()
+            (self.run / "export_status.json").write_text(json.dumps(export_info, indent=2), encoding="utf-8")
+
+        if self.drive:
+            try:
+                for f in (
+                    "student_last.pth",
+                    "student_best.pth",
+                    "log.jsonl",
+                    "eval.jsonl",
+                    "export_status.json",
+                    f"{self.student.arch_name}_{self.a.mag.lower()}_fused.pth",
+                    f"{self.student.arch_name}_{self.a.mag.lower()}.onnx",
+                ):
+                    if (self.run / f).exists():
+                        _atomic_copy(self.run / f, self.drive / f)
+            except OSError as exc:
+                print(f"[distill] drive sync failed: {exc}", flush=True)
+        return export_info
+
+    def try_resume(self) -> None:
+        candidates: List[Path] = []
+        if self.drive:
+            candidates.append(self.drive / "student_last.pth")
+        candidates.append(self.run / "student_last.pth")
+        best_st: Optional[dict] = None
+        best_it = -1
+        for src in candidates:
+            if not src.is_file():
+                continue
+            try:
+                st = torch.load(src, map_location=self.dev, weights_only=False)
+                iv = int(st.get("it", -1))
+                if iv > best_it:
+                    best_it = iv
+                    best_st = st
+            except Exception:
+                continue
+        if best_st is None:
+            return
+        self.student.load_state_dict(best_st["student"])
+        self.student_ema.load_state_dict(best_st["student_ema"])
+        self.opt.load_state_dict(best_st["opt"])
+        if self.feat_proj is not None and "feat_proj" in best_st:
+            self.feat_proj.load_state_dict(best_st["feat_proj"])
+        self.it = best_it
+        self.best_val = float(best_st.get("best_val", float("inf")))
+        print(f"[distill] resumed at iter {self.it} (best_val={self.best_val:.4f})", flush=True)
+
+    def fit(self) -> Dict[str, Any]:
+        a = self.a
+        try:
+            self.try_resume()
+            if self.it >= a.iters:
+                return self.save(export_final=True)
+
+            remaining = a.iters - self.it
+            train_ds = ThoDistillDataset(
+                bank_dir=(a.bank_dir or None),
+                slides_dir=(a.slides_dir or None),
+                split="train",
+                crop=a.crop,
+                length=max(a.batch, remaining * a.batch),
+                augment=True,
+                seed=a.seed,
+                offset=self.it * a.batch,
+            )
+            val_ds: Optional[ThoDistillDataset] = None
+            if a.bank_dir and (Path(a.bank_dir) / "val_tho.npy").is_file():
+                val_ds = ThoDistillDataset(
+                    bank_dir=a.bank_dir,
+                    split="val",
+                    crop=a.crop,
+                    augment=False,
+                    seed=a.seed,
+                )
+            elif a.slides_dir:
+                val_ds = ThoDistillDataset(
+                    slides_dir=a.slides_dir,
+                    split="val",
+                    crop=a.crop,
+                    augment=False,
+                    seed=a.seed,
+                )
+
+            loader = torch.utils.data.DataLoader(
+                train_ds,
+                batch_size=a.batch,
+                num_workers=a.workers,
+                pin_memory=(self.dev.type == "cuda"),
+                drop_last=True,
+                persistent_workers=a.workers > 0,
+            )
+
+            t0, last = time.time(), self.it
+            with open(self.run / "log.jsonl", "a", encoding="utf-8") as log:
+                for x_tho in loader:
+                    if self.it >= a.iters:
+                        break
+                    vals = self.step(x_tho.to(self.dev, non_blocking=True))
+                    is_final = self.it == a.iters
+                    if a.log_every > 0 and (self.it % a.log_every == 0 or is_final):
+                        dt = (time.time() - t0) / max(1, self.it - last)
+                        vals.update(
+                            {
+                                "it": self.it,
+                                "s_per_it": round(dt, 4),
+                                "eta_h": round(dt * (a.iters - self.it) / 3600.0, 2),
+                            }
+                        )
+                        log.write(json.dumps(vals) + "\n")
+                        log.flush()
+                        print(json.dumps(vals), flush=True)
+                        t0, last = time.time(), self.it
+                    if a.eval_every > 0 and (self.it % a.eval_every == 0 or is_final):
+                        r = self.evaluate_and_panel(val_ds)
+                        if r:
+                            print(f"[distill-eval] {json.dumps(r)}", flush=True)
+                    if a.ckpt_every > 0 and (self.it % a.ckpt_every == 0 or is_final):
+                        self.save(export_final=is_final)
+
+            export_info = self.save(export_final=True)
+            print(f"[distill-done] iter={self.it} export={json.dumps(export_info)}", flush=True)
+            return export_info
+        finally:
+            self._dust_pool.shutdown(wait=False)
+
+
+def build_argparser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Real-time Wavelet + 3x3 Temporal Distillation (RepAttoHE / MicroHEWebGPU)")
+    ap.add_argument("--arch", choices=["repatto_he", "micro_webgpu"], default="repatto_he")
+    ap.add_argument("--mag", required=True, choices=["4X", "10X"])
+    ap.add_argument("--teacher-ckpt", required=True, help="Frozen HE-CUT ResnetGenerator checkpoint (g_ema_best.pth)")
+    ap.add_argument("--bank-dir", default="", help="Patch bank dir containing {train,val}_tho.npy")
+    ap.add_argument("--slides-dir", default="", help="Alternative raw THÔ slides directory")
+    ap.add_argument("--run-dir", required=True)
+    ap.add_argument("--drive-dir", default="")
+    ap.add_argument("--iters", type=int, default=6000)
+    ap.add_argument("--batch", type=int, default=16)
+    ap.add_argument("--crop", type=int, default=384, help="Training crop size (divisible by 8)")
+    ap.add_argument("--lr", type=float, default=4e-4)
+    ap.add_argument("--min-lr-ratio", type=float, default=0.05)
+    ap.add_argument("--ema", type=float, default=0.995)
+    ap.add_argument("--lambda-l1", type=float, default=1.0)
+    ap.add_argument("--lambda-haar-hf", type=float, default=3.0)
+    ap.add_argument("--lambda-haar-ll", type=float, default=0.25)
+    ap.add_argument("--lambda-feat", type=float, default=0.5)
+    ap.add_argument("--lambda-temp", type=float, default=0.5)
+    ap.add_argument("--temp-shift-px", type=float, default=6.5)
+    ap.add_argument("--temp-rot-deg", type=float, default=0.4)
+    ap.add_argument("--temp-log-gain", type=float, default=0.09)
+    ap.add_argument("--temp-noise-std", type=float, default=0.012)
+    ap.add_argument("--dust-lock", type=int, default=-1, help="Guard v2 dust max area (-1=auto 400/900, 0=off)")
+    ap.add_argument("--amp", type=int, default=1)
+    ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--seed", type=int, default=2026)
+    ap.add_argument("--log-every", type=int, default=100)
+    ap.add_argument("--panel-every", type=int, default=1000, help="Alias for panel cadence (synced with eval_every)")
+    ap.add_argument("--eval-every", type=int, default=1000)
+    ap.add_argument("--ckpt-every", type=int, default=1000)
+    ap.add_argument("--milestone-every", type=int, default=2000, help="Accepted for colab_launch.sh compatibility")
+    ap.add_argument("--onnx-h", type=int, default=1080)
+    ap.add_argument("--onnx-w", type=int, default=1920)
+    ap.add_argument("--onnx-opset", type=int, default=17)
+    return ap
+
+
+def main() -> None:
+    RealtimeDistillTrainer(build_argparser().parse_args()).fit()
+
+
+if __name__ == "__main__":
+    main()
