@@ -1313,6 +1313,20 @@ class TestRealtimeStudentsAndDistill(unittest.TestCase):
         self.assertGreater(float(fake_glare.grad[:, 1, 50:54, 58:72].mean().item()), 0.0)
         self.assertLess(float(fake_glare.grad[:, 2, 50:54, 58:72].mean().item()), 0.0)
 
+        # 3) BUG-MIE-01 regression: bright-exposure 10X (I_0=0.95, clean crypt lumen=0.945) must have 0% FP!
+        crit_10x = GICytologyStrayLightLoss(mag="10X", deadzone=0.06)
+        r10_01 = torch.full((1, 3, h, w), 0.95)
+        r10_01[:, 0, :, 32:] = 0.72
+        r10_01[:, 1, :, 32:] = 0.42
+        r10_01[:, 2, :, 32:] = 0.78
+        r10_01[:, :, 40:64, 48:72] = 0.945  # clean bright 10X crypt lumen
+        r10_m11 = r10_01 * 2.0 - 1.0
+        f10 = r10_m11.clone().detach().requires_grad_(True)
+        l10, logs10 = crit_10x(tho_m11, f10, r10_m11, m_tis, m_glass, m_tis, m_glass)
+        l10.backward()
+        self.assertEqual(logs10["gi_glare_frac"], 0.0)
+        self.assertEqual(float(f10.grad[:, :, :, :32].abs().max().item()), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

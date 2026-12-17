@@ -1410,10 +1410,11 @@ class GICytologyStrayLightLoss(nn.Module):
                 i0_det = torch.where(
                     g_cnt_f > 256.0, g_mean_f, self.i0_fb.to(device=dev, dtype=torch.float32)
                 ).clamp(0.48, 0.96)
-                dense_ceil = 0.86 if self.mag == "4X" else 0.91
+                dense_ceil = 0.86 if self.mag == "4X" else 0.96
+                ceil_max = 0.92 if self.mag == "4X" else 0.99
                 i0_ceil = torch.where(
                     g_cnt_f > 256.0,
-                    (g_mean_f + 0.05).clamp(min=0.72, max=0.92),
+                    (g_mean_f + 0.05).clamp(min=0.72, max=ceil_max),
                     torch.full_like(i0_det, dense_ceil),
                 )
             ex_hi = F.relu(x01_f - i0_ceil)
