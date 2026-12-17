@@ -70,6 +70,7 @@ from .sr_train import (
     SRPairedBankDataset,
     SRTrainer,
     build_argparser as _base_sr_argparser,
+    compute_cross_capture_valid_mask,
     focal_log_fft_amp_loss,
     masked_glass_loss,
     shift_tolerant_patch_l1_loss,
@@ -586,52 +587,58 @@ class SRStage2V3Trainer(SRTrainer):
             if self.eff_lambda_gi_cytology > 0.0:
                 self.gi_cytology_loss.update_real_stats(swd_target, m_tis_real, m_glass_real)
         else:
+            # Mask out cross-capture 10X reticle/pen-mark artifacts over clean 4X glass (BUG-W51-01 / #534)
+            with torch.no_grad():
+                valid_cc = compute_cross_capture_valid_mask(x4, y10)
+                y10_sup = torch.where(valid_cc > 0.5, y10, pred_10x.detach().to(dtype=y10.dtype))
+                m_tis_sup = m_tissue * valid_cc
+                m_glass_sup = m_glass * valid_cc
             with ac:
                 l_l1 = shift_tolerant_patch_l1_loss(
                     pred_10x,
-                    y10,
-                    m_tissue=m_tissue,
+                    y10_sup,
+                    m_tissue=m_tis_sup,
                     alpha_t=float(a.tissue_l1_alpha),
                     max_shift=int(getattr(a, "l1_shift_px", 2)),
                     patch_k=int(getattr(a, "l1_patch_k", 5)),
                     spatial_w=float(getattr(a, "l1_spatial_w", 0.0015)),
                 )
                 l_opt = (
-                    self.opt_cons_loss(pred_10x, y10, lr_hw=lr_hw)
+                    self.opt_cons_loss(pred_10x, y10_sup, lr_hw=lr_hw)
                     if self.eff_lambda_opt > 0.0
                     else torch.zeros((), device=self.dev)
                 )
                 if self.eff_lambda_tail_squirrel > 0.0:
                     l_sq, sq_logs = tail_squirrel_od_loss(
                         pred_10x,
-                        y10,
+                        y10_sup,
                         lr_hw=lr_hw,
-                        m_tissue=m_tissue,
-                        m_glass=m_glass,
+                        m_tissue=m_tis_sup,
+                        m_glass=m_glass_sup,
                         mag="10X",
                         top_frac=self.squirrel_top_frac,
                         sigma_px=self.squirrel_sigma,
                     )
                 l_glass = (
-                    masked_glass_loss(pred_10x, y10, m_glass=m_glass)
+                    masked_glass_loss(pred_10x, y10_sup, m_glass=m_glass_sup)
                     if self.eff_lambda_glass > 0.0
                     else torch.zeros((), device=self.dev)
                 )
                 l_dists = (
-                    self.dists_loss(pred_10x, y10, m_tissue=m_tissue)
+                    self.dists_loss(pred_10x, y10_sup, m_tissue=m_tis_sup)
                     if (self.eff_lambda_dists > 0.0 and self.dists_loss.enabled)
                     else torch.zeros((), device=self.dev)
                 )
                 l_fft = (
-                    focal_log_fft_amp_loss(pred_10x, y10, win_size=int(getattr(a, "fft_win", 80)))
+                    focal_log_fft_amp_loss(pred_10x, y10_sup, win_size=int(getattr(a, "fft_win", 80)))
                     if self.eff_lambda_fft > 0.0
                     else torch.zeros((), device=self.dev)
                 )
                 l_frc = (
                     cross_frc_band_cap_loss(
                         pred_10x,
-                        y10,
-                        m_tissue=m_tissue,
+                        y10_sup,
+                        m_tissue=m_tis_sup,
                         f_lo=float(getattr(a, "frc_f_lo", 0.22)),
                         f_hi=float(getattr(a, "frc_f_hi", 0.45)),
                         delta_band=self.eff_frc_delta_band,

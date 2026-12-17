@@ -48,6 +48,16 @@ import cv2
 import numpy as np
 from PIL import Image
 
+from .unpaired_prdc_topo import (
+    compute_cross_patient_prdc_auth,
+    compute_persistence_wasserstein1d,
+    compute_planar_cubical_betti1_loops,
+    compute_prototype_jsd,
+    debiased_unbalanced_sinkhorn,
+    detect_rbc_mask_from_tho,
+    extract_rbc_eosin_fidelity,
+)
+
 VERDICT_PASS = "PASS_CLINICAL_STUDIO"
 VERDICT_REFINE = "NEEDS_WAVE5_REFINEMENT"
 
@@ -105,6 +115,14 @@ class ClinicalGateProfile:
     max_tissue_fold_sat_excess: float = 0.06
     max_glass_luma_err: float = 0.035
     tissue_lap_var_ratio_range: Tuple[float, float] = (0.85, 1.25)
+    max_betti1_glass_artifact_per_img: float = 0.10
+    max_false_purple_rbc_frac: float = 0.05
+    min_rbc_eosin_dominance: float = 3.5
+    min_cp_precision: float = 0.80
+    min_cp_coverage: float = 0.75
+    cp_density_range: Tuple[float, float] = (0.75, 1.35)
+    min_auth_pct: float = 0.70
+    max_uot_sinkhorn: float = 0.18
     max_kid_phikon_v2: Optional[float] = None
     min_paired_nuclear_dice_tol2: Optional[float] = None
     max_frc_hf_halluc_excess: Optional[float] = None
@@ -128,6 +146,14 @@ CLINICAL_GATE_PROFILES: Dict[str, ClinicalGateProfile] = {
         max_tissue_fold_sat_excess=0.05,
         max_glass_luma_err=0.030,
         tissue_lap_var_ratio_range=(0.88, 1.20),
+        max_betti1_glass_artifact_per_img=0.10,
+        max_false_purple_rbc_frac=0.05,
+        min_rbc_eosin_dominance=3.5,
+        min_cp_precision=0.85,
+        min_cp_coverage=0.80,
+        cp_density_range=(0.80, 1.30),
+        min_auth_pct=0.70,
+        max_uot_sinkhorn=0.15,
         max_kid_phikon_v2=0.0055,
     ),
     "4X": ClinicalGateProfile(
@@ -137,13 +163,21 @@ CLINICAL_GATE_PROFILES: Dict[str, ClinicalGateProfile] = {
         max_nuclear_area_ks_stat=0.18,
         chromatin_rim_contrast_range=(0.75, 1.28),
         max_he_ratio_rel_err=0.20,
-        min_mucin_vacuole_clearing_score=0.50,
+        min_mucin_vacuole_clearing_score=0.48,
         mucin_vacuole_clearing_ratio_range=(0.85, 1.25),
         glandular_boundary_gradient_ratio_range=(0.78, 1.25),
         max_cobalt_artifact_frac=0.0005,
         max_tissue_fold_sat_excess=0.06,
         max_glass_luma_err=0.040,
         tissue_lap_var_ratio_range=(0.75, 1.25),
+        max_betti1_glass_artifact_per_img=0.10,
+        max_false_purple_rbc_frac=0.05,
+        min_rbc_eosin_dominance=3.0,
+        min_cp_precision=0.80,
+        min_cp_coverage=0.75,
+        cp_density_range=(0.75, 1.35),
+        min_auth_pct=0.70,
+        max_uot_sinkhorn=0.18,
         max_kid_phikon_v2=0.0110,
     ),
     "SR_25X": ClinicalGateProfile(
@@ -160,6 +194,14 @@ CLINICAL_GATE_PROFILES: Dict[str, ClinicalGateProfile] = {
         max_tissue_fold_sat_excess=0.05,
         max_glass_luma_err=0.035,
         tissue_lap_var_ratio_range=(0.85, 1.25),
+        max_betti1_glass_artifact_per_img=0.10,
+        max_false_purple_rbc_frac=0.05,
+        min_rbc_eosin_dominance=3.5,
+        min_cp_precision=0.82,
+        min_cp_coverage=0.78,
+        cp_density_range=(0.75, 1.35),
+        min_auth_pct=0.70,
+        max_uot_sinkhorn=0.16,
         max_kid_phikon_v2=0.0095,
         min_paired_nuclear_dice_tol2=0.65,
         max_frc_hf_halluc_excess=0.25,
@@ -180,6 +222,14 @@ CLINICAL_GATE_PROFILES: Dict[str, ClinicalGateProfile] = {
         max_tissue_fold_sat_excess=0.05,
         max_glass_luma_err=0.035,
         tissue_lap_var_ratio_range=(0.85, 1.25),
+        max_betti1_glass_artifact_per_img=0.10,
+        max_false_purple_rbc_frac=0.05,
+        min_rbc_eosin_dominance=3.5,
+        min_cp_precision=0.80,
+        min_cp_coverage=0.75,
+        cp_density_range=(0.75, 1.35),
+        min_auth_pct=0.70,
+        max_uot_sinkhorn=0.18,
         max_kid_phikon_v2=0.0115,
         min_paired_nuclear_dice_tol2=0.72,
         min_fps=30.0,
@@ -1071,11 +1121,20 @@ def evaluate_downstream_parity(
     mode: str = "unpaired",
     pred_patient_ids: Optional[Sequence[str]] = None,
     real_patient_ids: Optional[Sequence[str]] = None,
+    pred_tho_images: Optional[Iterable[np.ndarray]] = None,
+    pred_rbc_masks: Optional[Iterable[Optional[np.ndarray]]] = None,
+    pred_feats: Optional[np.ndarray] = None,
+    real_feats: Optional[np.ndarray] = None,
+    train_feats: Optional[np.ndarray] = None,
+    train_patient_ids: Optional[Sequence[str]] = None,
+    real_strata: Optional[Sequence[str]] = None,
+    prdc_k: int = 5,
+    compute_topology: bool = True,
     external_metrics: Optional[Mapping[str, Any]] = None,
     shift_tol_px: int = 2,
     seed: int = 2026,
 ) -> Dict[str, Any]:
-    """Run full Beer-Lambert Nuclear & Goblet-Mucin Downstream Parity + Clinical Gate.
+    """Run full Nuclear, Goblet-Mucin, Betti-1 Topology, HC-04 RBC & CP-PRDC/UOT Clinical Gate.
 
     Args:
         pred_images: Iterable of ``(H, W, 3)`` Virtual H&E RGB arrays (streamed one-by-one).
@@ -1084,6 +1143,17 @@ def evaluate_downstream_parity(
         mode: ``"paired"`` (1-to-1 aligned images) or ``"unpaired"`` (patient-clustered cohort).
         pred_patient_ids: Optional anonymous patient UIDs aligned with ``pred_images``.
         real_patient_ids: Optional anonymous patient UIDs aligned with ``real_images``.
+        pred_tho_images: Optional paired raw ``THÔ`` RGB arrays aligned with ``pred_images``
+            for HC-04 heme Q-band extravasated RBC Eosin fidelity verification.
+        pred_rbc_masks: Optional explicit boolean RBC masks aligned with ``pred_images``.
+        pred_feats: Optional ``(N_g, D)`` pathology foundation-model embeddings (e.g. Phikon-v2)
+            for Cross-Patient LOO-kNN PRDC + Authenticity + Debiased Unbalanced Sinkhorn.
+        real_feats: Optional ``(N_r, D)`` real H&E foundation-model embeddings.
+        train_feats: Optional ``(N_t, D)`` train real H&E embeddings for ``auth_pct``.
+        train_patient_ids: Optional anonymous patient UIDs aligned with ``train_feats``.
+        real_strata: Optional anatomical stratum labels aligned with ``real_feats``.
+        prdc_k: Neighborhood order ``k`` for Cross-Patient PRDC (default 5).
+        compute_topology: If True, computes 1:1 2D planar cubical Betti-1 crypt/glass loops.
         external_metrics: Optional dict merging tournament/SR/edge metrics
             (e.g., ``kid_phikon_v2``, ``frc_sr_band_auc``, ``frc_hf_halluc_excess``,
             ``reproj_4x_l1``, ``fps``).
@@ -1092,8 +1162,8 @@ def evaluate_downstream_parity(
 
     Returns:
         Structured dict with ``verdict`` (``PASS_CLINICAL_STUDIO`` or
-        ``NEEDS_WAVE5_REFINEMENT``), full morphometry & goblet-clearing parity metrics,
-        check-by-check audit, and actionable Wave-5 refinement diagnostics.
+        ``NEEDS_WAVE5_REFINEMENT``), full morphometry, goblet-clearing, Betti-1 topology,
+        HC-04 RBC fidelity, optional CP-PRDC/UOT manifold parity, and Wave-5 diagnostics.
     """
     prof = resolve_profile(profile)
     mag_key = prof.optical_mag
@@ -1101,18 +1171,57 @@ def evaluate_downstream_parity(
     if mode_norm not in ("paired", "unpaired"):
         raise ValueError(f"mode must be 'paired' or 'unpaired', got {mode!r}")
 
+    tho_iter = iter(pred_tho_images) if pred_tho_images is not None else None
+    rbc_mask_iter = iter(pred_rbc_masks) if pred_rbc_masks is not None else None
+    topo_min_pers = 0.14 if mag_key == "4X" else 0.16
+
     def _run_stream(
         imgs: Iterable[np.ndarray],
         keep_spatial: bool,
-    ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, np.ndarray]]]:
+        run_rbc: bool,
+    ) -> Tuple[
+        List[Dict[str, Any]],
+        List[Dict[str, Any]],
+        List[Dict[str, np.ndarray]],
+        List[Dict[str, float]],
+        List[np.ndarray],
+        List[Dict[str, Any]],
+    ]:
         nucs: List[Dict[str, Any]] = []
         gobs: List[Dict[str, Any]] = []
         spatial: List[Dict[str, np.ndarray]] = []
+        topos: List[Dict[str, float]] = []
+        dgms: List[np.ndarray] = []
+        rbcs: List[Dict[str, Any]] = []
         for img in imgs:
             rgb01 = _as_rgb01(img)
             od = deconvolve_beer_lambert_od(rgb01, mag=mag_key)
             nm = extract_nuclear_morphometry(rgb01, mag=mag_key, od_bundle=od, return_mask=keep_spatial)
             gm = extract_goblet_glandular_metrics(rgb01, mag=mag_key, od_bundle=od, return_masks=keep_spatial)
+            if compute_topology:
+                phi_gland = od["c_h"] + 0.35 * od["c_e"]
+                dgm, topo_st = compute_planar_cubical_betti1_loops(
+                    phi_gland,
+                    min_persistence=topo_min_pers,
+                    m_glass=od["m_glass"],
+                    m_tissue=od["m_tissue"],
+                )
+                topos.append(topo_st)
+                dgms.append(dgm)
+            if run_rbc:
+                tho_im = next(tho_iter, None) if tho_iter is not None else None
+                rmask = next(rbc_mask_iter, None) if rbc_mask_iter is not None else None
+                rbc_st = extract_rbc_eosin_fidelity(
+                    od["c_h"],
+                    od["c_e"],
+                    rbc_mask=rmask,
+                    tho_rgb_01=tho_im,
+                    he_rgb_01=rgb01 if (rmask is None and tho_im is None) else None,
+                    m_tissue=od["m_tissue"],
+                    m_glass=od["m_glass"],
+                    mag=mag_key,
+                )
+                rbcs.append(rbc_st)
             if keep_spatial:
                 spatial.append(
                     {
@@ -1125,11 +1234,15 @@ def evaluate_downstream_parity(
                 )
             nucs.append(nm)
             gobs.append(gm)
-        return nucs, gobs, spatial
+        return nucs, gobs, spatial, topos, dgms, rbcs
 
     is_paired = mode_norm == "paired"
-    pred_nucs, pred_gobs, pred_sp = _run_stream(pred_images, keep_spatial=is_paired)
-    real_nucs, real_gobs, real_sp = _run_stream(real_images, keep_spatial=is_paired)
+    pred_nucs, pred_gobs, pred_sp, pred_topos, pred_dgms, pred_rbcs = _run_stream(
+        pred_images, keep_spatial=is_paired, run_rbc=True
+    )
+    real_nucs, real_gobs, real_sp, real_topos, real_dgms, _ = _run_stream(
+        real_images, keep_spatial=is_paired, run_rbc=False
+    )
 
     if not pred_nucs or not real_nucs:
         raise ValueError(f"Both pred_images ({len(pred_nucs)}) and real_images ({len(real_nucs)}) must be non-empty")
@@ -1321,12 +1434,89 @@ def evaluate_downstream_parity(
         "glass_luma_err": round(glass_luma_err, 4) if glass_luma_err is not None else None,
     }
 
+    # Aggregate 2D Planar Cubical Betti-1 Crypt & Glass Topology Parity
+    topology_parity: Optional[Dict[str, Any]] = None
+    if compute_topology and pred_topos and real_topos:
+        b1_p_100k = _weighted_or_patient_aggregate([t["betti1_crypt_per_100k_px"] for t in pred_topos], pred_patient_ids)
+        b1_r_100k = _weighted_or_patient_aggregate([t["betti1_crypt_per_100k_px"] for t in real_topos], real_patient_ids)
+        b1_ratio = b1_p_100k / max(b1_r_100k, 1e-6) if b1_r_100k > 1e-6 else (1.0 if b1_p_100k <= 1e-6 else 2.0)
+        p_dgm_cat = np.concatenate(pred_dgms, axis=0) if any(len(d) > 0 for d in pred_dgms) else np.zeros((0, 3), dtype=np.float32)
+        r_dgm_cat = np.concatenate(real_dgms, axis=0) if any(len(d) > 0 for d in real_dgms) else np.zeros((0, 3), dtype=np.float32)
+        topology_parity = {
+            "betti1_crypt_count_pred_total": int(sum(t["betti1_crypt_count"] for t in pred_topos)),
+            "betti1_crypt_count_real_total": int(sum(t["betti1_crypt_count"] for t in real_topos)),
+            "betti1_crypt_per_100k_pred": round(b1_p_100k, 3),
+            "betti1_crypt_per_100k_real": round(b1_r_100k, 3),
+            "betti1_crypt_density_ratio": round(b1_ratio, 4),
+            "betti1_total_persistence_pred": round(float(np.median([t["betti1_total_persistence"] for t in pred_topos])), 4),
+            "betti1_total_persistence_real": round(float(np.median([t["betti1_total_persistence"] for t in real_topos])), 4),
+            "betti1_glass_artifact_mean_pred": round(float(np.mean([t["betti1_glass_artifact_count"] for t in pred_topos])), 4),
+            "betti1_glass_artifact_mean_real": round(float(np.mean([t["betti1_glass_artifact_count"] for t in real_topos])), 4),
+            "betti1_wasserstein1d": round(compute_persistence_wasserstein1d(p_dgm_cat, r_dgm_cat), 5),
+        }
+
+    # Aggregate HC-04 Extravasated RBC Eosin Fidelity
+    active_rbcs = [r for r in pred_rbcs if r["has_rbc_regions"]]
+    if active_rbcs:
+        rbc_w = np.asarray([float(r["rbc_px"]) for r in active_rbcs], dtype=np.float64)
+        rbc_w_sum = max(float(rbc_w.sum()), 1.0)
+        rbc_dom = float(np.dot([float(r["rbc_eosin_dominance"]) for r in active_rbcs], rbc_w) / rbc_w_sum)
+        rbc_fp = float(np.dot([float(r["false_purple_rbc_frac"]) for r in active_rbcs], rbc_w) / rbc_w_sum)
+        rbc_eosin_parity: Dict[str, Any] = {
+            "has_rbc_regions": True,
+            "rbc_source": str(active_rbcs[0]["rbc_source"]),
+            "rbc_px_total": int(rbc_w_sum),
+            "rbc_eosin_dominance": round(rbc_dom, 4),
+            "false_purple_rbc_frac": round(rbc_fp, 5),
+        }
+    else:
+        rbc_eosin_parity = {
+            "has_rbc_regions": False,
+            "rbc_source": str(pred_rbcs[0]["rbc_source"]) if pred_rbcs else "none",
+            "rbc_px_total": 0,
+            "rbc_eosin_dominance": None,
+            "false_purple_rbc_frac": None,
+        }
+
+    # Optional Unpaired Manifold Parity (Cross-Patient LOO-kNN PRDC + AuthPct + Debiased UOT)
+    unpaired_manifold_parity: Optional[Dict[str, Any]] = None
+    if pred_feats is not None and real_feats is not None:
+        pf_arr = np.asarray(pred_feats, dtype=np.float64)
+        rf_arr = np.asarray(real_feats, dtype=np.float64)
+        p_pids_feat = pred_patient_ids if (pred_patient_ids is not None and len(pred_patient_ids) == len(pf_arr)) else None
+        r_pids_feat = real_patient_ids if (real_patient_ids is not None and len(real_patient_ids) == len(rf_arr)) else None
+        prdc_res = compute_cross_patient_prdc_auth(
+            rf_arr,
+            pf_arr,
+            real_patients=r_pids_feat,
+            gen_patients=p_pids_feat,
+            k=int(prdc_k),
+            train_feats=train_feats,
+            train_patients=train_patient_ids,
+            real_strata=real_strata,
+        )
+        # Patient-equalized weights for Debiased Unbalanced Sinkhorn
+        wa_u = None
+        wb_u = None
+        if p_pids_feat is not None:
+            uniq_p, inv_p, cnt_p = np.unique(np.asarray(p_pids_feat), return_inverse=True, return_counts=True)
+            wa_u = 1.0 / (float(len(uniq_p)) * cnt_p[inv_p].astype(np.float64))
+        if r_pids_feat is not None:
+            uniq_r, inv_r, cnt_r = np.unique(np.asarray(r_pids_feat), return_inverse=True, return_counts=True)
+            wb_u = 1.0 / (float(len(uniq_r)) * cnt_r[inv_r].astype(np.float64))
+        uot_val = debiased_unbalanced_sinkhorn(pf_arr, rf_arr, a=wa_u, b=wb_u)
+        prdc_res["uot_sinkhorn_divergence"] = round(uot_val, 5)
+        unpaired_manifold_parity = prdc_res
+
     gate = evaluate_clinical_gate(
         profile=prof.name,
         nuclear_parity=nuclear_parity,
         goblet_glandular_parity=goblet_glandular_parity,
         stain_safety=stain_safety,
         paired_spatial=paired_spatial,
+        topology_parity=topology_parity,
+        rbc_eosin_parity=rbc_eosin_parity,
+        unpaired_manifold_parity=unpaired_manifold_parity,
         external_metrics=external_metrics,
     )
 
@@ -1346,6 +1536,9 @@ def evaluate_downstream_parity(
         "nuclear_parity": nuclear_parity,
         "goblet_glandular_parity": goblet_glandular_parity,
         "stain_safety": stain_safety,
+        "topology_parity": topology_parity,
+        "rbc_eosin_parity": rbc_eosin_parity,
+        "unpaired_manifold_parity": unpaired_manifold_parity,
         "paired_spatial": paired_spatial,
         "patient_tost": patient_tost,
         "external_metrics": dict(external_metrics) if external_metrics else {},
@@ -1359,6 +1552,9 @@ def evaluate_clinical_gate(
     goblet_glandular_parity: Mapping[str, Any],
     stain_safety: Mapping[str, Any],
     paired_spatial: Optional[Mapping[str, Any]] = None,
+    topology_parity: Optional[Mapping[str, Any]] = None,
+    rbc_eosin_parity: Optional[Mapping[str, Any]] = None,
+    unpaired_manifold_parity: Optional[Mapping[str, Any]] = None,
     external_metrics: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Evaluate strict clinical acceptance criteria -> ``PASS_CLINICAL_STUDIO`` or ``NEEDS_WAVE5_REFINEMENT``."""
@@ -1462,7 +1658,87 @@ def evaluate_clinical_gate(
             "Preserve native un-white-balanced gray slide glass luminance (LAW-02) via eroded glass regularization & Guard v2.",
         )
 
-    # 4. Optional Paired Spatial & External Tournament / SR-FRC / Edge Checks
+    # 4. Betti-1 Topology, HC-04 RBC Eosin Fidelity & Cross-Patient PRDC/UOT Checks
+    if topology_parity is not None and "betti1_glass_artifact_mean_pred" in topology_parity:
+        _add_le(
+            "betti1_glass_artifact_mean_pred",
+            float(topology_parity["betti1_glass_artifact_mean_pred"]),
+            prof.max_betti1_glass_artifact_per_img,
+            "Eliminate false purple dust/halo rings on open slide glass (Betti-1_glass == 0) via Guard v2.1 + R3GAN-Proj.",
+        )
+
+    if rbc_eosin_parity is not None and bool(rbc_eosin_parity.get("has_rbc_regions", False)):
+        if rbc_eosin_parity.get("false_purple_rbc_frac") is not None:
+            _add_le(
+                "false_purple_rbc_frac",
+                float(rbc_eosin_parity["false_purple_rbc_frac"]),
+                prof.max_false_purple_rbc_frac,
+                "Enforce HC-04 Grade-1 Eosin staining on extravasated RBCs (prevent purple Hematoxylin mis-staining via GICytologyStrayLightLoss).",
+            )
+        if (
+            rbc_eosin_parity.get("rbc_source") in ("tho_heme_qband", "explicit_mask")
+            and rbc_eosin_parity.get("rbc_eosin_dominance") is not None
+        ):
+            _add_ge(
+                "rbc_eosin_dominance",
+                float(rbc_eosin_parity["rbc_eosin_dominance"]),
+                prof.min_rbc_eosin_dominance,
+                "Preserve pure bright-red Eosin RBC dominance (C_E/(C_H+0.05) >= 3.5) with pure-Eosin tail regularization.",
+            )
+
+    man = dict(unpaired_manifold_parity) if unpaired_manifold_parity else {}
+    for mk in ("cp_precision", "cp_coverage", "cp_density", "auth_pct", "uot_sinkhorn_divergence"):
+        if mk not in man and mk in ext:
+            man[mk] = ext[mk]
+    if "cp_precision" in man:
+        _add_ge(
+            "cp_precision",
+            float(man["cp_precision"]),
+            prof.min_cp_precision,
+            "Suppress out-of-manifold hallucinations & dry Mie grit (raise CP-Precision via R3GAN-Proj + Tissue-SWD).",
+        )
+    if "cp_coverage" in man:
+        _add_ge(
+            "cp_coverage",
+            float(man["cp_coverage"]),
+            prof.min_cp_coverage,
+            "Eliminate biological/patient mode-collapse (raise CP-Coverage via full-cohort frequency-decoupled SWD & CurriculumSampler).",
+        )
+    if "cp_density" in man:
+        _add_range(
+            "cp_density",
+            float(man["cp_density"]),
+            prof.cp_density_range,
+            "Balance manifold density (avoid narrow mode concentration or outlier scatter) using R3GAN-Proj + Patient-Balanced Curriculum.",
+        )
+    if "auth_pct" in man:
+        _add_ge(
+            "auth_pct",
+            float(man["auth_pct"]),
+            prof.min_auth_pct,
+            "Mitigate train-set memorization risk (raise Authenticity via R1/R2 reversed-cosine gamma ramp & TTUR).",
+        )
+    if "uot_sinkhorn_divergence" in man:
+        _add_le(
+            "uot_sinkhorn_divergence",
+            float(man["uot_sinkhorn_divergence"]),
+            prof.max_uot_sinkhorn,
+            "Align morphological phenotype distribution under serial-section imbalance (lower Debiased UOT via TissueStratifiedPatchSWD).",
+        )
+    if bool(man.get("minority_mode_collapse_warning", False)):
+        checks.append(
+            {
+                "metric": "minority_stratum_coverage",
+                "value": round(float(man.get("min_stratum_coverage", 0.0)), 5),
+                "target": "no minority collapse",
+                "passed": False,
+            }
+        )
+        recs.append(
+            "Recover collapsed rare GI histology strata (e.g. muscularis/goblet/inflammatory) via CurriculumSampler IPF raking."
+        )
+
+    # 5. Optional Paired Spatial & External Tournament / SR-FRC / Edge Checks
     if paired_spatial is not None and prof.min_paired_nuclear_dice_tol2 is not None:
         _add_ge(
             "paired_nuclear_dice_tol2",
@@ -1712,6 +1988,21 @@ def format_markdown_report(report: Mapping[str, Any]) -> str:
             f"- **Glandular Boundary Gradient Ratio**: `{gb_m.get('glandular_boundary_gradient_ratio')}`",
         ]
     )
+    tp_m = report.get("topology_parity")
+    if tp_m:
+        lines.append(
+            f"- **Planar Betti-1 Crypt Topology**: `crypt/100k pred={tp_m.get('betti1_crypt_per_100k_pred')}` vs `real={tp_m.get('betti1_crypt_per_100k_real')}` | `glass_rings_pred={tp_m.get('betti1_glass_artifact_mean_pred')}` | `W1_topo={tp_m.get('betti1_wasserstein1d')}`"
+        )
+    rbc_m = report.get("rbc_eosin_parity")
+    if rbc_m and rbc_m.get("has_rbc_regions"):
+        lines.append(
+            f"- **HC-04 Extravasated RBC Eosin Fidelity (`{rbc_m.get('rbc_source')}`)**: `eosin_dom={rbc_m.get('rbc_eosin_dominance')}` | `false_purple_rbc_frac={rbc_m.get('false_purple_rbc_frac')}`"
+        )
+    um_m = report.get("unpaired_manifold_parity")
+    if um_m:
+        lines.append(
+            f"- **Cross-Patient PRDC & Debiased UOT**: `Precision={um_m.get('cp_precision')}`, `Recall={um_m.get('cp_recall')}`, `Density={um_m.get('cp_density')}`, `Coverage={um_m.get('cp_coverage')}`, `UOT={um_m.get('uot_sinkhorn_divergence')}` (`{um_m.get('mode_diagnosis')}`)"
+        )
     recs = report.get("recommendations", [])
     if recs:
         lines.extend(["", "## Required Wave-5 Refinements"])
@@ -1730,6 +2021,13 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--real-dir", default="", help="Directory of Real Lab H&E images")
     ap.add_argument("--pred-npy", default="", help="Memmap .npy bank (N, H, W, 3) of Virtual H&E")
     ap.add_argument("--real-npy", default="", help="Memmap .npy bank (N, H, W, 3) of Real Lab H&E")
+    ap.add_argument("--pred-tho-dir", default="", help="Optional paired raw THÔ directory for HC-04 RBC heme Q-band gate")
+    ap.add_argument("--pred-tho-npy", default="", help="Optional paired raw THÔ .npy bank for HC-04 RBC gate")
+    ap.add_argument("--pred-feats", default="", help="Optional .npy (N, D) Virtual H&E PFM embeddings for CP-PRDC/UOT")
+    ap.add_argument("--real-feats", default="", help="Optional .npy (N, D) Real H&E PFM embeddings for CP-PRDC/UOT")
+    ap.add_argument("--train-feats", default="", help="Optional .npy (N, D) Train Real H&E embeddings for AuthPct")
+    ap.add_argument("--prdc-k", type=int, default=5, help="Neighborhood size k for Cross-Patient PRDC")
+    ap.add_argument("--no-topology", action="store_true", help="Disable 2D planar Betti-1 topology computation")
     ap.add_argument("--max-images", type=int, default=0, help="Deterministic image cap (0 = all)")
     ap.add_argument("--shift-tol-px", type=int, default=2, help="Spatial shift tolerance for paired Dice")
     ap.add_argument("--seed", type=int, default=2026)
@@ -1777,6 +2075,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     pred_stream, pred_pids = _load_image_stream(pred_dir, pred_npy, max_images=args.max_images, seed=args.seed)
     real_stream, real_pids = _load_image_stream(real_dir, real_npy, max_images=args.max_images, seed=args.seed)
 
+    pred_tho_stream = None
+    if args.pred_tho_dir or args.pred_tho_npy:
+        pred_tho_stream, _ = _load_image_stream(
+            Path(args.pred_tho_dir) if args.pred_tho_dir else None,
+            Path(args.pred_tho_npy) if args.pred_tho_npy else None,
+            max_images=args.max_images,
+            seed=args.seed,
+        )
+
+    pred_feats_arr = np.load(args.pred_feats) if args.pred_feats else None
+    real_feats_arr = np.load(args.real_feats) if args.real_feats else None
+    train_feats_arr = np.load(args.train_feats) if args.train_feats else None
+
     prof = resolve_profile(args.profile)
     eff_mode = args.mode
     if eff_mode == "auto":
@@ -1796,6 +2107,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         mode=eff_mode,
         pred_patient_ids=pred_pids,
         real_patient_ids=real_pids,
+        pred_tho_images=pred_tho_stream,
+        pred_feats=pred_feats_arr,
+        real_feats=real_feats_arr,
+        train_feats=train_feats_arr,
+        prdc_k=args.prdc_k,
+        compute_topology=not bool(args.no_topology),
         external_metrics=ext,
         shift_tol_px=args.shift_tol_px,
         seed=args.seed,

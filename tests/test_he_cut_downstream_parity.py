@@ -19,11 +19,17 @@ from tools.vs_methods.he_cut.downstream_parity import (
     MACENKO_PROFILES,
     VERDICT_PASS,
     VERDICT_REFINE,
+    compute_cross_patient_prdc_auth,
+    compute_planar_cubical_betti1_loops,
+    compute_prototype_jsd,
+    debiased_unbalanced_sinkhorn,
     deconvolve_beer_lambert_od,
+    detect_rbc_mask_from_tho,
     evaluate_clinical_studio_readiness,
     evaluate_downstream_parity,
     extract_goblet_glandular_metrics,
     extract_nuclear_morphometry,
+    extract_rbc_eosin_fidelity,
     infer_anonymous_patient_id,
     ks_2samp_stat,
     main as downstream_parity_main,
@@ -494,6 +500,227 @@ class TestDownstreamParityGate(unittest.TestCase):
             self.assertEqual(rc_suite, 2)
             suite_res = json.loads(out_suite.read_text(encoding="utf-8"))
             self.assertEqual(suite_res["verdict"], VERDICT_REFINE)
+
+    def test_cross_patient_prdc_auth_mode_collapse_and_memorization(self) -> None:
+        rng = np.random.default_rng(2026)
+        dim = 24
+        # 3 distinct histological phenotype centers across 4 patients
+        c0 = np.zeros(dim); c0[:8] = 1.0
+        c1 = np.zeros(dim); c1[8:16] = 1.0
+        c2 = np.zeros(dim); c2[16:] = 1.0
+        centers = [c0, c1, c2]
+        strata_names = ["G1_goblet_crypt", "G3_dense_inflammatory", "G4_muscularis_fibrous"]
+
+        real_list, real_pids, real_strata = [], [], []
+        gen_ok_list, gen_pids = [], []
+        gen_collapse_list = []
+        train_list, train_pids = [], []
+
+        for p_idx in range(4):
+            pid = f"PAT_0{p_idx + 1}"
+            tpid = f"PAT_T{p_idx + 1}"
+            for s_idx, ctr in enumerate(centers):
+                n_s = 6 if s_idx < 2 else 4  # rare muscularis stratum
+                for _ in range(n_s):
+                    real_list.append(ctr + rng.normal(0.0, 0.14, size=dim))
+                    real_pids.append(pid)
+                    real_strata.append(strata_names[s_idx])
+                    gen_ok_list.append(ctr + rng.normal(0.0, 0.14, size=dim))
+                    gen_pids.append(pid)
+                    # Mode collapse: concentrates exclusively on c0 (drops inflammatory & muscularis!)
+                    gen_collapse_list.append(c0 + rng.normal(0.0, 0.08, size=dim))
+                    # Train reference sits on slightly shifted patient cohort
+                    train_list.append(ctr + rng.normal(0.0, 0.14, size=dim))
+                    train_pids.append(tpid)
+
+        rf = np.stack(real_list, axis=0)
+        gf_ok = np.stack(gen_ok_list, axis=0)
+        gf_col = np.stack(gen_collapse_list, axis=0)
+        tf = np.stack(train_list, axis=0)
+
+        res_ok = compute_cross_patient_prdc_auth(
+            rf, gf_ok, real_patients=real_pids, gen_patients=gen_pids,
+            k=5, train_feats=tf, train_patients=train_pids, real_strata=real_strata,
+        )
+        self.assertGreaterEqual(res_ok["cp_precision"], 0.85)
+        self.assertGreaterEqual(res_ok["cp_coverage"], 0.80)
+        self.assertFalse(res_ok["minority_mode_collapse_warning"])
+        self.assertEqual(res_ok["mode_diagnosis"], "healthy_parity")
+
+        # Mode collapse: high precision, collapsed coverage + minority veto triggered!
+        res_col = compute_cross_patient_prdc_auth(
+            rf, gf_col, real_patients=real_pids, gen_patients=gen_pids,
+            k=5, real_strata=real_strata,
+        )
+        self.assertGreaterEqual(res_col["cp_precision"], 0.90)
+        self.assertLess(res_col["cp_coverage"], 0.50)
+        self.assertTrue(res_col["minority_mode_collapse_warning"])
+        self.assertLess(res_col["per_stratum_coverage"]["G4_muscularis_fibrous"], 0.10)
+
+        # Memorization check: exact copy of train_feats yields auth_pct == 0.0
+        res_mem = compute_cross_patient_prdc_auth(
+            rf, tf, real_patients=real_pids, gen_patients=train_pids,
+            k=5, train_feats=tf, train_patients=train_pids,
+        )
+        self.assertAlmostEqual(res_mem["auth_pct"], 0.0, places=4)
+
+        # Wired into evaluate_downstream_parity: mode collapse must fail gate even on crisp images!
+        reals = [_make_gi_mucosa_phantom(256, 256, mag="10X", seed=30 + i) for i in range(2)]
+        rep_col = evaluate_downstream_parity(
+            reals, reals, profile="10X", mode="unpaired",
+            pred_feats=gf_col, real_feats=rf, real_strata=real_strata,
+        )
+        self.assertEqual(rep_col["verdict"], VERDICT_REFINE)
+        fail_names = {c["metric"] for c in rep_col["failed_checks"]}
+        self.assertIn("cp_coverage", fail_names)
+        self.assertIn("minority_stratum_coverage", fail_names)
+
+    def test_debiased_unbalanced_sinkhorn_and_prototype_jsd(self) -> None:
+        rng = np.random.default_rng(123)
+        x = rng.normal(size=(30, 16))
+        y_near = x + rng.normal(scale=0.10, size=(30, 16))
+        y_far = rng.normal(loc=2.0, scale=0.3, size=(30, 16))
+
+        s_xx = debiased_unbalanced_sinkhorn(x, x)
+        s_xy = debiased_unbalanced_sinkhorn(x, y_near)
+        s_yx = debiased_unbalanced_sinkhorn(y_near, x)
+        s_xf = debiased_unbalanced_sinkhorn(x, y_far)
+
+        self.assertLess(s_xx, 1e-7)
+        self.assertAlmostEqual(s_xy, s_yx, places=6)
+        self.assertGreater(s_xy, 0.0)
+        self.assertGreater(s_xf, s_xy * 5.0)
+
+        # Prototype JSD: 0 for identical distributions, elevated when a mode disappears
+        protos = np.eye(4, 16)
+        p_same = compute_prototype_jsd(x, x, protos)
+        self.assertAlmostEqual(p_same["prototype_jsd"], 0.0, places=5)
+        c_real = np.vstack([np.tile(protos[0], (10, 1)), np.tile(protos[1], (10, 1))])
+        c_drop = np.tile(protos[0], (20, 1))
+        p_drop = compute_prototype_jsd(c_real, c_drop, protos)
+        self.assertGreater(p_drop["prototype_jsd"], 0.15)
+
+    def test_planar_cubical_betti1_crypt_rings_and_glass_artifact_veto(self) -> None:
+        # 1. Exact pixel Union-Find vs fast level-set tree on closed & broken ring
+        yy, xx = np.ogrid[:64, :64]
+        rad = np.hypot(yy - 32, xx - 32)
+        ring = ((rad >= 10) & (rad <= 15)).astype(np.float32) * 0.75
+        _, st_ex = compute_planar_cubical_betti1_loops(ring, min_persistence=0.15, exact_pixel=True, smooth_sigma=0.0)
+        _, st_fs = compute_planar_cubical_betti1_loops(ring, min_persistence=0.15, exact_pixel=False, smooth_sigma=0.0)
+        self.assertEqual(st_ex["betti1_persistent_count"], 1.0)
+        self.assertEqual(st_fs["betti1_persistent_count"], 1.0)
+        self.assertAlmostEqual(st_ex["betti1_max_persistence"], st_fs["betti1_max_persistence"], delta=0.03)
+
+        broken = ring.copy()
+        broken[30:35, 42:52] = 0.0
+        _, st_br = compute_planar_cubical_betti1_loops(broken, min_persistence=0.15, exact_pixel=False, smooth_sigma=0.0)
+        self.assertEqual(st_br["betti1_persistent_count"], 0.0)
+
+        # 2. Clean GI phantom has crypt rings and 0 glass rings; injecting a purple dust ring on open glass fails gate
+        clean = _make_gi_mucosa_phantom(256, 256, mag="10X", seed=91)
+        rep_clean = evaluate_downstream_parity([clean], [clean], profile="10X", mode="paired")
+        self.assertEqual(rep_clean["verdict"], VERDICT_PASS)
+        self.assertGreater(rep_clean["topology_parity"]["betti1_crypt_count_pred_total"], 0)
+        self.assertEqual(rep_clean["topology_parity"]["betti1_glass_artifact_mean_pred"], 0.0)
+
+        # Inject a hollow purple dust-bloom ring right in the open left glass margin (x in [4..28], y in [90..114])
+        glass_ring = clean.copy()
+        gy, gx = np.ogrid[:256, :256]
+        gr = np.hypot(gy - 102, gx - 16)
+        halo = (gr >= 5.0) & (gr <= 8.5)
+        glass_ring[halo] = np.array([58, 42, 115], dtype=np.uint8)
+        rep_ring = evaluate_downstream_parity([glass_ring], [clean], profile="10X", mode="paired")
+        self.assertEqual(rep_ring["verdict"], VERDICT_REFINE)
+        self.assertGreaterEqual(rep_ring["topology_parity"]["betti1_glass_artifact_mean_pred"], 1.0)
+        self.assertIn("betti1_glass_artifact_mean_pred", {c["metric"] for c in rep_ring["failed_checks"]})
+
+    def test_hc04_rbc_eosin_fidelity_tho_qband_and_false_purple_veto(self) -> None:
+        # Build paired unstained THÔ + Virtual H&E phantoms with capillary RBCs + achromatic lymphocytes
+        base_he = _make_gi_mucosa_phantom(256, 256, mag="10X", seed=55)
+        # Synthetic dry THÔ: gray glass (~180), neutral gray tissue (~130), and RBC cluster with heme Q-band (R > G, B)
+        tho = np.full((256, 256, 3), 180, dtype=np.uint8)
+        tho[15:241, 33:223, :] = 132
+        yy, xx = np.ogrid[:256, :256]
+        rbc_blob = ((yy - 128) ** 2 + (xx - 128) ** 2) <= 10 * 10
+        # Hemoglobin Q-band transmittance on THÔ: R=135, G=96, B=92 -> Delta_heme >> 0.035
+        tho[rbc_blob] = np.array([135, 96, 92], dtype=np.uint8)
+        # Achromatic lymphocyte on THÔ (R=G=B=95) and yellow Rayleigh collagen (R≈G>B): must NOT be flagged as RBC!
+        lymph_blob = ((yy - 128) ** 2 + (xx - 85) ** 2) <= 8 * 8
+        tho[lymph_blob] = np.array([95, 95, 95], dtype=np.uint8)
+        collagen_blob = ((yy - 128) ** 2 + (xx - 170) ** 2) <= 8 * 8
+        tho[collagen_blob] = np.array([134, 130, 96], dtype=np.uint8)
+
+        detected_rbc = detect_rbc_mask_from_tho(tho, mag="10X")
+        self.assertGreater(int((detected_rbc & rbc_blob).sum()), 200)
+        self.assertEqual(int((detected_rbc & lymph_blob).sum()), 0)
+        self.assertEqual(int((detected_rbc & collagen_blob).sum()), 0)
+
+        # PASS case: Grade-1 bright red-orange Eosin RBCs (high C_E, low C_H)
+        spec = MACENKO_PROFILES["10X"]
+        vh = np.asarray(spec["v_h"], dtype=np.float64); vh /= np.linalg.norm(vh)
+        ve = np.asarray(spec["v_e"], dtype=np.float64); ve /= np.linalg.norm(ve)
+        i0 = np.asarray(spec["i0_ref"], dtype=np.float64)
+        eosin_rgb = np.clip(np.round(i0 * (10.0 ** (-(0.02 * vh + 0.85 * ve))) * 255.0), 0, 255).astype(np.uint8)
+        purple_rgb = np.clip(np.round(i0 * (10.0 ** (-(0.85 * vh + 0.12 * ve))) * 255.0), 0, 255).astype(np.uint8)
+
+        he_good = base_he.copy()
+        he_good[rbc_blob] = eosin_rgb
+        rep_good = evaluate_downstream_parity([he_good], [he_good], profile="10X", mode="paired", pred_tho_images=[tho])
+        self.assertEqual(rep_good["verdict"], VERDICT_PASS, msg=f"Unexpected HC-04 fail: {rep_good['failed_checks']}")
+        self.assertTrue(rep_good["rbc_eosin_parity"]["has_rbc_regions"])
+        self.assertEqual(rep_good["rbc_eosin_parity"]["false_purple_rbc_frac"], 0.0)
+        self.assertGreaterEqual(rep_good["rbc_eosin_parity"]["rbc_eosin_dominance"], 3.5)
+
+        # FAIL case: RBCs mis-stained purple Hematoxylin -> HC-04 rejects immediately!
+        he_bad = base_he.copy()
+        he_bad[rbc_blob] = purple_rgb
+        od_bad = deconvolve_beer_lambert_od(he_bad, mag="10X")
+        rbc_bad_st = extract_rbc_eosin_fidelity(od_bad["c_h"], od_bad["c_e"], tho_rgb_01=tho, mag="10X")
+        self.assertGreater(rbc_bad_st["false_purple_rbc_frac"], 0.90)
+
+        rep_bad = evaluate_downstream_parity([he_bad], [he_good], profile="10X", mode="paired", pred_tho_images=[tho])
+        self.assertEqual(rep_bad["verdict"], VERDICT_REFINE)
+        bad_fails = {c["metric"] for c in rep_bad["failed_checks"]}
+        self.assertIn("false_purple_rbc_frac", bad_fails)
+        self.assertIn("rbc_eosin_dominance", bad_fails)
+
+        # CLI E2E check with --pred-feats, --real-feats, --pred-tho-dir
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            p_dir, r_dir, t_dir = root / "p", root / "r", root / "t"
+            p_dir.mkdir(); r_dir.mkdir(); t_dir.mkdir()
+            Image.fromarray(he_good).save(p_dir / "PAT_01_v.png")
+            Image.fromarray(he_good).save(r_dir / "PAT_01_r.png")
+            Image.fromarray(tho).save(t_dir / "PAT_01_t.png")
+
+            rng = np.random.default_rng(7)
+            feats = rng.normal(size=(24, 16))
+            np.save(root / "pf.npy", feats)
+            np.save(root / "rf.npy", feats + rng.normal(scale=0.05, size=(24, 16)))
+            out_j, out_m = root / "cli_out.json", root / "cli_out.md"
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = downstream_parity_main(
+                    [
+                        "--profile", "10X", "--mode", "paired",
+                        "--pred-dir", str(p_dir), "--real-dir", str(r_dir),
+                        "--pred-tho-dir", str(t_dir),
+                        "--pred-feats", str(root / "pf.npy"),
+                        "--real-feats", str(root / "rf.npy"),
+                        "--out-json", str(out_j), "--out-md", str(out_m),
+                        "--strict-exit",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            rep_cli = json.loads(out_j.read_text(encoding="utf-8"))
+            self.assertEqual(rep_cli["verdict"], VERDICT_PASS)
+            self.assertIsNotNone(rep_cli["topology_parity"])
+            self.assertTrue(rep_cli["rbc_eosin_parity"]["has_rbc_regions"])
+            self.assertIsNotNone(rep_cli["unpaired_manifold_parity"])
+            md_txt = out_m.read_text(encoding="utf-8")
+            self.assertIn("Planar Betti-1 Crypt Topology", md_txt)
+            self.assertIn("HC-04 Extravasated RBC Eosin Fidelity", md_txt)
+            self.assertIn("Cross-Patient PRDC & Debiased UOT", md_txt)
 
 
 if __name__ == "__main__":
