@@ -110,18 +110,35 @@ def _fuse_conv_bn_fp64(
 
 
 class WebGPUSiLU(nn.Module):
-    """Explicit ``x * sigmoid(x)`` using only Tier-1 WebGPU WGSL ops (``Sigmoid + Mul``)."""
+    """FP16-safe explicit ``x * sigmoid(clamp(x, -10, 10))`` using only Tier-1 WebGPU WGSL ops.
+
+    Clamping the sigmoid argument to ``[-10, 10]`` guarantees ``exp(±10) = 22,026 << 65,504`` so
+    even ``--fast-math`` FP16 WGSL/Metal/Vulkan drivers never overflow ``exp(-x)`` inside ``Sigmoid``.
+    """
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x * torch.sigmoid(x)
+        return x * torch.sigmoid(x.clamp(-10.0, 10.0))
 
 
 class SimpleGate(nn.Module):
-    """NAFNet channel-split multiplicative gate (zero activation overhead, Tier-1 WebGPU)."""
+    """Legacy NAFNet channel-split multiplicative gate (retained only for loading pre-GLU checkpoints)."""
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         u, v = x.chunk(2, dim=1)
         return u * v
+
+
+class BoundedGLU(nn.Module):
+    """FP16-safe Tier-1 WebGPU Gated Linear Unit: ``u * sigmoid(clamp(v, -10, 10))``.
+
+    Strictly $O(x)$ linear in amplitude (``|u * sigmoid(v)| <= |u|``), eliminating the stacked
+    degree-$2^9$ quadratic blowup of unbounded ``SimpleGate (u * v)`` on dark border folds and
+    guaranteeing ``exp(±10) = 22,026 << 65,504`` in FP16 WebGPU ONNX.
+    """
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        u, v = x.chunk(2, dim=1)
+        return u * torch.sigmoid(v.clamp(-10.0, 10.0))
 
 
 class RepConvBN(nn.Module):
@@ -136,6 +153,7 @@ class RepConvBN(nn.Module):
         padding: int = 0,
         groups: int = 1,
         add_1x1: bool = False,
+        bn_eps: float = 1e-3,
     ) -> None:
         super().__init__()
         self.in_ch = int(in_ch)
@@ -144,6 +162,7 @@ class RepConvBN(nn.Module):
         self.stride = int(stride)
         self.padding = int(padding)
         self.groups = int(groups)
+        self.bn_eps = float(bn_eps)
         self.fused = False
 
         self.conv = nn.Conv2d(
@@ -155,11 +174,11 @@ class RepConvBN(nn.Module):
             groups=self.groups,
             bias=False,
         )
-        self.bn = nn.BatchNorm2d(self.out_ch)
+        self.bn = nn.BatchNorm2d(self.out_ch, eps=self.bn_eps)
         self.has_1x1 = bool(add_1x1 and self.kernel_size > 1 and self.stride == 1 and self.groups == 1)
         if self.has_1x1:
             self.conv1 = nn.Conv2d(self.in_ch, self.out_ch, kernel_size=1, stride=1, padding=0, bias=False)
-            self.bn1 = nn.BatchNorm2d(self.out_ch)
+            self.bn1 = nn.BatchNorm2d(self.out_ch, eps=self.bn_eps)
         else:
             self.conv1 = None
             self.bn1 = None
@@ -208,27 +227,28 @@ class RepConvBN(nn.Module):
 class RepDWConv(nn.Module):
     """Multi-branch RepVGG depthwise conv (``k×k + 3×3 + 1×1 + identity``) -> single DW ``Conv2d``."""
 
-    def __init__(self, channels: int, kernel_size: int = 7) -> None:
+    def __init__(self, channels: int, kernel_size: int = 7, bn_eps: float = 1e-3) -> None:
         super().__init__()
         k = int(kernel_size)
         if k < 3 or k % 2 == 0:
             raise ValueError(f"kernel_size must be odd >= 3, got {k}")
         self.channels = int(channels)
         self.kernel_size = k
+        self.bn_eps = float(bn_eps)
         self.fused = False
 
         self.dw_main = nn.Conv2d(self.channels, self.channels, k, padding=k // 2, groups=self.channels, bias=False)
-        self.bn_main = nn.BatchNorm2d(self.channels)
+        self.bn_main = nn.BatchNorm2d(self.channels, eps=self.bn_eps)
         self.has_3x3 = k > 3
         if self.has_3x3:
             self.dw_3 = nn.Conv2d(self.channels, self.channels, 3, padding=1, groups=self.channels, bias=False)
-            self.bn_3 = nn.BatchNorm2d(self.channels)
+            self.bn_3 = nn.BatchNorm2d(self.channels, eps=self.bn_eps)
         else:
             self.dw_3 = None
             self.bn_3 = None
         self.dw_1 = nn.Conv2d(self.channels, self.channels, 1, padding=0, groups=self.channels, bias=False)
-        self.bn_1 = nn.BatchNorm2d(self.channels)
-        self.bn_id = nn.BatchNorm2d(self.channels)
+        self.bn_1 = nn.BatchNorm2d(self.channels, eps=self.bn_eps)
+        self.bn_id = nn.BatchNorm2d(self.channels, eps=self.bn_eps)
         self.fused_conv: Optional[nn.Conv2d] = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -282,23 +302,43 @@ class RepDWConv(nn.Module):
 
 
 class RepAttoBlock(nn.Module):
-    """RepDepthwise + NAFNet SimpleGate residual block (absorbs ``beta`` on ``deploy_fuse``)."""
+    """RepDepthwise + FP16-safe BoundedGLU residual block (absorbs ``beta`` on ``deploy_fuse``)."""
 
-    def __init__(self, channels: int, kernel_size: int = 7, expand: int = 2) -> None:
+    def __init__(
+        self,
+        channels: int,
+        kernel_size: int = 7,
+        expand: int = 2,
+        *,
+        gate_mode: str = "glu",
+        act_clamp: float = 32.0,
+        bn_eps: float = 1e-3,
+    ) -> None:
         super().__init__()
         c = int(channels)
         mid = max(c, int(round(c * float(expand))))
-        self.dw = RepDWConv(c, kernel_size=kernel_size)
-        self.pw1 = RepConvBN(c, mid * 2, kernel_size=1)
-        self.gate = SimpleGate()
-        self.pw2 = RepConvBN(mid, c, kernel_size=1)
+        self.gate_mode = str(gate_mode).strip().lower()
+        self.act_clamp = float(act_clamp)
+        self.dw = RepDWConv(c, kernel_size=kernel_size, bn_eps=bn_eps)
+        self.pw1 = RepConvBN(c, mid * 2, kernel_size=1, bn_eps=bn_eps)
+        self.gate: nn.Module = SimpleGate() if self.gate_mode == "simple" else BoundedGLU()
+        self.pw2 = RepConvBN(mid, c, kernel_size=1, bn_eps=bn_eps)
         self.beta: Optional[nn.Parameter] = nn.Parameter(torch.full((1, c, 1, 1), 0.1))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        h = self.pw2(self.gate(self.pw1(self.dw(x))))
+        h = self.dw(x)
+        if self.act_clamp > 0.0:
+            h = h.clamp(-self.act_clamp, self.act_clamp)
+        h = self.pw1(h)
+        if self.act_clamp > 0.0:
+            h = h.clamp(-self.act_clamp, self.act_clamp)
+        h = self.pw2(self.gate(h))
         if self.beta is not None:
             h = h * self.beta
-        return x + h
+        out = x + h
+        if self.act_clamp > 0.0:
+            out = out.clamp(-self.act_clamp, self.act_clamp)
+        return out
 
     @torch.no_grad()
     def deploy_fuse(self) -> "RepAttoBlock":
@@ -334,40 +374,73 @@ class _BaseEdgeStudent(nn.Module):
         expand_s1: int,
         expand_s2: int,
         dw_kernel: int,
+        gate_mode: str = "glu",
+        act_clamp: float = 32.0,
+        bn_eps: float = 1e-3,
     ) -> None:
         super().__init__()
         self.c1 = int(c1)
         self.c2 = int(c2)
         self.c3 = int(c3)
+        self.gate_mode = str(gate_mode).strip().lower()
+        self.act_clamp = float(act_clamp)
+        self.bn_eps = float(bn_eps)
         self.is_fused = False
 
         # Anti-aliased stride-2 stem (NO 1:1 skip -> suppresses dry-slide Mie grit per LAW-03)
-        self.stem1 = RepConvBN(3, self.c1, kernel_size=3, stride=2, padding=1)
+        self.stem1 = RepConvBN(3, self.c1, kernel_size=3, stride=2, padding=1, bn_eps=self.bn_eps)
         self.act1 = WebGPUSiLU()
-        self.stem2 = RepConvBN(self.c1, self.c2, kernel_size=3, stride=2, padding=1)
+        self.stem2 = RepConvBN(self.c1, self.c2, kernel_size=3, stride=2, padding=1, bn_eps=self.bn_eps)
         self.act2 = WebGPUSiLU()
 
         # 1/4 scale trunk
         self.stage1 = nn.Sequential(
-            *[RepAttoBlock(self.c2, kernel_size=dw_kernel, expand=expand_s1) for _ in range(int(n_blocks_s1))]
+            *[
+                RepAttoBlock(
+                    self.c2,
+                    kernel_size=dw_kernel,
+                    expand=expand_s1,
+                    gate_mode=self.gate_mode,
+                    act_clamp=self.act_clamp,
+                    bn_eps=self.bn_eps,
+                )
+                for _ in range(int(n_blocks_s1))
+            ]
         )
 
         # 1/4 -> 1/8 downsample + trunk
-        self.down2 = RepConvBN(self.c2, self.c3, kernel_size=3, stride=2, padding=1)
+        self.down2 = RepConvBN(self.c2, self.c3, kernel_size=3, stride=2, padding=1, bn_eps=self.bn_eps)
         self.act3 = WebGPUSiLU()
         self.stage2 = nn.Sequential(
-            *[RepAttoBlock(self.c3, kernel_size=dw_kernel, expand=expand_s2) for _ in range(int(n_blocks_s2))]
+            *[
+                RepAttoBlock(
+                    self.c3,
+                    kernel_size=dw_kernel,
+                    expand=expand_s2,
+                    gate_mode=self.gate_mode,
+                    act_clamp=self.act_clamp,
+                    bn_eps=self.bn_eps,
+                )
+                for _ in range(int(n_blocks_s2))
+            ]
         )
 
         # 1/8 -> 1/4 PixelShuffle(2) + 1/4 skip merge + refine
-        self.up1_conv = RepConvBN(self.c3, self.c2 * 4, kernel_size=1, stride=1, padding=0)
+        self.up1_conv = RepConvBN(self.c3, self.c2 * 4, kernel_size=1, stride=1, padding=0, bn_eps=self.bn_eps)
         self.ps1 = nn.PixelShuffle(2)
-        self.merge1 = RepConvBN(self.c2 * 2, self.c2, kernel_size=1, stride=1, padding=0)
+        self.merge1 = RepConvBN(self.c2 * 2, self.c2, kernel_size=1, stride=1, padding=0, bn_eps=self.bn_eps)
         self.act4 = WebGPUSiLU()
-        self.refine1 = RepAttoBlock(self.c2, kernel_size=dw_kernel, expand=1)
+        self.refine1 = RepAttoBlock(
+            self.c2,
+            kernel_size=dw_kernel,
+            expand=1,
+            gate_mode=self.gate_mode,
+            act_clamp=self.act_clamp,
+            bn_eps=self.bn_eps,
+        )
 
         # 1/4 -> 1/2 PixelShuffle(2)
-        self.up2_conv = RepConvBN(self.c2, self.c1 * 4, kernel_size=3, stride=1, padding=1)
+        self.up2_conv = RepConvBN(self.c2, self.c1 * 4, kernel_size=3, stride=1, padding=1, bn_eps=self.bn_eps)
         self.ps2 = nn.PixelShuffle(2)
         self.act5 = WebGPUSiLU()
 
@@ -377,12 +450,20 @@ class _BaseEdgeStudent(nn.Module):
         icnr_init_(self.out_conv.weight, scale=2)
         nn.init.zeros_(self.out_conv.bias)
 
+    def _bound(self, t: torch.Tensor) -> torch.Tensor:
+        if self.act_clamp > 0.0:
+            return t.clamp(-self.act_clamp, self.act_clamp)
+        return t
+
     def forward_with_feat(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """Run student returning ``(rgb_m11, feat_1_4)`` with trace-safe dynamic mod-8 constant padding.
 
         Avoids Python ``int()`` casts and ``if ph or pw:`` branches so TorchScript / ONNX dynamic
         exports traced on mod-8 inputs (e.g. ``1080x1920``) execute identically on arbitrary
         non-mod-8 frames (e.g. ``540x960``, ``768x1366``) with zero ``ReflectPad`` nodes.
+        All intermediate tensors are bounded via Tier-1 ``Clip`` (``[-act_clamp, +act_clamp]``) and
+        ``raw_out`` is bounded to ``[-5, 5]`` (``tanh(5)=0.99991``, ``exp(±10)=22026 << 65504``) so
+        FP16 WebGPU ONNX never overflows on dark tissue folds or glare edges.
         """
         h_in = x.shape[-2]
         w_in = x.shape[-1]
@@ -390,16 +471,20 @@ class _BaseEdgeStudent(nn.Module):
         pw = (8 - (w_in % 8)) % 8
         inp = F.pad(x, [0, pw, 0, ph], mode="constant", value=0.0)
 
-        s1 = self.act1(self.stem1(inp))
-        s2 = self.act2(self.stem2(s1))
+        s1 = self._bound(self.act1(self._bound(self.stem1(inp))))
+        s2 = self._bound(self.act2(self._bound(self.stem2(s1))))
         f4 = self.stage1(s2)
-        f8 = self.stage2(self.act3(self.down2(f4)))
+        f8 = self.stage2(self._bound(self.act3(self._bound(self.down2(f4)))))
 
-        u4 = self.ps1(self.up1_conv(f8))
-        u4 = self.refine1(self.act4(self.merge1(torch.cat([u4, f4], dim=1))))
-        u2 = self.act5(self.ps2(self.up2_conv(u4)))
-        # FP32 output activation (CASE-035 safe); 2*sigmoid(2*y) - 1 == tanh(y) in WebGPU Tier-1 ops
-        raw_out = self.ps_out(self.out_conv(u2)).float()
+        u4 = self._bound(self.ps1(self.up1_conv(f8)))
+        u4 = self.refine1(self._bound(self.act4(self._bound(self.merge1(torch.cat([u4, f4], dim=1))))))
+        u2 = self._bound(self.act5(self._bound(self.ps2(self.up2_conv(u4)))))
+        # FP32 output activation under autocast/bf16 (CASE-035 safe); native FP16/FP32 otherwise
+        # with clamp(-5, 5) -> 2*raw_out in [-10, 10] -> exp(±10)=22026 << 65504 in WebGPU FP16!
+        raw_out = self.ps_out(self.out_conv(u2))
+        if torch.is_autocast_enabled() or raw_out.dtype == torch.bfloat16:
+            raw_out = raw_out.float()
+        raw_out = raw_out.clamp(-5.0, 5.0)
         rgb_m11 = (2.0 * torch.sigmoid(2.0 * raw_out) - 1.0).clamp(-1.0, 1.0)
         rgb_m11 = rgb_m11[:, :, :h_in, :w_in]
         return rgb_m11, u4
@@ -437,7 +522,13 @@ class RepAttoHE(_BaseEdgeStudent):
 
     arch_name = "repatto_he"
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        gate_mode: str = "glu",
+        act_clamp: float = 32.0,
+        bn_eps: float = 1e-3,
+    ) -> None:
         super().__init__(
             c1=32,
             c2=64,
@@ -447,6 +538,9 @@ class RepAttoHE(_BaseEdgeStudent):
             expand_s1=2,
             expand_s2=1,
             dw_kernel=7,
+            gate_mode=gate_mode,
+            act_clamp=act_clamp,
+            bn_eps=bn_eps,
         )
 
 
@@ -455,7 +549,13 @@ class MicroHEWebGPU(_BaseEdgeStudent):
 
     arch_name = "micro_webgpu"
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        gate_mode: str = "glu",
+        act_clamp: float = 32.0,
+        bn_eps: float = 1e-3,
+    ) -> None:
         super().__init__(
             c1=16,
             c2=32,
@@ -465,15 +565,24 @@ class MicroHEWebGPU(_BaseEdgeStudent):
             expand_s1=1,
             expand_s2=2,
             dw_kernel=5,
+            gate_mode=gate_mode,
+            act_clamp=act_clamp,
+            bn_eps=bn_eps,
         )
 
 
-def build_student(arch: str) -> _BaseEdgeStudent:
+def build_student(
+    arch: str,
+    *,
+    gate_mode: str = "glu",
+    act_clamp: float = 32.0,
+    bn_eps: float = 1e-3,
+) -> _BaseEdgeStudent:
     key = str(arch or "repatto_he").strip().lower()
     if key in ("repatto_he", "repatto", "repatto-he"):
-        return RepAttoHE()
+        return RepAttoHE(gate_mode=gate_mode, act_clamp=act_clamp, bn_eps=bn_eps)
     if key in ("micro_webgpu", "micro", "micro-he-webgpu", "webgpu"):
-        return MicroHEWebGPU()
+        return MicroHEWebGPU(gate_mode=gate_mode, act_clamp=act_clamp, bn_eps=bn_eps)
     raise ValueError(f"Unsupported student arch={arch!r}; expected 'repatto_he' or 'micro_webgpu'")
 
 
@@ -490,8 +599,12 @@ def load_student(
     payload = torch.load(str(ckpt_path), map_location=dev, weights_only=False)
     arch = str(payload.get("arch", "repatto_he"))
     is_fused = bool(payload.get("is_fused", False))
+    # Backward compatibility: pre-fix checkpoints without gate_mode used legacy SimpleGate & act_clamp=0
+    gate_mode = str(payload.get("gate_mode", "simple"))
+    act_clamp = float(payload.get("act_clamp", 0.0 if "gate_mode" not in payload else 32.0))
+    bn_eps = float(payload.get("bn_eps", 1e-5 if "gate_mode" not in payload else 1e-3))
     sd = payload.get("student_ema") or payload.get("student") or payload
-    net = build_student(arch).to(dev)
+    net = build_student(arch, gate_mode=gate_mode, act_clamp=act_clamp, bn_eps=bn_eps).to(dev)
     if is_fused:
         net.deploy_fuse()
     net.load_state_dict(sd, strict=True)
@@ -790,8 +903,93 @@ class ThoDistillDataset(torch.utils.data.Dataset):
 
 
 # =============================================================================
-# 5. Safe ONNX Export (Graceful Fallback When onnx Is Missing)
+# 5. FP16 WebGPU Stability Audit & Safe ONNX Export
 # =============================================================================
+@torch.no_grad()
+def verify_fp16_stability(
+    student: _BaseEdgeStudent,
+    *,
+    max_act_limit: float = 1024.0,
+    max_diff_limit: float = 0.03,
+) -> Dict[str, Any]:
+    """Stress-test a fused student copy in pure FP16 (simulating Chrome WebGPU f16 WGSL).
+
+    Runs 3 worst-case pathology stress inputs — dark tissue fold touching top border ``y=0``,
+    bright Mie glare + alternating ``[-1, +1]`` checkerboard edges, and a non-mod-8 frame
+    ``(68, 72)`` — checking every intermediate layer activation and fused conv weight against
+    FP16 overflow (``<< 65504``), NaN/Inf, and FP16-vs-FP32 drift.
+    """
+    fused_32 = copy.deepcopy(student).cpu().eval().deploy_fuse()
+    fused_16 = copy.deepcopy(fused_32).half()
+
+    max_abs_weight = 0.0
+    for p in fused_32.parameters():
+        if p.numel() > 0:
+            max_abs_weight = max(max_abs_weight, float(p.detach().abs().max().item()))
+
+    # Stress 1: dark tissue fold (-0.95) abutting y=0 zero-pad border against bright glass (+0.80)
+    x_fold = torch.full((1, 3, 96, 96), 0.80, dtype=torch.float32)
+    x_fold[:, :, :32, 24:72] = -0.95
+    # Stress 2: Mie glare (+1.0) + high-contrast [-1, +1] checkerboard edges
+    yy, xx = torch.meshgrid(torch.arange(96), torch.arange(96), indexing="ij")
+    cb = (((yy // 2 + xx // 2) % 2).float() * 2.0 - 1.0).view(1, 1, 96, 96).expand(1, 3, 96, 96).clone()
+    cb[:, :, 16:48, 16:48] = 1.0
+    cb[:, :, 48:80, 48:80] = -1.0
+    # Stress 3: non-mod-8 frame with dark top-left border & bright bottom-right glare
+    x_odd = torch.full((1, 3, 68, 72), -0.92, dtype=torch.float32)
+    x_odd[:, :, 34:, 36:] = 0.98
+
+    max_abs_act = 0.0
+    n_nonfinite = 0
+    max_diff = 0.0
+    hooks: List[Any] = []
+
+    def _hook(_mod: nn.Module, _inp: Any, out: Any) -> None:
+        nonlocal max_abs_act, n_nonfinite
+        tensors = out if isinstance(out, (tuple, list)) else (out,)
+        for t in tensors:
+            if not isinstance(t, torch.Tensor):
+                continue
+            if not bool(torch.isfinite(t).all().item()):
+                n_nonfinite += 1
+            elif t.numel() > 0:
+                val = float(t.detach().float().abs().max().item())
+                if val > max_abs_act:
+                    max_abs_act = val
+
+    for mod in fused_16.modules():
+        if mod is not fused_16:
+            hooks.append(mod.register_forward_hook(_hook))
+
+    try:
+        for x32 in (x_fold, cb, x_odd):
+            y32 = fused_32(x32)
+            y16 = fused_16(x32.half())
+            if not bool(torch.isfinite(y32).all().item()) or not bool(torch.isfinite(y16).all().item()):
+                n_nonfinite += 1
+            else:
+                diff = float((y32.float() - y16.float()).abs().max().item())
+                if diff > max_diff:
+                    max_diff = diff
+    finally:
+        for h in hooks:
+            h.remove()
+
+    fp16_safe = bool(
+        n_nonfinite == 0
+        and max_abs_act < float(max_act_limit)
+        and max_abs_weight < 512.0
+        and max_diff <= float(max_diff_limit)
+    )
+    return {
+        "fp16_safe": fp16_safe,
+        "fp16_max_abs_act": round(max_abs_act, 4),
+        "fp16_max_abs_weight": round(max_abs_weight, 4),
+        "fp16_vs_fp32_max_diff": round(max_diff, 6),
+        "fp16_nonfinite_tensors": int(n_nonfinite),
+    }
+
+
 def export_student_onnx(
     student: _BaseEdgeStudent,
     onnx_path: Path,
@@ -800,13 +998,20 @@ def export_student_onnx(
     opset: int = 17,
     dynamic_axes: bool = True,
 ) -> Dict[str, Any]:
-    """Fuse a copy of ``student`` and export WebGPU/TRT-clean ONNX (safe fallback if onnx absent)."""
+    """Fuse a copy of ``student``, audit FP16 WebGPU stability, and export ONNX (safe fallback if onnx absent)."""
     status: Dict[str, Any] = {
         "onnx_exported": False,
         "onnx_path": str(onnx_path),
         "arch": student.arch_name,
+        "gate_mode": getattr(student, "gate_mode", "glu"),
+        "act_clamp": float(getattr(student, "act_clamp", 32.0)),
         "opset": int(opset),
     }
+    try:
+        status.update(verify_fp16_stability(student))
+    except Exception as exc:
+        status["fp16_safe"] = False
+        status["fp16_audit_error"] = str(exc)
     if importlib.util.find_spec("onnx") is None:
         status["reason"] = "onnx package not installed; saved fused .pth instead"
         return status
@@ -934,7 +1139,12 @@ class RealtimeDistillTrainer:
         self._teacher_feat_layer = self.teacher._res_start + min(4, self.teacher.n_blocks)
         teacher_ch = int(self.teacher.ngf) * 4
 
-        self.student = build_student(a.arch).to(self.dev)
+        self.student = build_student(
+            a.arch,
+            gate_mode=str(getattr(a, "gate_mode", "glu")),
+            act_clamp=float(getattr(a, "act_clamp", 32.0)),
+            bn_eps=float(getattr(a, "bn_eps", 1e-3)),
+        ).to(self.dev)
         self.student_ema = copy.deepcopy(self.student).eval()
         for p in self.student_ema.parameters():
             p.requires_grad_(False)
@@ -1095,11 +1305,14 @@ class RealtimeDistillTrainer:
         l1_vals: List[float] = []
         hf_vals: List[float] = []
         rows: List[np.ndarray] = []
+        nonfinite_px = 0
 
         for i in range(n):
             x = val_ds[i].unsqueeze(0).to(self.dev)
             y_tea, _ = self._teacher_targets(x)
-            y_stu = self.student_ema(x).float().clamp(-1.0, 1.0)
+            y_stu_raw = self.student_ema(x).float()
+            nonfinite_px += int((~torch.isfinite(y_stu_raw)).sum().item())
+            y_stu = torch.nan_to_num(y_stu_raw, nan=0.0, posinf=1.0, neginf=-1.0).clamp(-1.0, 1.0)
             l1_vals.append(float(F.l1_loss(y_stu, y_tea).item()))
             _, hlog = self.haar_loss(y_stu, y_tea)
             hf_vals.append(float(hlog["haar_hf"]))
@@ -1118,7 +1331,13 @@ class RealtimeDistillTrainer:
         val_l1 = float(np.mean(l1_vals))
         val_hf = float(np.mean(hf_vals))
         score = val_l1 + 3.0 * val_hf
-        res = {"it": self.it, "val_l1": val_l1, "val_haar_hf": val_hf, "val_score": score}
+        res = {
+            "it": self.it,
+            "val_l1": val_l1,
+            "val_haar_hf": val_hf,
+            "val_score": score,
+            "val_nonfinite_px": nonfinite_px,
+        }
         with open(self.run / "eval.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(res) + "\n")
         if score < self.best_val:
@@ -1130,6 +1349,9 @@ class RealtimeDistillTrainer:
         payload: Dict[str, Any] = {
             "it": self.it,
             "arch": self.student.arch_name,
+            "gate_mode": self.student.gate_mode,
+            "act_clamp": self.student.act_clamp,
+            "bn_eps": self.student.bn_eps,
             "mag": self.a.mag,
             "is_fused": False,
             "best_val": self.best_val,
@@ -1162,6 +1384,9 @@ class RealtimeDistillTrainer:
             fused_payload = {
                 "it": self.it,
                 "arch": fused.arch_name,
+                "gate_mode": fused.gate_mode,
+                "act_clamp": fused.act_clamp,
+                "bn_eps": fused.bn_eps,
                 "mag": self.a.mag,
                 "is_fused": True,
                 "params": fused.count_parameters(),
@@ -1218,6 +1443,13 @@ class RealtimeDistillTrainer:
                 continue
         if best_st is None:
             return
+        ckpt_gate = str(best_st.get("gate_mode", "simple"))
+        if ckpt_gate != self.student.gate_mode:
+            raise RuntimeError(
+                f"Cannot resume checkpoint with gate_mode={ckpt_gate!r} into student gate_mode="
+                f"{self.student.gate_mode!r}; start a fresh --run-dir for FP16-safe BoundedGLU or "
+                f"pass --gate-mode {ckpt_gate} explicitly."
+            )
         self.student.load_state_dict(best_st["student"])
         self.student_ema.load_state_dict(best_st["student_ema"])
         self.opt.load_state_dict(best_st["opt"])
@@ -1336,6 +1568,19 @@ class RealtimeDistillTrainer:
 def build_argparser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Real-time Wavelet + 3x3 Temporal Distillation (RepAttoHE / MicroHEWebGPU)")
     ap.add_argument("--arch", choices=["repatto_he", "micro_webgpu"], default="repatto_he")
+    ap.add_argument(
+        "--gate-mode",
+        choices=["glu", "simple"],
+        default="glu",
+        help="Block gate: 'glu' (FP16-safe BoundedGLU u*sigmoid(v), recommended) or legacy 'simple' (u*v)",
+    )
+    ap.add_argument(
+        "--act-clamp",
+        type=float,
+        default=32.0,
+        help="Tier-1 WebGPU Clip bound on intermediate activations (<=0 disables; 32.0 guarantees FP16 << 65504)",
+    )
+    ap.add_argument("--bn-eps", type=float, default=1e-3, help="BatchNorm2d eps capping fused FP16 conv weights")
     ap.add_argument("--mag", required=True, choices=["4X", "10X"])
     ap.add_argument("--teacher-ckpt", required=True, help="Frozen HE-CUT ResnetGenerator checkpoint (g_ema_best.pth)")
     ap.add_argument("--bank-dir", default="", help="Patch bank dir containing {train,val}_tho.npy")

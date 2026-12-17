@@ -1199,7 +1199,8 @@ class GICytologyStrayLightLoss(nn.Module):
         min_tissue_px: int = 256,
     ) -> None:
         super().__init__()
-        if str(mag).upper() == "4X":
+        self.mag = str(mag).upper()
+        if self.mag == "4X":
             v_he = torch.tensor(
                 [[0.6872, 0.6128, 0.3902], [0.1515, 0.9877, 0.0376]], dtype=torch.float32
             )
@@ -1259,12 +1260,13 @@ class GICytologyStrayLightLoss(nn.Module):
     def _unmix_straylight(
         self, x_m11: torch.Tensor, m_glass: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        x01 = (x_m11.float().clamp(-1.0, 1.0) + 1.0) * 0.5
+        # Avoid .clamp(-1, 1) on the differentiable path so bf16-saturated +-1.0 pixels keep non-zero gradients
+        x01 = (x_m11.float() + 1.0) * 0.5
         dev = x01.device
         with torch.no_grad():
             mg = (m_glass.detach().float() > 0.5).float()
             g_cnt = mg.sum(dim=(2, 3), keepdim=True)
-            g_mean = (x01.detach() * mg).sum(dim=(2, 3), keepdim=True) / g_cnt.clamp_min(1.0)
+            g_mean = (x01.detach().clamp(0.0, 1.0) * mg).sum(dim=(2, 3), keepdim=True) / g_cnt.clamp_min(1.0)
             i0 = torch.where(g_cnt > 256.0, g_mean, self.i0_fb.to(device=dev, dtype=torch.float32)).clamp(
                 0.48, 0.96
             )
@@ -1360,7 +1362,8 @@ class GICytologyStrayLightLoss(nn.Module):
                 e_share = fe[fold_mask] / (fh[fold_mask] + fe[fold_mask] + 1e-4)
                 loss_fold = loss_fold + 0.5 * F.relu(0.26 - e_share.mean())
 
-            # 2) Intra-epithelial goblet mucin vacuole clearing (strictly inside tissue hull, 0 glass touch)
+            # 2) Intra-epithelial goblet mucin vacuole clearing (strictly inside tissue hull, 0 glass touch;
+            #    excludes bright yellow-green Mie glare spots in dry THÔ so glare is never rewarded as vacuole)
             with torch.no_grad():
                 tho_in = tho_m11.detach().float()
                 if tho_in.shape[-2:] != fake_b.shape[-2:]:
@@ -1370,8 +1373,13 @@ class GICytologyStrayLightLoss(nn.Module):
                 l_loc = F.avg_pool2d(F.pad(l_tho, (15, 15, 15, 15), mode="reflect"), 31, stride=1)
                 hull_in = 1.0 - F.max_pool2d(m_glass_fake.detach().float(), 21, stride=1, padding=10)
                 od_ring = F.avg_pool2d(F.pad(fod.detach(), (4, 4, 4, 4), mode="reflect"), 9, stride=1)
+                not_mie_glare = (l_tho < 0.86) & ((tho01[:, 1:2] - tho01[:, 2:3]) < 0.14)
                 m_vac = (
-                    (hull_in > 0.85) & ((l_tho - l_loc) > 0.055) & (od_ring > 0.18) & (fod.detach() < 0.32)
+                    (hull_in > 0.85)
+                    & ((l_tho - l_loc) > 0.055)
+                    & (od_ring > 0.18)
+                    & (fod.detach() < 0.32)
+                    & not_mie_glare
                 ).float()
             loss_goblet = (
                 (F.relu(fe - self.eps_goblet_e) + 0.5 * F.relu(fh - self.eps_goblet_h)) * m_vac
@@ -1390,12 +1398,65 @@ class GICytologyStrayLightLoss(nn.Module):
             det_h = hxx * hyy - hxy.pow(2)
             loss_blob = (F.relu(-det_h) * peak_mask).sum() / (peak_mask.sum() + 32.0)
 
-            total = 1.2 * loss_fold + 0.8 * loss_goblet + 0.6 * loss_eos + 0.8 * loss_clock + 0.5 * loss_blob
+            # 5) Passive Beer-Lambert Mie glare & yellow-green rim guard (strictly inside mt_in, 0 glass grad):
+            #    - Passive brightfield tissue cannot exceed incident condenser illumination I_0 (+0.05 tol)
+            #    - Both H & E absorb Green strongly -> lamp-normalized T_G <= max(T_R, T_B) + 0.05, and bright
+            #      yellow-green rims (min(T_R, T_G) > 0.92 & min(T_R, T_G) - T_B > 0.14) are unphysical (RBC-safe).
+            x01_f = (fake_b.float() + 1.0) * 0.5
+            with torch.no_grad():
+                mg_f = (m_glass_fake.detach().float() > 0.5).float()
+                g_cnt_f = mg_f.sum(dim=(2, 3), keepdim=True)
+                g_mean_f = (x01_f.detach().clamp(0.0, 1.0) * mg_f).sum(dim=(2, 3), keepdim=True) / g_cnt_f.clamp_min(1.0)
+                i0_det = torch.where(
+                    g_cnt_f > 256.0, g_mean_f, self.i0_fb.to(device=dev, dtype=torch.float32)
+                ).clamp(0.48, 0.96)
+                dense_ceil = 0.86 if self.mag == "4X" else 0.91
+                i0_ceil = torch.where(
+                    g_cnt_f > 256.0,
+                    (g_mean_f + 0.05).clamp(min=0.72, max=0.92),
+                    torch.full_like(i0_det, dense_ceil),
+                )
+            ex_hi = F.relu(x01_f - i0_ceil)
+            tr_f = x01_f / i0_det
+            tr_r, tr_g, tr_b = tr_f[:, 0:1], tr_f[:, 1:2], tr_f[:, 2:3]
+            ex_green = F.relu(tr_g - torch.maximum(tr_r, tr_b) - 0.05)
+            bright_gate = (torch.minimum(tr_r, tr_g).detach() > 0.92).float()
+            ex_yg = F.relu(torch.minimum(tr_r, tr_g) - tr_b - 0.14) * bright_gate
+            glare_map = (
+                (ex_hi + 2.0 * ex_hi.pow(2)).mean(dim=1, keepdim=True)
+                + 1.5 * (ex_green + 2.0 * ex_green.pow(2))
+                + 1.0 * (ex_yg + 2.0 * ex_yg.pow(2))
+            )
+            mt_denom = mt_in.sum().clamp_min(1.0)
+            loss_glare = (glare_map * mt_in).sum() / mt_denom
+            glare_frac = float(
+                (
+                    (
+                        (
+                            (ex_hi.detach().amax(dim=1, keepdim=True) > 0.0)
+                            | (ex_green.detach() > 0.0)
+                            | (ex_yg.detach() > 0.0)
+                        ).float()
+                        * mt_in
+                    ).sum()
+                    / mt_denom
+                ).item()
+            )
+
+            total = (
+                1.2 * loss_fold
+                + 0.8 * loss_goblet
+                + 0.6 * loss_eos
+                + 0.8 * loss_clock
+                + 0.5 * loss_blob
+                + 6.0 * loss_glare
+            )
             return total, {
                 "gi_fold_ratio": float((ffold / self.ema_fold_od.clamp_min(1e-4)).detach().item()),
                 "gi_eos_ratio": float((feos / self.ema_eos_tail.clamp_min(1e-4)).detach().item()),
                 "gi_clock_ratio": float((fclock / self.ema_clock_dog.clamp_min(1e-5)).detach().item()),
                 "gi_vac_px": float(m_vac.sum().item()),
+                "gi_glare_frac": glare_frac,
             }
 
 

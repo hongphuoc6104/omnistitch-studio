@@ -546,7 +546,7 @@ class SotaV5Trainer(Trainer):
             mag=str(a.mag),
         ).to(self.dev)
 
-        self.lambda_gi_cytology = float(getattr(a, "lambda_gi_cytology", 0.0))
+        self.lambda_gi_cytology = float(getattr(a, "lambda_gi_cytology", 0.20))
         self.gi_cytology_loss = GICytologyStrayLightLoss(
             mag=str(a.mag),
             deadzone=float(getattr(a, "gi_cytology_deadzone", 0.06)),
@@ -821,8 +821,12 @@ class SotaV5Trainer(Trainer):
                     d_fake = [o[bsz:].float() for o in d_macro]
                     if self.wavelet_disc is not None:
                         w_both = self.wavelet_disc(torch.cat([real_b_hf, fake_b.detach()], dim=0))
-                        d_real.extend([o[:bsz].float() for o in w_both])
-                        d_fake.extend([o[bsz:].float() for o in w_both])
+                        w_r = [o[:bsz].float() for o in w_both]
+                        w_f = [o[bsz:].float() for o in w_both]
+                        # Insert Wavelet logits right after PatchGAN to match [PatchGAN, Wavelet, Kaiko] order (BUG-W51-02)
+                        n_p = max(0, len(d_macro) - len(d_pack["proj_feats"]))
+                        d_real = d_real[:n_p] + w_r + d_real[n_p:]
+                        d_fake = d_fake[:n_p] + w_f + d_fake[n_p:]
                 else:
                     d_pack = _forward_disc_with_feats(
                         self.D,
@@ -1438,8 +1442,8 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--lambda-gi-cytology",
         type=float,
-        default=0.0,
-        help="Wave-5.1 GICytologyStrayLightLoss weight (stray-light fold + goblet + pure-Eosin + clock-face; 0.20 recommended)",
+        default=0.20,
+        help="Wave-5.1 GICytologyStrayLightLoss weight (stray-light fold + goblet + pure-Eosin + clock-face + passive Mie glare guard; 0 disables)",
     )
     ap.add_argument("--gi-cytology-deadzone", type=float, default=0.06)
     ap.add_argument(

@@ -29,6 +29,7 @@ from tools.vs_methods.he_cut.distill_realtime import (  # noqa: E402
     export_student_onnx,
     load_student,
     temporal_equivariance_3x3_loss,
+    verify_fp16_stability,
 )
 from tools.vs_methods.he_cut.infer import load_generator  # noqa: E402
 from tools.vs_methods.he_cut.networks import MultiScalePatchDiscriminator, ResnetGenerator  # noqa: E402
@@ -1149,6 +1150,168 @@ class TestRealtimeStudentsAndDistill(unittest.TestCase):
             sr_tr2 = SRStage2V3Trainer(sr_args)
             self.assertTrue(sr_tr2.try_resume())
             self.assertAlmostEqual(sr_tr2.eff_lambda_tail_squirrel, sr_tr.eff_lambda_tail_squirrel, places=6)
+
+            # BUG-W51-02: Verify --he-native-hf-only 1 with --r3-gp-mode approx_ar12 matches logit order cleanly!
+            ar_args = ap.parse_args(
+                [
+                    "--mag", "4X", "--bank-dir", str(bank_dir), "--run-dir", str(root / "run_fd_ar12"),
+                    "--iters", "1", "--batch", "2", "--crop", "64", "--ngf", "16", "--ndf", "16",
+                    "--d-type", "both", "--proj-backbone", "tiny", "--proj-head-ch", "16", "--proj-input-size", "48",
+                    "--num-patches", "16", "--r3-gp-mode", "approx_ar12", "--r3-reg-every", "1",
+                    "--he-native-hf-only", "1", "--d-burnin-iters", "0", "--amp", "0", "--workers", "0",
+                ]
+            )
+            tr_ar = SotaV5Trainer(ar_args)
+            xb_dummy = torch.randn(2, 3, 64, 64).clamp(-1.0, 1.0)
+            v_ar = tr_ar.step(xb_dummy, xb_dummy, real_b_hf=xb_dummy)
+            self.assertTrue(math.isfinite(v_ar["ar12"]))
+
+            # BUG-W51-01: Verify reticle bar on 10X over clean 4X glass is masked before Tail-SQUIRREL / L1
+            sr_tr2.it = 1  # active G step (past burnin=1)
+            x4_clean = torch.full((1, 3, 32, 32), 0.40)  # clean gray 4X glass
+            y10_ret = torch.full((1, 3, 80, 80), 0.40)
+            y10_ret[:, :, 16:64, 34:46] = -0.95  # giant black 10X reticle bar on clean glass!
+            mt_ret = torch.ones(1, 1, 80, 80)
+            mt_ret[:, :, :, 20:60] = 0.0
+            mg_ret = 1.0 - mt_ret
+            v_ret = sr_tr2.step({"x4": x4_clean, "y10": y10_ret, "m_tissue": mt_ret, "m_glass": mg_ret})
+            self.assertTrue(math.isfinite(v_ret["tail_sq"]))
+            self.assertLess(v_ret["sq_tail_od"], 1.5)
+
+    def test_distill_fp16_webgpu_dark_fold_and_glare_stability(self) -> None:
+        # 1) RED reproduction: legacy unbounded quadratic SimpleGate (u * v) explodes to NaN in FP16
+        #    on a dark tissue fold abutting the y=0 border (exact Row 5 Col 3 failure mode!).
+        torch.manual_seed(0)
+        legacy = RepAttoHE(gate_mode="simple", act_clamp=0.0, bn_eps=1e-5).eval()
+        with torch.no_grad():
+            for m in legacy.modules():
+                if isinstance(m, nn.BatchNorm2d):
+                    m.running_var.fill_(2e-3)
+                    m.weight.fill_(1.2)
+                if hasattr(m, "beta") and m.beta is not None:
+                    m.beta.fill_(0.5)
+        x_fold = torch.full((1, 3, 96, 96), 0.75)
+        x_fold[:, :, :32, 24:72] = -0.85
+        with torch.no_grad():
+            y_legacy_16 = legacy.deploy_fuse().half()(x_fold.half())
+        self.assertFalse(bool(torch.isfinite(y_legacy_16).all().item()))
+
+        # 2) GREEN verification: default BoundedGLU + Clip(+-32) + raw_out Clip(+-5) + BN(eps=1e-3)
+        #    stays 100% finite, bounded << 65504, and bit-exact after deploy_fuse() in FP32 & pure FP16!
+        x_glare = torch.full((1, 3, 68, 72), -0.95)
+        x_glare[:, :, 16:48, 20:52] = 1.0
+        for cls in (RepAttoHE, MicroHEWebGPU):
+            torch.manual_seed(11)
+            net = cls().eval()
+            self.assertEqual(net.gate_mode, "glu")
+            self.assertEqual(net.act_clamp, 32.0)
+            self.assertAlmostEqual(net.bn_eps, 1e-3, places=6)
+
+            # Standard deploy_fuse bit-exactness check
+            x_std = torch.randn(1, 3, 64, 64).clamp(-1.0, 1.0)
+            with torch.no_grad():
+                y_pre = net(x_std)
+                fused = copy.deepcopy(net).deploy_fuse()
+                y_post = fused(x_std)
+            self.assertLess(float((y_pre - y_post).abs().max().item()), 1e-4)
+
+            # FP16 WebGPU stress audit across dark border fold, Mie glare checkerboard & non-mod-8 shape
+            audit = verify_fp16_stability(net)
+            self.assertTrue(audit["fp16_safe"], msg=f"FP16 audit failed for {cls.__name__}: {audit}")
+            self.assertEqual(audit["fp16_nonfinite_tensors"], 0)
+            self.assertLess(audit["fp16_max_abs_act"], 64.0)
+            self.assertLess(audit["fp16_vs_fp32_max_diff"], 0.01)
+
+            # Worst-case pathological BN variance stress (same config that killed legacy SimpleGate)
+            stress_net = cls().eval()
+            with torch.no_grad():
+                for m in stress_net.modules():
+                    if isinstance(m, nn.BatchNorm2d):
+                        m.running_var.fill_(2e-3)
+                        m.weight.fill_(1.2)
+                    if hasattr(m, "beta") and m.beta is not None:
+                        m.beta.fill_(0.5)
+                fused_stress = stress_net.deploy_fuse().half()
+                y16_fold = fused_stress(x_fold.half())
+                y16_glare = fused_stress(x_glare.half())
+            self.assertTrue(bool(torch.isfinite(y16_fold).all().item()))
+            self.assertTrue(bool(torch.isfinite(y16_glare).all().item()))
+            self.assertEqual(tuple(y16_glare.shape), (1, 3, 68, 72))
+
+            # Checkpoint roundtrip preserves gate_mode/act_clamp/bn_eps metadata
+            with tempfile.TemporaryDirectory(prefix="test_glu_ckpt_") as tmp:
+                ckpt_p = Path(tmp) / "fused.pth"
+                torch.save(
+                    {
+                        "arch": fused.arch_name,
+                        "is_fused": True,
+                        "gate_mode": fused.gate_mode,
+                        "act_clamp": fused.act_clamp,
+                        "bn_eps": fused.bn_eps,
+                        "student_ema": fused.state_dict(),
+                    },
+                    ckpt_p,
+                )
+                reloaded = load_student(ckpt_p, device="cpu")
+                self.assertEqual(reloaded.gate_mode, "glu")
+                self.assertEqual(reloaded.act_clamp, 32.0)
+                with torch.no_grad():
+                    self.assertLess(float((reloaded(x_std) - y_post).abs().max().item()), 1e-6)
+
+    def test_passive_beer_lambert_mie_glare_and_yellow_green_rim_guard(self) -> None:
+        torch.manual_seed(42)
+        crit = GICytologyStrayLightLoss(mag="4X", deadzone=0.06)
+        h, w = 96, 96
+        m_tis = torch.zeros(1, 1, h, w)
+        m_tis[:, :, :, 32:] = 1.0
+        m_glass = 1.0 - m_tis
+
+        # Realistic passive 4X H&E reference (gray glass ~0.72, purple nuclei, pink stroma, dark-red RBC patch)
+        real_01 = torch.full((1, 3, h, w), 0.72)
+        real_01[:, 0, :, 32:] = 0.62
+        real_01[:, 1, :, 32:] = 0.36
+        real_01[:, 2, :, 32:] = 0.68
+        # Add dark-red RBC spot (R=0.72, G=0.22, B=0.28): MUST NOT trigger yellow-green rim penalty!
+        real_01[:, 0, 20:36, 44:60] = 0.72
+        real_01[:, 1, 20:36, 44:60] = 0.22
+        real_01[:, 2, 20:36, 44:60] = 0.28
+        real_m11 = real_01 * 2.0 - 1.0
+
+        # Corresponding 4X THÔ with a bright yellow-green Mie glare spot inside tissue (Row 5 exact physics!)
+        tho_01 = torch.full((1, 3, h, w), 0.72)
+        tho_01[:, :, :, 32:] = 0.28
+        tho_01[:, 0, 50:72, 54:76] = 0.94  # bright yellow-green Mie glare spot
+        tho_01[:, 1, 50:72, 54:76] = 0.96
+        tho_01[:, 2, 50:72, 54:76] = 0.68
+        tho_m11 = tho_01 * 2.0 - 1.0
+
+        # 1) Clean passive H&E (with RBCs): gi_glare_frac == 0.0 and 0.000000 glass grad
+        fake_clean = real_m11.clone().detach().requires_grad_(True)
+        loss_clean, logs_clean = crit(tho_m11, fake_clean, real_m11, m_tis, m_glass, m_tis, m_glass)
+        loss_clean.backward()
+        self.assertEqual(logs_clean["gi_glare_frac"], 0.0)
+        self.assertEqual(logs_clean["gi_vac_px"], 0.0)  # yellow-green Mie glare excluded from goblet mask!
+        self.assertEqual(float(fake_clean.grad[:, :, :, :32].abs().max().item()), 0.0)
+
+        # 2) Blown-out neon white [1,1,1] + yellow-green rim [0.85, 0.94, 0.50] inside tissue!
+        fake_glare_01 = real_01.clone()
+        fake_glare_01[:, :, 54:68, 58:72] = 1.00  # neon white core
+        fake_glare_01[:, 0, 50:54, 54:76] = 0.85  # yellow-green rim
+        fake_glare_01[:, 1, 50:54, 54:76] = 0.94
+        fake_glare_01[:, 2, 50:54, 54:76] = 0.50
+        fake_glare = (fake_glare_01 * 2.0 - 1.0).detach().requires_grad_(True)
+        with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+            loss_glare, logs_glare = crit(tho_m11, fake_glare, real_m11, m_tis, m_glass, m_tis, m_glass)
+        loss_glare.backward()
+        self.assertTrue(torch.isfinite(loss_glare).item())
+        self.assertGreater(float(loss_glare.item()), float(loss_clean.item()) + 0.05)
+        self.assertGreater(logs_glare["gi_glare_frac"], 0.02)
+        # Strictly 0.000000 gradient on empty glass!
+        self.assertEqual(float(fake_glare.grad[:, :, :, :32].abs().max().item()), 0.0)
+        # Positive gradient on white glare core -> descent pulls RGB DOWN; negative B grad on yellow rim -> pulls B UP!
+        self.assertGreater(float(fake_glare.grad[:, :, 56:66, 60:70].mean().item()), 0.0)
+        self.assertGreater(float(fake_glare.grad[:, 1, 50:54, 58:72].mean().item()), 0.0)
+        self.assertLess(float(fake_glare.grad[:, 2, 50:54, 58:72].mean().item()), 0.0)
 
 
 if __name__ == "__main__":
