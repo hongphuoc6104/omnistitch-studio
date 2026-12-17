@@ -400,6 +400,146 @@ class TestSuiteGateRunner(unittest.TestCase):
             self.assertEqual(set(tpl["tracks"].keys()), {"10X", "4X", "SR_25X", "LIVE_VIEW_STUDENT"})
             self.assertIn("cross_mag_continuity", tpl)
 
+    def test_adversarial_probes_bug_sgr_01_to_04(self) -> None:
+        im10 = _make_gi_mucosa_phantom(256, 256, mag="10X", seed=81)
+        im4 = _make_gi_mucosa_phantom(256, 256, mag="4X", seed=82)
+
+        # BUG-SGR-01: Vacuous-pass attack (no KID, no PRDC, no fp16_safe, no fps, no pred_4x, no CMCC) MUST FAIL CLOSED!
+        vacuous_cfg = {
+            "tracks": {
+                "10X": {"mode": "unpaired", "pred_images": [im10], "real_images": [im10]},
+                "4X": {"mode": "unpaired", "pred_images": [im4], "real_images": [im4]},
+                "SR_25X": {"mode": "paired", "pred_images": [im10], "real_images": [im10]},
+                "LIVE_VIEW_STUDENT": {"mode": "paired", "pred_images": [im10], "real_images": [im10]},
+            }
+        }
+        v_vac = run_clinical_suite_gate(vacuous_cfg)
+        self.assertEqual(v_vac["verdict"], VERDICT_REFINE)
+        self.assertFalse(v_vac["unlock_clinical_studio"])
+        self.assertEqual(v_vac["tracks_passed"], 0)
+        blocks = " | ".join(v_vac["blocking_reasons"])
+        self.assertIn("kid_phikon_v2", blocks)
+        self.assertIn("cp_prdc_manifold", blocks)
+        self.assertIn("squirrel_rsp_4x", blocks)
+        self.assertIn("fp16_safe", blocks)
+        self.assertIn("fps", blocks)
+        self.assertIn("CROSS_MAG_COLOR", blocks)
+
+        # Empty required_tracks MUST raise ValueError
+        with self.assertRaises(ValueError):
+            run_clinical_suite_gate(vacuous_cfg, required_tracks=[])
+
+        # BUG-SGR-02A/B: Patient-clustered paired ΔKID + baseline order alignment guard
+        rng = np.random.default_rng(101)
+        centers = rng.normal(size=(4, 16)) * 0.4
+        rf = np.vstack([centers[i] + rng.normal(scale=0.15, size=(10, 16)) for i in range(4)])
+        gf = np.vstack([centers[i] + rng.normal(scale=0.15, size=(10, 16)) for i in range(4)])
+        bf = np.vstack([centers[i] + 0.8 + rng.normal(scale=0.18, size=(10, 16)) for i in range(4)])
+        pids = sum([[f"P{i}"] * 10 for i in range(4)], [])
+        sids = [f"S_{k:03d}" for k in range(40)]
+        perm = rng.permutation(40)
+
+        # Permuted baseline patients without sample-ID re-indexing MUST raise ValueError
+        with self.assertRaises(ValueError):
+            evaluate_track_tournament_kid(
+                pred_feats=gf,
+                real_feats=rf,
+                baseline_feats=bf[perm],
+                pred_patients=pids,
+                real_patients=pids,
+                baseline_patients=[pids[int(i)] for i in perm],
+                n_boot=100,
+                seed=2026,
+            )
+
+        # Providing pred_sample_ids + baseline_sample_ids safely re-indexes bf[perm] to identical patient-cluster ΔKID!
+        res_unperm = evaluate_track_tournament_kid(
+            pred_feats=gf, real_feats=rf, baseline_feats=bf,
+            pred_patients=pids, real_patients=pids, baseline_patients=pids, n_boot=120, seed=2026,
+        )
+        res_reidx = evaluate_track_tournament_kid(
+            pred_feats=gf, real_feats=rf, baseline_feats=bf[perm],
+            pred_patients=pids, real_patients=pids,
+            pred_sample_ids=sids, baseline_sample_ids=[sids[int(i)] for i in perm],
+            n_boot=120, seed=2026,
+        )
+        self.assertEqual(res_unperm["phikon_v2"]["paired_delta_vs_baseline"]["ci_method"], "patient_cluster_lopo_paired_t_ci")
+        self.assertAlmostEqual(
+            res_unperm["phikon_v2"]["paired_delta_vs_baseline"]["delta"],
+            res_reidx["phikon_v2"]["paired_delta_vs_baseline"]["delta"],
+            places=6,
+        )
+        self.assertTrue(res_reidx["phikon_v2"]["paired_delta_vs_baseline"]["significant_better"])
+
+        # BUG-SGR-02C & BUG-SGR-03: Paired dir stem mismatch, symlink escape inside dir, and CLI containment
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            ws = base / "workspace"
+            outside = base / "outside"
+            ws.mkdir(); outside.mkdir()
+
+            secret_img = outside / "secret.png"
+            Image.fromarray(im10).save(secret_img)
+
+            # 2C: Mismatched stems in paired SR_25X dirs MUST raise ValueError even with max_images=2
+            pd_sr, rd_sr = ws / "sr_pred", ws / "sr_real"
+            pd_sr.mkdir(); rd_sr.mkdir()
+            for stem in ("tile_001", "tile_002"):
+                Image.fromarray(im10).save(pd_sr / f"{stem}.png")
+            for stem in ("tile_000_extra", "tile_001", "tile_002"):
+                Image.fromarray(im10).save(rd_sr / f"{stem}.png")
+            with self.assertRaises(ValueError):
+                run_clinical_suite_gate(
+                    {"tracks": {"SR_25X": {"mode": "paired", "pred_dir": "sr_pred", "real_dir": "sr_real"}}},
+                    base_dir=ws,
+                    workspace_root=ws,
+                    required_tracks=["SR_25X"],
+                    require_cross_mag=False,
+                    allow_partial_pillars=True,
+                    max_images=2,
+                )
+
+            # 3A: Symlink inside allowed pred_dir pointing outside workspace MUST raise ValueError
+            pd_sym, rd_sym = ws / "sym_pred", ws / "sym_real"
+            pd_sym.mkdir(); rd_sym.mkdir()
+            (pd_sym / "PAT_01.png").symlink_to(secret_img)
+            Image.fromarray(im10).save(rd_sym / "PAT_01.png")
+            with self.assertRaises(ValueError):
+                run_clinical_suite_gate(
+                    {"tracks": {"10X": {"mode": "unpaired", "pred_dir": "sym_pred", "real_dir": "sym_real"}}},
+                    base_dir=ws,
+                    workspace_root=ws,
+                    required_tracks=["10X"],
+                    require_cross_mag=False,
+                    allow_partial_pillars=True,
+                )
+
+            # 3B: CLI --manifest or --out-json outside --workspace-root MUST raise ValueError
+            ext_mf = outside / "ext_manifest.json"
+            ext_mf.write_text(json.dumps({"tracks": {}}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                suite_gate_main(["--manifest", str(ext_mf), "--workspace-root", str(ws)])
+            ok_mf = ws / "ok_manifest.json"
+            ok_mf.write_text(json.dumps({"tracks": {}}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                suite_gate_main(
+                    ["--manifest", str(ok_mf), "--out-json", str(outside / "leak.json"), "--workspace-root", str(ws)]
+                )
+
+        # BUG-SGR-04: 0%-glass dense stroma reports glass_de_4x=None (non-vacuous) + max_eval_side ROI cap works
+        dense_pink = np.full((180, 180, 3), [0.68, 0.42, 0.56], dtype=np.float32)
+        dense_4x = cv2.resize(dense_pink, (72, 72), interpolation=cv2.INTER_AREA)
+        cm_dense = evaluate_cross_mag_color_continuity(
+            calib_4x=dense_4x,
+            calib_10x=dense_pink,
+            max_samples=512,
+            lm_iters=5,
+            zoom_steps=4,
+            max_eval_side=120,
+        )
+        self.assertIsNone(cm_dense["metrics"]["cmcc_4x_to_10x_glass_de00"])
+        self.assertNotIn("cmcc_4x_to_10x_glass_de00", {c["metric"] for c in cm_dense["checks"]})
+
 
 if __name__ == "__main__":
     unittest.main()

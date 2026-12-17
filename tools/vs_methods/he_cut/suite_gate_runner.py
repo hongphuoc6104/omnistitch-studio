@@ -104,7 +104,11 @@ class CrossMagGateConfig:
 
 @dataclass(frozen=True)
 class SRGateExtraConfig:
-    """Additional SR physics invariants enforced alongside CLINICAL_GATE_PROFILES['SR_25X']."""
+    """Additional SR physics invariants enforced alongside CLINICAL_GATE_PROFILES['SR_25X'].
+
+    Note: ``min_squirrel_rsp_4x`` is strictly measured against the *same-capture*
+    ``pred_4x_*`` base image (``img_4x_champ``), never cross-capture ``ref_10x``.
+    """
 
     min_squirrel_rsp_4x: float = 0.85
     max_nuclear_frac_abs_err_sr: float = 0.12
@@ -159,6 +163,17 @@ def _load_feature_array(src: Union[np.ndarray, str, Path]) -> np.ndarray:
     return arr
 
 
+def _normalize_patient_token(raw: str) -> str:
+    """Normalize clinical filenames to anonymous patient IDs while preserving explicit short IDs."""
+    s = str(raw).strip()
+    inferred = infer_anonymous_patient_id(s)
+    if inferred != "cohort_default":
+        return inferred
+    if s and len(s) <= 32 and "/" not in s and "\\" not in s and "@" not in s:
+        return s
+    return inferred
+
+
 def _load_optional_string_list(
     src: Optional[Union[Sequence[Any], str, Path]],
     *,
@@ -191,7 +206,7 @@ def _load_optional_string_list(
         items = [str(x) for x in src]
 
     if anonymize_patient:
-        items = [infer_anonymous_patient_id(x) for x in items]
+        items = [_normalize_patient_token(x) for x in items]
     if expected_len is not None and len(items) != expected_len:
         raise ValueError(f"Metadata length mismatch: got {len(items)}, expected {expected_len}")
     return items
@@ -211,6 +226,25 @@ def _load_rgb_image_u8(src: Union[np.ndarray, str, Path]) -> np.ndarray:
         return np.asarray(im.convert("RGB"), dtype=np.uint8)
 
 
+def _list_contained_images(
+    directory: Path,
+    *,
+    workspace_root: Optional[Path] = None,
+) -> List[Path]:
+    """Enumerate valid image files in ``directory`` and verify zero symlink escape."""
+    if not directory.is_dir():
+        raise FileNotFoundError(f"Image directory not found: {directory}")
+    files = sorted(
+        p for p in directory.iterdir()
+        if p.is_file() and p.suffix.lower() in VALID_IMAGE_EXTS
+    )
+    if not files:
+        raise FileNotFoundError(f"No valid image files found under: {directory}")
+    if workspace_root is not None:
+        return [_resolve_contained_path(f, workspace_root=workspace_root) for f in files]
+    return files
+
+
 def _iter_image_source(
     *,
     images: Optional[Sequence[np.ndarray]] = None,
@@ -218,8 +252,9 @@ def _iter_image_source(
     npy_path: Optional[Union[str, Path]] = None,
     max_images: int = 0,
     seed: int = 2026,
+    workspace_root: Optional[Path] = None,
 ) -> Tuple[Iterable[np.ndarray], Optional[List[str]]]:
-    """Unified streaming iterator for in-memory sequences, image directories, or ``.npy`` banks."""
+    """Unified streaming iterator for in-memory sequences, contained image dirs, or ``.npy`` banks."""
     if images is not None:
         seq = list(images)
         if max_images > 0 and len(seq) > max_images:
@@ -227,9 +262,156 @@ def _iter_image_source(
             idxs = np.sort(rng.choice(len(seq), size=int(max_images), replace=False))
             seq = [seq[int(i)] for i in idxs]
         return iter(seq), None
-    d_p = Path(dir_path) if dir_path is not None else None
-    n_p = Path(npy_path) if npy_path is not None else None
-    return _load_image_stream(dir_path=d_p, npy_path=n_p, max_images=max_images, seed=seed)
+    if dir_path is not None:
+        d_p = _resolve_contained_path(dir_path, workspace_root=workspace_root)
+        files = _list_contained_images(d_p, workspace_root=workspace_root)
+        if max_images > 0 and len(files) > max_images:
+            rng = np.random.default_rng(int(seed))
+            idxs = np.sort(rng.choice(len(files), size=int(max_images), replace=False))
+            files = [files[int(i)] for i in idxs]
+        pat_ids = [infer_anonymous_patient_id(f.stem) for f in files]
+
+        def _gen_dir() -> Iterable[np.ndarray]:
+            for fp in files:
+                with Image.open(fp) as im:
+                    yield np.asarray(im.convert("RGB"), dtype=np.uint8)
+
+        return _gen_dir(), pat_ids
+    n_p = _resolve_contained_path(npy_path, workspace_root=workspace_root) if npy_path is not None else None
+    return _load_image_stream(dir_path=None, npy_path=n_p, max_images=max_images, seed=seed)
+
+
+def _iter_aligned_paired_sources(
+    *,
+    pred_images: Optional[Sequence[np.ndarray]] = None,
+    pred_dir: Optional[Path] = None,
+    pred_npy: Optional[Path] = None,
+    real_images: Optional[Sequence[np.ndarray]] = None,
+    real_dir: Optional[Path] = None,
+    real_npy: Optional[Path] = None,
+    extra_sources: Optional[Mapping[str, Tuple[Optional[Sequence[np.ndarray]], Optional[Path], Optional[Path]]]] = None,
+    max_images: int = 0,
+    seed: int = 2026,
+    workspace_root: Optional[Path] = None,
+) -> Tuple[Iterable[np.ndarray], Iterable[np.ndarray], Dict[str, Iterable[np.ndarray]], Optional[List[str]], Optional[List[str]]]:
+    """Strictly validate 1-to-1 sample alignment (exact stems for dirs, equal N for banks) before subsampling."""
+    extras = dict(extra_sources or {})
+    rng = np.random.default_rng(int(seed))
+
+    # Case 1: Both pred & real are directories -> enforce exact stem match BEFORE synchronized subsampling
+    if pred_dir is not None and real_dir is not None:
+        p_files = _list_contained_images(pred_dir, workspace_root=workspace_root)
+        r_files = _list_contained_images(real_dir, workspace_root=workspace_root)
+        p_stems = [f.stem for f in p_files]
+        r_stems = [f.stem for f in r_files]
+        if p_stems != r_stems:
+            raise ValueError(
+                f"Paired directory stem mismatch: pred_dir has {len(p_stems)} files vs "
+                f"real_dir {len(r_stems)} files (first diff: {p_stems[:3]} vs {r_stems[:3]})"
+            )
+        extra_file_lists: Dict[str, List[Path]] = {}
+        extra_other: Dict[str, Tuple[Optional[Sequence[np.ndarray]], Optional[Path], Optional[Path]]] = {}
+        for ek, (e_imgs, e_dir, e_npy) in extras.items():
+            if e_dir is not None:
+                ef = _list_contained_images(e_dir, workspace_root=workspace_root)
+                e_stems = [f.stem for f in ef]
+                if e_stems != p_stems:
+                    raise ValueError(
+                        f"Paired extra directory {ek!r} stem mismatch ({len(e_stems)} vs {len(p_stems)})"
+                    )
+                extra_file_lists[ek] = ef
+            elif e_imgs is not None or e_npy is not None:
+                extra_other[ek] = (e_imgs, None, e_npy)
+
+        n_total = len(p_files)
+        idxs = np.arange(n_total, dtype=np.int64)
+        if max_images > 0 and n_total > max_images:
+            idxs = np.sort(rng.choice(n_total, size=int(max_images), replace=False))
+        p_sel = [p_files[int(i)] for i in idxs]
+        r_sel = [r_files[int(i)] for i in idxs]
+        pids = [infer_anonymous_patient_id(f.stem) for f in p_sel]
+
+        def _gen_files(flist: List[Path]) -> Iterable[np.ndarray]:
+            for fp in flist:
+                with Image.open(fp) as im:
+                    yield np.asarray(im.convert("RGB"), dtype=np.uint8)
+
+        extra_iters: Dict[str, Iterable[np.ndarray]] = {}
+        for ek, ef in extra_file_lists.items():
+            extra_iters[ek] = _gen_files([ef[int(i)] for i in idxs])
+        for ek, (e_imgs, _, e_npy) in extra_other.items():
+            if e_imgs is not None:
+                if len(e_imgs) != n_total:
+                    raise ValueError(f"Paired extra {ek!r} count {len(e_imgs)} != pred count {n_total}")
+                extra_iters[ek] = iter([e_imgs[int(i)] for i in idxs])
+            elif e_npy is not None:
+                arr_e = np.load(str(e_npy), mmap_mode="r")
+                if int(arr_e.shape[0]) != n_total:
+                    raise ValueError(f"Paired extra {ek!r} count {arr_e.shape[0]} != pred count {n_total}")
+
+                def _gen_arr(a: np.ndarray, sel_idx: np.ndarray) -> Iterable[np.ndarray]:
+                    for i in sel_idx:
+                        yield np.array(a[int(i)], copy=True)
+
+                extra_iters[ek] = _gen_arr(arr_e, idxs)
+
+        return _gen_files(p_sel), _gen_files(r_sel), extra_iters, pids, list(pids)
+
+    # Case 2: .npy banks / in-memory sequences (or mixed) -> check equal total length before synchronized subset
+    def _len_and_loader(
+        imgs: Optional[Sequence[np.ndarray]],
+        d_p: Optional[Path],
+        n_p: Optional[Path],
+    ) -> Tuple[int, Any, Optional[List[str]]]:
+        if imgs is not None:
+            seq = list(imgs)
+            return len(seq), ("seq", seq), None
+        if d_p is not None:
+            fl = _list_contained_images(d_p, workspace_root=workspace_root)
+            return len(fl), ("files", fl), [infer_anonymous_patient_id(f.stem) for f in fl]
+        if n_p is not None:
+            arr = np.load(str(n_p), mmap_mode="r")
+            if arr.ndim != 4 or arr.shape[-1] != 3:
+                raise ValueError(f"Expected (N, H, W, 3) .npy bank, got shape {arr.shape}")
+            pids_side = _auto_infer_sidecar_patients(n_p, int(arr.shape[0]))
+            return int(arr.shape[0]), ("npy", arr), pids_side
+        raise ValueError("Specify one of images, dir_path, or npy_path")
+
+    n_p, src_p, pids_p_all = _len_and_loader(pred_images, pred_dir, pred_npy)
+    n_r, src_r, pids_r_all = _len_and_loader(real_images, real_dir, real_npy)
+    if n_p != n_r:
+        raise ValueError(f"Paired sample count mismatch: pred={n_p} vs real={n_r}")
+
+    extra_loaded: Dict[str, Any] = {}
+    for ek, (e_imgs, e_dir, e_npy) in extras.items():
+        if e_imgs is None and e_dir is None and e_npy is None:
+            continue
+        n_e, src_e, _ = _len_and_loader(e_imgs, e_dir, e_npy)
+        if n_e != n_p:
+            raise ValueError(f"Paired extra {ek!r} count {n_e} != pred count {n_p}")
+        extra_loaded[ek] = src_e
+
+    idxs = np.arange(n_p, dtype=np.int64)
+    if max_images > 0 and n_p > max_images:
+        idxs = np.sort(rng.choice(n_p, size=int(max_images), replace=False))
+
+    def _emit(src_tuple: Any, sel_idx: np.ndarray) -> Iterable[np.ndarray]:
+        kind, payload = src_tuple
+        if kind == "seq":
+            for i in sel_idx:
+                yield payload[int(i)]
+        elif kind == "files":
+            for i in sel_idx:
+                with Image.open(payload[int(i)]) as im:
+                    yield np.asarray(im.convert("RGB"), dtype=np.uint8)
+        else:
+            for i in sel_idx:
+                yield np.array(payload[int(i)], copy=True)
+
+    pids_p_sel = [pids_p_all[int(i)] for i in idxs] if pids_p_all is not None else None
+    pids_r_sel = [pids_r_all[int(i)] for i in idxs] if pids_r_all is not None else None
+    extra_iters = {ek: _emit(esrc, idxs) for ek, esrc in extra_loaded.items()}
+    return _emit(src_p, idxs), _emit(src_r, idxs), extra_iters, pids_p_sel, pids_r_sel
 
 
 def _auto_infer_sidecar_patients(
@@ -263,6 +445,167 @@ def _finite_median(vals: Sequence[float]) -> Optional[float]:
 # =============================================================================
 # 3. Pillar A: Tournament Patient-Clustered KID & Paired Head-to-Head Delta
 # =============================================================================
+def _student_t_crit_975(df: int) -> float:
+    """Two-sided 95% Student-t critical value (alpha=0.05) without scipy dependency."""
+    table = {
+        1: 12.7062, 2: 4.3027, 3: 3.1824, 4: 2.7764, 5: 2.5706,
+        6: 2.4469, 7: 2.3646, 8: 2.3060, 9: 2.2622, 10: 2.2281,
+        12: 2.1788, 15: 2.1314, 20: 2.0860, 30: 2.0423,
+    }
+    if df <= 1:
+        return table[1]
+    if df in table:
+        return table[df]
+    if df < 30:
+        keys = sorted(table.keys())
+        lo = max(k for k in keys if k < df)
+        hi = min(k for k in keys if k > df)
+        frac = float(df - lo) / float(hi - lo)
+        return float(table[lo] + frac * (table[hi] - table[lo]))
+    return float(1.95996 + 2.372 / float(df) + 2.82 / float(df * df))
+
+
+def _align_baseline_features(
+    fb: np.ndarray,
+    fp_len: int,
+    *,
+    pred_sample_ids: Optional[Sequence[str]] = None,
+    base_sample_ids: Optional[Sequence[str]] = None,
+    pred_patients: Optional[Sequence[str]] = None,
+    base_patients: Optional[Sequence[str]] = None,
+) -> np.ndarray:
+    """Verify (and if sample IDs are supplied, align) baseline row order against candidate features."""
+    if fb.shape[0] != fp_len:
+        raise ValueError(f"baseline_feats row count {fb.shape[0]} != pred_feats row count {fp_len}")
+
+    if pred_sample_ids is not None or base_sample_ids is not None:
+        if pred_sample_ids is None or base_sample_ids is None:
+            raise ValueError("Provide both pred_sample_ids and baseline_sample_ids when aligning by sample ID")
+        p_ids = [str(x) for x in pred_sample_ids]
+        b_ids = [str(x) for x in base_sample_ids]
+        if len(p_ids) != fp_len or len(b_ids) != fp_len:
+            raise ValueError("Sample ID lists must match feature row counts")
+        if len(set(p_ids)) != fp_len or len(set(b_ids)) != fp_len:
+            raise ValueError("Sample IDs for paired ΔKID must be unique")
+        b_map = {sid: idx for idx, sid in enumerate(b_ids)}
+        if set(p_ids) != set(b_map.keys()):
+            raise ValueError("baseline_sample_ids and pred_sample_ids do not contain identical sample sets")
+        order = [b_map[sid] for sid in p_ids]
+        return np.asarray(fb[order], dtype=np.float64)
+
+    if pred_patients is not None and base_patients is not None:
+        p_p = [str(x) for x in pred_patients]
+        b_p = [str(x) for x in base_patients]
+        if len(p_p) != fp_len or len(b_p) != fp_len:
+            raise ValueError("Patient ID lists must match feature row counts")
+        if p_p != b_p:
+            raise ValueError(
+                "baseline_patients order does not match pred_patients order for paired ΔKID; "
+                "supply matching order or pred_sample_ids/baseline_sample_ids to re-index safely."
+            )
+    return fb
+
+
+def _patient_cluster_paired_kid_delta_ci(
+    fp: np.ndarray,
+    fb: np.ndarray,
+    fr: np.ndarray,
+    pids_p: Sequence[str],
+    pids_r: Sequence[str],
+    *,
+    n_boot: int = 1000,
+    seed: int = 2026,
+    paired_domains: bool = False,
+) -> Dict[str, Any]:
+    """Patient-clustered LOPO Jackknife + shared-patient bootstrap CI on ΔKID = KID(cand,real) - KID(base,real)."""
+    d = float(fp.shape[1])
+    p_p = np.asarray(pids_p)
+    p_r = np.asarray(pids_r)
+    u_p = np.unique(p_p)
+    u_r = np.unique(p_r)
+    c_p, c_r = len(u_p), len(u_r)
+    if c_p < 2 or c_r < 2:
+        raise ValueError(f"Need >= 2 distinct patients per domain for cluster ΔKID, got ({c_p}, {c_r})")
+
+    idx_p = [np.flatnonzero(p_p == u) for u in u_p]
+    idx_r = [np.flatnonzero(p_r == u) for u in u_r]
+
+    kcc = (fp @ fp.T / d + 1.0) ** 3
+    kbb = (fb @ fb.T / d + 1.0) ** 3
+    kcr = (fp @ fr.T / d + 1.0) ** 3
+    kbr = (fb @ fr.T / d + 1.0) ** 3
+
+    bcc = np.array([[kcc[np.ix_(a, b)].mean() for b in idx_p] for a in idx_p], dtype=np.float64)
+    bbb = np.array([[kbb[np.ix_(a, b)].mean() for b in idx_p] for a in idx_p], dtype=np.float64)
+    bcr = np.array([[kcr[np.ix_(a, b)].mean() for b in idx_r] for a in idx_p], dtype=np.float64)
+    bbr = np.array([[kbr[np.ix_(a, b)].mean() for b in idx_r] for a in idx_p], dtype=np.float64)
+
+    def _delta_eval(ca: np.ndarray, cb: np.ndarray) -> Optional[float]:
+        ma = ca[:, None] != ca[None, :]
+        if not bool(ma.any()):
+            return None
+        d_xx = float(bcc[np.ix_(ca, ca)][ma].mean() - bbb[np.ix_(ca, ca)][ma].mean())
+        if paired_domains and c_p == c_r:
+            mab = ca[:, None] != cb[None, :]
+            if not bool(mab.any()):
+                return None
+            d_xy = float(bcr[np.ix_(ca, cb)][mab].mean() - bbr[np.ix_(ca, cb)][mab].mean())
+        else:
+            d_xy = float(bcr[np.ix_(ca, cb)].mean() - bbr[np.ix_(ca, cb)].mean())
+        return float(d_xx - 2.0 * d_xy)
+
+    full_a, full_b = np.arange(c_p), np.arange(c_r)
+    pt_val = _delta_eval(full_a, full_b)
+    pt = float(pt_val) if pt_val is not None else float("nan")
+
+    if paired_domains and c_p == c_r:
+        j_vals = [v for drop in range(c_p) if (v := _delta_eval(np.delete(full_a, drop), np.delete(full_a, drop))) is not None]
+        c_eff = c_p
+        se_jack = (
+            math.sqrt((c_eff - 1.0) / float(c_eff) * float(np.sum((np.asarray(j_vals) - np.mean(j_vals)) ** 2)))
+            if len(j_vals) >= 2
+            else 0.0
+        )
+    else:
+        j1 = [v for d1 in range(c_p) if (v := _delta_eval(np.delete(full_a, d1), full_b)) is not None]
+        j2 = [v for d2 in range(c_r) if (v := _delta_eval(full_a, np.delete(full_b, d2))) is not None]
+        v1 = (c_p - 1.0) / float(c_p) * float(np.sum((np.asarray(j1) - np.mean(j1)) ** 2)) if len(j1) >= 2 else 0.0
+        v2 = (c_r - 1.0) / float(c_r) * float(np.sum((np.asarray(j2) - np.mean(j2)) ** 2)) if len(j2) >= 2 else 0.0
+        se_jack = math.sqrt(max(0.0, v1 + v2))
+        c_eff = min(c_p, c_r)
+
+    rng = np.random.default_rng(int(seed))
+    boots: List[float] = []
+    for _ in range(int(n_boot)):
+        if paired_domains and c_p == c_r:
+            ca = rng.integers(0, c_p, size=c_p)
+            cb = ca
+        else:
+            ca = rng.integers(0, c_p, size=c_p)
+            cb = rng.integers(0, c_r, size=c_r)
+        v = _delta_eval(ca, cb)
+        if v is not None:
+            boots.append(v)
+    arr = np.asarray(boots, dtype=np.float64) if boots else np.asarray([pt], dtype=np.float64)
+    se_boot = float(arr.std(ddof=1)) * math.sqrt(c_eff / float(max(1, c_eff - 1))) if len(arr) > 1 else 0.0
+    se_use = max(se_jack, se_boot)
+    t_crit = _student_t_crit_975(max(1, c_eff - 1))
+    ci_lo = float(pt - t_crit * se_use)
+    ci_hi = float(pt + t_crit * se_use)
+    return {
+        "ci_method": "patient_cluster_lopo_paired_t_ci",
+        "delta": round(pt, 6),
+        "std": round(se_use, 6),
+        "se_jack": round(se_jack, 6),
+        "se_boot": round(se_boot, 6),
+        "ci_low": round(ci_lo, 6),
+        "ci_high": round(ci_hi, 6),
+        "c_eff": int(c_eff),
+        "df": int(max(1, c_eff - 1)),
+        "significant_better": bool(ci_hi < 0.0),
+    }
+
+
 def evaluate_track_tournament_kid(
     *,
     pred_feats: Optional[Union[np.ndarray, str, Path]] = None,
@@ -270,6 +613,9 @@ def evaluate_track_tournament_kid(
     baseline_feats: Optional[Union[np.ndarray, str, Path]] = None,
     pred_patients: Optional[Union[Sequence[Any], str, Path]] = None,
     real_patients: Optional[Union[Sequence[Any], str, Path]] = None,
+    baseline_patients: Optional[Union[Sequence[Any], str, Path]] = None,
+    pred_sample_ids: Optional[Union[Sequence[Any], str, Path]] = None,
+    baseline_sample_ids: Optional[Union[Sequence[Any], str, Path]] = None,
     extra_backbones: Optional[Mapping[str, Mapping[str, Any]]] = None,
     tournament_json: Optional[Union[str, Path]] = None,
     tournament_candidate: Optional[str] = None,
@@ -302,6 +648,9 @@ def evaluate_track_tournament_kid(
         f_base_src: Optional[Union[np.ndarray, str, Path]],
         p_pred_src: Optional[Union[Sequence[Any], str, Path]],
         p_real_src: Optional[Union[Sequence[Any], str, Path]],
+        p_base_src: Optional[Union[Sequence[Any], str, Path]] = None,
+        sid_pred_src: Optional[Union[Sequence[Any], str, Path]] = None,
+        sid_base_src: Optional[Union[Sequence[Any], str, Path]] = None,
     ) -> Dict[str, Any]:
         import torch
         from .tournament import kid_bootstrap_ci, paired_kid_delta_ci, patient_cluster_kid_ci
@@ -372,24 +721,60 @@ def evaluate_track_tournament_kid(
             res["df"] = int(kid_ci["df"])
 
         if f_base_src is not None:
-            fb = _load_feature_array(f_base_src)
-            if fb.shape != fp.shape:
+            fb_raw = _load_feature_array(f_base_src)
+            if fb_raw.shape != fp.shape:
                 raise ValueError(
-                    f"baseline_feats shape {fb.shape} must match pred_feats shape {fp.shape} for paired ΔKID"
+                    f"baseline_feats shape {fb_raw.shape} must match pred_feats shape {fp.shape} for paired ΔKID"
                 )
-            tb = torch.from_numpy(fb)
-            delta = paired_kid_delta_ci(tp, tb, tr, n_boot=int(n_boot), seed=int(seed))
-            res["paired_delta_vs_baseline"] = {
-                "delta": round(float(delta["delta"]), 6),
-                "std": round(float(delta.get("std", 0.0)), 6),
-                "ci_low": round(float(delta["ci_low"]), 6),
-                "ci_high": round(float(delta["ci_high"]), 6),
-                "significant_better": bool(delta["significant_better"]),
-            }
+            pids_b = _load_optional_string_list(p_base_src, expected_len=fb_raw.shape[0], anonymize_patient=True)
+            if pids_b is None and not isinstance(f_base_src, np.ndarray):
+                pids_b = _auto_infer_sidecar_patients(f_base_src, fb_raw.shape[0])
+            sids_p = _load_optional_string_list(sid_pred_src, expected_len=fp.shape[0], anonymize_patient=False)
+            sids_b = _load_optional_string_list(sid_base_src, expected_len=fb_raw.shape[0], anonymize_patient=False)
+            fb = _align_baseline_features(
+                fb_raw,
+                fp.shape[0],
+                pred_sample_ids=sids_p,
+                base_sample_ids=sids_b,
+                pred_patients=pids_p,
+                base_patients=pids_b,
+            )
+            if use_cluster:
+                assert pids_p is not None and pids_r is not None
+                res["paired_delta_vs_baseline"] = _patient_cluster_paired_kid_delta_ci(
+                    fp,
+                    fb,
+                    fr,
+                    pids_p,
+                    pids_r,
+                    n_boot=int(n_boot),
+                    seed=int(seed),
+                    paired_domains=bool(paired_domains),
+                )
+            else:
+                tb = torch.from_numpy(fb)
+                delta = paired_kid_delta_ci(tp, tb, tr, n_boot=int(n_boot), seed=int(seed))
+                res["paired_delta_vs_baseline"] = {
+                    "ci_method": "patch_paired_bootstrap_ci",
+                    "delta": round(float(delta["delta"]), 6),
+                    "std": round(float(delta.get("std", 0.0)), 6),
+                    "ci_low": round(float(delta["ci_low"]), 6),
+                    "ci_high": round(float(delta["ci_high"]), 6),
+                    "significant_better": bool(delta["significant_better"]),
+                }
         return res
 
     if pred_feats is not None and real_feats is not None:
-        primary_res = _run_one_backbone(pred_feats, real_feats, baseline_feats, pred_patients, real_patients)
+        primary_res = _run_one_backbone(
+            pred_feats,
+            real_feats,
+            baseline_feats,
+            pred_patients,
+            real_patients,
+            p_base_src=baseline_patients,
+            sid_pred_src=pred_sample_ids,
+            sid_base_src=baseline_sample_ids,
+        )
         out["source"] = "features_computed"
         out["phikon_v2"] = primary_res
         out["external_metrics_patch"]["kid_phikon_v2"] = primary_res["kid"]
@@ -404,6 +789,9 @@ def evaluate_track_tournament_kid(
                     bb_cfg.get("baseline_feats"),
                     bb_cfg.get("pred_patients", pred_patients),
                     bb_cfg.get("real_patients", real_patients),
+                    p_base_src=bb_cfg.get("baseline_patients", baseline_patients),
+                    sid_pred_src=bb_cfg.get("pred_sample_ids", pred_sample_ids),
+                    sid_base_src=bb_cfg.get("baseline_sample_ids", baseline_sample_ids),
                 )
                 extras[str(bb_name)] = bb_res
                 out["external_metrics_patch"][f"kid_{str(bb_name).lower()}"] = bb_res["kid"]
@@ -531,6 +919,7 @@ def evaluate_cross_mag_color_continuity(
     max_samples: int = 2048,
     lm_iters: int = 20,
     zoom_steps: int = 11,
+    max_eval_side: int = 2048,
     seed: int = 2026,
     gate_cfg: Optional[CrossMagGateConfig] = None,
 ) -> Dict[str, Any]:
@@ -545,14 +934,57 @@ def evaluate_cross_mag_color_continuity(
             f = f / 255.0
         return np.clip(f, 0.0, 1.0)
 
-    c4 = _as_f01(calib_4x)
-    c10 = _as_f01(calib_10x)
-    csr = _as_f01(calib_sr) if calib_sr is not None else None
+    def _bound_roi_triplet(
+        im4: np.ndarray,
+        im10: np.ndarray,
+        imsr: Optional[np.ndarray],
+        cap: int,
+    ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
+        """Prevent gigapixel OOM by proportionally center-cropping inputs larger than ``cap``."""
+        h10, w10 = int(im10.shape[0]), int(im10.shape[1])
+        if cap <= 0 or max(h10, w10) <= cap:
+            return im4, im10, imsr
+        ch10 = min(h10, cap)
+        cw10 = min(w10, cap)
+        y0_10 = (h10 - ch10) // 2
+        x0_10 = (w10 - cw10) // 2
+        im10_c = im10[y0_10 : y0_10 + ch10, x0_10 : x0_10 + cw10]
+        imsr_c = None
+        if imsr is not None:
+            hs, ws = int(imsr.shape[0]), int(imsr.shape[1])
+            if (hs, ws) == (h10, w10):
+                imsr_c = imsr[y0_10 : y0_10 + ch10, x0_10 : x0_10 + cw10]
+            else:
+                chs = max(16, int(round(hs * (ch10 / float(h10)))))
+                cws = max(16, int(round(ws * (cw10 / float(w10)))))
+                ys = (hs - chs) // 2
+                xs = (ws - cws) // 2
+                imsr_c = imsr[ys : ys + chs, xs : xs + cws]
+        h4, w4 = int(im4.shape[0]), int(im4.shape[1])
+        ch4 = max(16, int(round(h4 * (ch10 / float(h10)))))
+        cw4 = max(16, int(round(w4 * (cw10 / float(w10)))))
+        y0_4 = (h4 - ch4) // 2
+        x0_4 = (w4 - cw4) // 2
+        im4_c = im4[y0_4 : y0_4 + ch4, x0_4 : x0_4 + cw4]
+        return im4_c, im10_c, imsr_c
 
-    e4 = _as_f01(eval_4x) if eval_4x is not None else c4
-    e10 = _as_f01(eval_10x) if eval_10x is not None else c10
-    esr = _as_f01(eval_sr) if eval_sr is not None else csr
-    zero_shot = (eval_4x is not None) or (eval_10x is not None)
+    c4, c10, csr = _bound_roi_triplet(
+        _as_f01(calib_4x),
+        _as_f01(calib_10x),
+        _as_f01(calib_sr) if calib_sr is not None else None,
+        int(max_eval_side),
+    )
+    if eval_4x is not None or eval_10x is not None or eval_sr is not None:
+        e4, e10, esr = _bound_roi_triplet(
+            _as_f01(eval_4x) if eval_4x is not None else c4,
+            _as_f01(eval_10x) if eval_10x is not None else c10,
+            _as_f01(eval_sr) if eval_sr is not None else csr,
+            int(max_eval_side),
+        )
+        zero_shot = True
+    else:
+        e4, e10, esr = c4, c10, csr
+        zero_shot = False
 
     # 1. Fit or load W_delta_4x & optional W_delta_sr
     fit_diag_4x: Optional[Dict[str, Any]] = None
@@ -624,10 +1056,12 @@ def evaluate_cross_mag_color_continuity(
     mean_de_4x = float(np.mean(de_4x_map))
     p95_de_4x = float(np.percentile(de_4x_map, 95.0))
 
-    # Measure glass compartment ΔE00 near clinical porcelain white reference
+    # Measure glass compartment ΔE00 near clinical porcelain white reference (None on 0%-glass dense crops)
     disp_ref = np.asarray(I0_CLINICAL_PORCELAIN_SRGB, dtype=np.float32)
     glass_sel = np.max(np.abs(clin_10x_pb[sl] - disp_ref[None, None, :]), axis=-1) < 0.06
-    glass_de_4x = float(np.mean(de_4x_map[glass_sel])) if int(glass_sel.sum()) >= 16 else 0.0
+    glass_de_4x: Optional[float] = (
+        float(np.mean(de_4x_map[glass_sel])) if int(glass_sel.sum()) >= 16 else None
+    )
 
     # 3. Optional 2.5x SR -> 10X full-band CIEDE2000
     mean_de_sr: Optional[float] = None
@@ -662,9 +1096,9 @@ def evaluate_cross_mag_color_continuity(
         mean_de_sr = float(np.mean(de_sr_map))
         p95_de_sr = float(np.percentile(de_sr_map, 95.0))
 
-    # 4. Continuous ln(z) zoom cross-fade sweep (z in [1.0, 2.5])
+    # 4. Continuous ln(z) zoom cross-fade sweep (uniform in ln(z) over [1.0, 2.5])
     n_z = max(3, int(zoom_steps))
-    z_grid = np.linspace(1.0, 2.5, n_z, dtype=np.float64)
+    z_grid = np.geomspace(1.0, 2.5, n_z, dtype=np.float64)
     prev_frame: Optional[np.ndarray] = None
     step_means: List[float] = []
     for z_val in z_grid:
@@ -717,12 +1151,13 @@ def evaluate_cross_mag_color_continuity(
         cfg.max_4x_to_10x_mean_de00,
         "Recalibrate CMCC-v3 4X->10X 18-D Duysens-Jensen matrix (check Köhler flat-field & 4X Eosin balance).",
     )
-    _add_le(
-        "cmcc_4x_to_10x_glass_de00",
-        glass_de_4x,
-        cfg.max_4x_to_10x_glass_de00,
-        "Verify zero-intercept glass invariance and 2D Köhler vignetting estimation on 4X frames.",
-    )
+    if glass_de_4x is not None:
+        _add_le(
+            "cmcc_4x_to_10x_glass_de00",
+            glass_de_4x,
+            cfg.max_4x_to_10x_glass_de00,
+            "Verify zero-intercept glass invariance and 2D Köhler vignetting estimation on 4X frames.",
+        )
     if mean_de_sr is not None and p95_de_sr is not None:
         _add_le(
             "cmcc_sr_to_10x_mean_de00",
@@ -756,7 +1191,7 @@ def evaluate_cross_mag_color_continuity(
         "raw_4x_to_10x_mean_de00": round(raw_4x_de00, 5),
         "cmcc_4x_to_10x_mean_de00": round(mean_de_4x, 5),
         "cmcc_4x_to_10x_p95_de00": round(p95_de_4x, 5),
-        "cmcc_4x_to_10x_glass_de00": round(glass_de_4x, 5),
+        "cmcc_4x_to_10x_glass_de00": round(glass_de_4x, 5) if glass_de_4x is not None else None,
         "cmcc_zoom_max_step_de00": round(max_zoom_step, 5),
         "cmcc_zoom_mean_step_de00": round(mean_zoom_step, 5),
         "cmcc_zoom_steps": int(n_z),
@@ -794,6 +1229,7 @@ def evaluate_single_track(
     default_max_images: int = 0,
     default_n_boot: int = 1000,
     seed: int = 2026,
+    allow_partial_pillars: bool = False,
     sr_extra_cfg: Optional[SRGateExtraConfig] = None,
     live_extra_cfg: Optional[LiveViewExtraConfig] = None,
 ) -> Dict[str, Any]:
@@ -823,105 +1259,15 @@ def evaluate_single_track(
     prdc_k = int(spec.get("prdc_k", 5))
     ext_metrics: Dict[str, Any] = dict(spec.get("external_metrics", {}) or {})
 
-    # --- Pillar A: Tournament Patient-Clustered KID & Paired ΔKID ---
-    extra_bb_resolved: Optional[Dict[str, Dict[str, Any]]] = None
-    if isinstance(spec.get("extra_feature_backbones"), Mapping):
-        extra_bb_resolved = {}
-        for bb_name, bb_spec in spec["extra_feature_backbones"].items():
-            bb_d = dict(bb_spec)
-            for k in ("pred_feats", "real_feats", "baseline_feats", "pred_patients", "real_patients"):
-                if k in bb_d and bb_d[k] is not None and isinstance(bb_d[k], (str, Path)):
-                    bb_d[k] = _resolve_contained_path(bb_d[k], base_dir=base_dir, workspace_root=workspace_root)
-            extra_bb_resolved[str(bb_name)] = bb_d
-
-    t_kid = evaluate_track_tournament_kid(
-        pred_feats=_p_or_arr("pred_feats"),
-        real_feats=_p_or_arr("real_feats"),
-        baseline_feats=_p_or_arr("baseline_feats"),
-        pred_patients=(
-            _p("pred_patients")
-            if isinstance(spec.get("pred_patients"), (str, Path))
-            else spec.get("pred_patients")
-        ),
-        real_patients=(
-            _p("real_patients")
-            if isinstance(spec.get("real_patients"), (str, Path))
-            else spec.get("real_patients")
-        ),
-        extra_backbones=extra_bb_resolved,
-        tournament_json=_p("tournament_json"),
-        tournament_candidate=spec.get("tournament_candidate"),
-        paired_domains=bool(spec.get("paired_domains", mode == "paired")),
-        n_boot=n_boot,
-        seed=seed,
-    )
-    ext_metrics.update(t_kid.get("external_metrics_patch", {}))
-
-    # --- Pillar B: Cross-NA 2.5x SR Cross-FRC, SQUIRREL & Morphometry Parity ---
-    run_sr = bool(spec.get("run_sr_metrics", prof.name == "SR_25X"))
-    sr_report: Optional[Dict[str, Any]] = None
-    if run_sr:
-        p_sr_iter, _ = _iter_image_source(
-            images=spec.get("pred_images"),
-            dir_path=_p("pred_dir"),
-            npy_path=_p("pred_npy"),
-            max_images=max_images,
-            seed=seed,
-        )
-        r_sr_iter, _ = _iter_image_source(
-            images=spec.get("real_images"),
-            dir_path=_p("real_dir"),
-            npy_path=_p("real_npy"),
-            max_images=max_images,
-            seed=seed,
-        )
-        c4_sr_iter = None
-        if spec.get("pred_4x_images") is not None or _p("pred_4x_dir") is not None or _p("pred_4x_npy") is not None:
-            c4_sr_iter, _ = _iter_image_source(
-                images=spec.get("pred_4x_images"),
-                dir_path=_p("pred_4x_dir"),
-                npy_path=_p("pred_4x_npy"),
-                max_images=max_images,
-                seed=seed,
-            )
-        sr_report = evaluate_track_sr_metrics(
-            p_sr_iter,
-            r_sr_iter,
-            pred_4x_images=c4_sr_iter,
-            pixel_size_um=float(spec.get("pixel_size_um", 0.85)),
-            sigma_10x=float(spec.get("sigma_10x", 1.10)),
-            scale=float(spec.get("scale", 2.5)),
-        )
-        ext_metrics.update(sr_report.get("external_metrics_patch", {}))
-
-    # --- Pillar C: Downstream Parity + Unpaired PRDC/Auth + UOT + Betti-1 + HC-04 RBC ---
-    p_iter, p_pids_auto = _iter_image_source(
-        images=spec.get("pred_images"),
-        dir_path=_p("pred_dir"),
-        npy_path=_p("pred_npy"),
-        max_images=max_images,
-        seed=seed,
-    )
-    r_iter, r_pids_auto = _iter_image_source(
-        images=spec.get("real_images"),
-        dir_path=_p("real_dir"),
-        npy_path=_p("real_npy"),
-        max_images=max_images,
-        seed=seed,
-    )
-    tho_iter = None
-    if spec.get("pred_tho_images") is not None or _p("pred_tho_dir") is not None or _p("pred_tho_npy") is not None:
-        tho_iter, _ = _iter_image_source(
-            images=spec.get("pred_tho_images"),
-            dir_path=_p("pred_tho_dir"),
-            npy_path=_p("pred_tho_npy"),
-            max_images=max_images,
-            seed=seed,
-        )
-
-    p_feats_arr = _load_feature_array(_p_or_arr("pred_feats")) if _p_or_arr("pred_feats") is not None else None
-    r_feats_arr = _load_feature_array(_p_or_arr("real_feats")) if _p_or_arr("real_feats") is not None else None
-    t_feats_arr = _load_feature_array(_p_or_arr("train_feats")) if _p_or_arr("train_feats") is not None else None
+    # Load feature matrices ONCE and share across Pillar A (KID/ΔKID) & Pillar C (PRDC/Auth/UOT)
+    p_feats_src = _p_or_arr("pred_feats")
+    r_feats_src = _p_or_arr("real_feats")
+    b_feats_src = _p_or_arr("baseline_feats")
+    t_feats_src = _p_or_arr("train_feats")
+    p_feats_arr = _load_feature_array(p_feats_src) if p_feats_src is not None else None
+    r_feats_arr = _load_feature_array(r_feats_src) if r_feats_src is not None else None
+    b_feats_arr = _load_feature_array(b_feats_src) if b_feats_src is not None else None
+    t_feats_arr = _load_feature_array(t_feats_src) if t_feats_src is not None else None
 
     feat_p_pids = _load_optional_string_list(
         _p("pred_patients") if isinstance(spec.get("pred_patients"), (str, Path)) else spec.get("pred_patients"),
@@ -935,6 +1281,12 @@ def evaluate_single_track(
     )
     if feat_r_pids is None and r_feats_arr is not None:
         feat_r_pids = _auto_infer_sidecar_patients(_p("real_feats"), r_feats_arr.shape[0])
+    feat_b_pids = _load_optional_string_list(
+        _p("baseline_patients") if isinstance(spec.get("baseline_patients"), (str, Path)) else spec.get("baseline_patients"),
+        anonymize_patient=True,
+    )
+    if feat_b_pids is None and b_feats_arr is not None:
+        feat_b_pids = _auto_infer_sidecar_patients(_p("baseline_feats"), b_feats_arr.shape[0])
     t_pids = _load_optional_string_list(
         _p("train_patients") if isinstance(spec.get("train_patients"), (str, Path)) else spec.get("train_patients"),
         anonymize_patient=True,
@@ -943,6 +1295,139 @@ def evaluate_single_track(
         _p("real_strata") if isinstance(spec.get("real_strata"), (str, Path)) else spec.get("real_strata"),
         anonymize_patient=False,
     )
+    p_sids = _load_optional_string_list(
+        _p("pred_sample_ids") if isinstance(spec.get("pred_sample_ids"), (str, Path)) else spec.get("pred_sample_ids"),
+        anonymize_patient=False,
+    )
+    b_sids = _load_optional_string_list(
+        _p("baseline_sample_ids") if isinstance(spec.get("baseline_sample_ids"), (str, Path)) else spec.get("baseline_sample_ids"),
+        anonymize_patient=False,
+    )
+
+    # --- Pillar A: Tournament Patient-Clustered KID & Paired ΔKID ---
+    extra_bb_resolved: Optional[Dict[str, Dict[str, Any]]] = None
+    if isinstance(spec.get("extra_feature_backbones"), Mapping):
+        extra_bb_resolved = {}
+        for bb_name, bb_spec in spec["extra_feature_backbones"].items():
+            bb_d = dict(bb_spec)
+            for k in (
+                "pred_feats",
+                "real_feats",
+                "baseline_feats",
+                "pred_patients",
+                "real_patients",
+                "baseline_patients",
+                "pred_sample_ids",
+                "baseline_sample_ids",
+            ):
+                if k in bb_d and bb_d[k] is not None and isinstance(bb_d[k], (str, Path)):
+                    bb_d[k] = _resolve_contained_path(bb_d[k], base_dir=base_dir, workspace_root=workspace_root)
+            extra_bb_resolved[str(bb_name)] = bb_d
+
+    t_kid = evaluate_track_tournament_kid(
+        pred_feats=p_feats_arr,
+        real_feats=r_feats_arr,
+        baseline_feats=b_feats_arr,
+        pred_patients=feat_p_pids,
+        real_patients=feat_r_pids,
+        baseline_patients=feat_b_pids,
+        pred_sample_ids=p_sids,
+        baseline_sample_ids=b_sids,
+        extra_backbones=extra_bb_resolved,
+        tournament_json=_p("tournament_json"),
+        tournament_candidate=spec.get("tournament_candidate"),
+        paired_domains=bool(spec.get("paired_domains", mode == "paired")),
+        n_boot=n_boot,
+        seed=seed,
+    )
+    ext_metrics.update(t_kid.get("external_metrics_patch", {}))
+
+    # --- Pillar B: Cross-NA 2.5x SR Cross-FRC, SQUIRREL & Morphometry Parity ---
+    run_sr = bool(spec.get("run_sr_metrics", prof.name == "SR_25X"))
+    sr_report: Optional[Dict[str, Any]] = None
+    if run_sr:
+        has_c4 = (
+            spec.get("pred_4x_images") is not None
+            or _p("pred_4x_dir") is not None
+            or _p("pred_4x_npy") is not None
+        )
+        p_sr_iter, r_sr_iter, sr_extras, _, _ = _iter_aligned_paired_sources(
+            pred_images=spec.get("pred_images"),
+            pred_dir=_p("pred_dir"),
+            pred_npy=_p("pred_npy"),
+            real_images=spec.get("real_images"),
+            real_dir=_p("real_dir"),
+            real_npy=_p("real_npy"),
+            extra_sources=(
+                {"pred_4x": (spec.get("pred_4x_images"), _p("pred_4x_dir"), _p("pred_4x_npy"))}
+                if has_c4
+                else None
+            ),
+            max_images=max_images,
+            seed=seed,
+            workspace_root=workspace_root,
+        )
+        sr_report = evaluate_track_sr_metrics(
+            p_sr_iter,
+            r_sr_iter,
+            pred_4x_images=sr_extras.get("pred_4x"),
+            pixel_size_um=float(spec.get("pixel_size_um", 0.85)),
+            sigma_10x=float(spec.get("sigma_10x", 1.10)),
+            scale=float(spec.get("scale", 2.5)),
+        )
+        ext_metrics.update(sr_report.get("external_metrics_patch", {}))
+
+    # --- Pillar C: Downstream Parity + Unpaired PRDC/Auth + UOT + Betti-1 + HC-04 RBC ---
+    has_tho = (
+        spec.get("pred_tho_images") is not None
+        or _p("pred_tho_dir") is not None
+        or _p("pred_tho_npy") is not None
+    )
+    if mode.strip().lower() == "paired":
+        p_iter, r_iter, p_extras, p_pids_auto, r_pids_auto = _iter_aligned_paired_sources(
+            pred_images=spec.get("pred_images"),
+            pred_dir=_p("pred_dir"),
+            pred_npy=_p("pred_npy"),
+            real_images=spec.get("real_images"),
+            real_dir=_p("real_dir"),
+            real_npy=_p("real_npy"),
+            extra_sources=(
+                {"pred_tho": (spec.get("pred_tho_images"), _p("pred_tho_dir"), _p("pred_tho_npy"))}
+                if has_tho
+                else None
+            ),
+            max_images=max_images,
+            seed=seed,
+            workspace_root=workspace_root,
+        )
+        tho_iter = p_extras.get("pred_tho")
+    else:
+        p_iter, p_pids_auto = _iter_image_source(
+            images=spec.get("pred_images"),
+            dir_path=_p("pred_dir"),
+            npy_path=_p("pred_npy"),
+            max_images=max_images,
+            seed=seed,
+            workspace_root=workspace_root,
+        )
+        r_iter, r_pids_auto = _iter_image_source(
+            images=spec.get("real_images"),
+            dir_path=_p("real_dir"),
+            npy_path=_p("real_npy"),
+            max_images=max_images,
+            seed=seed,
+            workspace_root=workspace_root,
+        )
+        tho_iter = None
+        if has_tho:
+            tho_iter, _ = _iter_image_source(
+                images=spec.get("pred_tho_images"),
+                dir_path=_p("pred_tho_dir"),
+                npy_path=_p("pred_tho_npy"),
+                max_images=max_images,
+                seed=seed,
+                workspace_root=workspace_root,
+            )
 
     # Compute Horvitz-Thompson LOO Cross-Patient PRDC/Auth + Debiased UOT directly on full feature banks
     # so subsampling images (--max-images) never drops patient alignment on larger feature matrices.
@@ -1005,7 +1490,7 @@ def evaluate_single_track(
     if manifold_parity is not None:
         parity_rep["unpaired_manifold_parity"] = manifold_parity
 
-    # --- Track-Specific Extra Physics / Edge Checks ---
+    # --- Track-Specific Extra Physics / Edge Checks & Fail-Closed Completeness Enforcement ---
     extra_checks: List[Dict[str, Any]] = []
     extra_recs: List[str] = []
 
@@ -1022,8 +1507,35 @@ def evaluate_single_track(
             "Recover collapsed rare GI histology strata (e.g. muscularis/goblet/inflammatory) via CurriculumSampler IPF raking."
         )
 
-    if sr_report is not None and prof.name == "SR_25X":
-        srm = sr_report["metrics"]
+    # Fail-closed required pillars on full-suite clinical release gate (prevent vacuous PASS)
+    if not allow_partial_pillars and prof.name in ("10X", "4X"):
+        if "kid_phikon_v2" not in ext_metrics:
+            extra_checks.append(
+                {
+                    "metric": "kid_phikon_v2",
+                    "value": None,
+                    "target": f"<= {prof.max_kid_phikon_v2} (required)",
+                    "passed": False,
+                }
+            )
+            extra_recs.append(
+                f"Supply Phikon-v2 pred_feats/real_feats (or tournament_json) for {prof.name} clinical KID verification."
+            )
+        if manifold_parity is None and "cp_precision" not in ext_metrics:
+            extra_checks.append(
+                {
+                    "metric": "cp_prdc_manifold",
+                    "value": None,
+                    "target": "required (CP-PRDC + UOT)",
+                    "passed": False,
+                }
+            )
+            extra_recs.append(
+                f"Supply foundation-model pred_feats/real_feats for {prof.name} Horvitz-Thompson PRDC & UOT verification."
+            )
+
+    if prof.name == "SR_25X":
+        srm = sr_report["metrics"] if sr_report is not None else {}
         if "squirrel_rsp_4x" in srm:
             val_rsp = float(srm["squirrel_rsp_4x"])
             ok_rsp = bool(math.isfinite(val_rsp) and val_rsp >= sr_cfg.min_squirrel_rsp_4x)
@@ -1039,6 +1551,18 @@ def evaluate_single_track(
                 extra_recs.append(
                     "Increase 4X optical re-projection & Tail-SQUIRREL OD weight in sr_train_stage2_v3 to raise RSP >= 0.85."
                 )
+        elif not allow_partial_pillars:
+            extra_checks.append(
+                {
+                    "metric": "squirrel_rsp_4x",
+                    "value": None,
+                    "target": f">= {sr_cfg.min_squirrel_rsp_4x} (required)",
+                    "passed": False,
+                }
+            )
+            extra_recs.append(
+                "Supply same-capture pred_4x_* images for SR_25X 4X optical re-projection & SQUIRREL RSP verification."
+            )
         if "nuclear_frac_abs_err" in srm:
             val_nf = float(srm["nuclear_frac_abs_err"])
             ok_nf = bool(math.isfinite(val_nf) and val_nf <= sr_cfg.max_nuclear_frac_abs_err_sr)
@@ -1071,34 +1595,70 @@ def evaluate_single_track(
                 )
 
     if prof.name == "LIVE_VIEW_STUDENT":
-        if lv_cfg.require_fp16_safe and "fp16_safe" in ext_metrics:
-            is_safe = bool(ext_metrics["fp16_safe"])
-            extra_checks.append(
-                {
-                    "metric": "fp16_safe",
-                    "value": is_safe,
-                    "target": "== True",
-                    "passed": is_safe,
-                }
-            )
-            if not is_safe:
-                extra_recs.append(
-                    "Re-distill Live-View student with BoundedGLU + Tier-1 WebGPU Clip(±32) so verify_fp16_stability() passes."
+        if lv_cfg.require_fp16_safe:
+            if "fp16_safe" in ext_metrics:
+                is_safe = bool(ext_metrics["fp16_safe"])
+                extra_checks.append(
+                    {
+                        "metric": "fp16_safe",
+                        "value": is_safe,
+                        "target": "== True",
+                        "passed": is_safe,
+                    }
                 )
-        max_kb = spec.get("max_onnx_size_kb", lv_cfg.max_onnx_size_kb)
-        if max_kb is not None and "onnx_size_kb" in ext_metrics:
-            sz = float(ext_metrics["onnx_size_kb"])
-            ok_sz = bool(math.isfinite(sz) and sz <= float(max_kb))
+                if not is_safe:
+                    extra_recs.append(
+                        "Re-distill Live-View student with BoundedGLU + Tier-1 WebGPU Clip(±32) so verify_fp16_stability() passes."
+                    )
+            else:
+                extra_checks.append(
+                    {
+                        "metric": "fp16_safe",
+                        "value": None,
+                        "target": "== True (required)",
+                        "passed": False,
+                    }
+                )
+                extra_recs.append(
+                    "Run verify_fp16_stability() on Live-View student and report external_metrics['fp16_safe']."
+                )
+        if not allow_partial_pillars and "fps" not in ext_metrics:
             extra_checks.append(
                 {
-                    "metric": "onnx_size_kb",
-                    "value": round(sz, 2),
-                    "target": f"<= {float(max_kb):.1f}",
-                    "passed": ok_sz,
+                    "metric": "fps",
+                    "value": None,
+                    "target": f">= {prof.min_fps} (required)",
+                    "passed": False,
                 }
             )
-            if not ok_sz:
-                extra_recs.append(f"Compress/prune Live-View ONNX footprint to <= {float(max_kb):.1f} KB.")
+            extra_recs.append(
+                "Benchmark Live-View student throughput and supply external_metrics['fps'] >= 20.0."
+            )
+        max_kb = spec.get("max_onnx_size_kb", lv_cfg.max_onnx_size_kb)
+        if max_kb is not None:
+            if "onnx_size_kb" in ext_metrics:
+                sz = float(ext_metrics["onnx_size_kb"])
+                ok_sz = bool(math.isfinite(sz) and sz <= float(max_kb))
+                extra_checks.append(
+                    {
+                        "metric": "onnx_size_kb",
+                        "value": round(sz, 2),
+                        "target": f"<= {float(max_kb):.1f}",
+                        "passed": ok_sz,
+                    }
+                )
+                if not ok_sz:
+                    extra_recs.append(f"Compress/prune Live-View ONNX footprint to <= {float(max_kb):.1f} KB.")
+            else:
+                extra_checks.append(
+                    {
+                        "metric": "onnx_size_kb",
+                        "value": None,
+                        "target": f"<= {float(max_kb):.1f} (required)",
+                        "passed": False,
+                    }
+                )
+                extra_recs.append(f"Supply exported ONNX size in external_metrics['onnx_size_kb'] <= {float(max_kb):.1f} KB.")
 
     if extra_checks:
         parity_rep["checks"] = list(parity_rep.get("checks", [])) + extra_checks
@@ -1123,7 +1683,8 @@ def run_clinical_suite_gate(
     base_dir: Optional[Path] = None,
     workspace_root: Optional[Path] = None,
     required_tracks: Sequence[str] = DEFAULT_REQUIRED_TRACKS,
-    require_cross_mag: bool = False,
+    require_cross_mag: bool = True,
+    allow_partial_pillars: bool = False,
     out_webgl2_json: Optional[Union[str, Path]] = None,
     max_images: int = 0,
     n_boot: int = 1000,
@@ -1133,6 +1694,10 @@ def run_clinical_suite_gate(
     live_extra_cfg: Optional[LiveViewExtraConfig] = None,
 ) -> Dict[str, Any]:
     """Execute the full 4-track + CMCC-v3 clinical gate suite and return the master verdict."""
+    req_list = [str(t).strip() for t in required_tracks if str(t).strip()]
+    if not req_list:
+        raise ValueError("required_tracks must be non-empty (cannot vacuously pass Clinical Studio gate)")
+
     tracks_in = suite_config.get("tracks", {})
     if not isinstance(tracks_in, Mapping):
         raise ValueError("suite_config['tracks'] must be a mapping of track_name -> track_spec")
@@ -1150,11 +1715,12 @@ def run_clinical_suite_gate(
             default_max_images=max_images,
             default_n_boot=n_boot,
             seed=seed,
+            allow_partial_pillars=allow_partial_pillars,
             sr_extra_cfg=sr_extra_cfg,
             live_extra_cfg=live_extra_cfg,
         )
 
-    readiness = evaluate_clinical_studio_readiness(track_reports, required_tracks=required_tracks)
+    readiness = evaluate_clinical_studio_readiness(track_reports, required_tracks=req_list)
     blocking: List[str] = list(readiness["blocking_reasons"])
 
     # Optional Pillar D: Cross-Magnification Color Continuity (CMCC-v3)
@@ -1349,6 +1915,11 @@ def format_master_verdict_markdown(verdict_doc: Mapping[str, Any]) -> str:
     cm = verdict_doc.get("cross_mag_continuity")
     if cm is not None:
         cmm = cm["metrics"]
+        glass_txt = (
+            f"`{cmm['cmcc_4x_to_10x_glass_de00']:.4f}`"
+            if cmm.get("cmcc_4x_to_10x_glass_de00") is not None
+            else "`n/a (0% glass)`"
+        )
         lines.extend(
             [
                 "",
@@ -1356,7 +1927,7 @@ def format_master_verdict_markdown(verdict_doc: Mapping[str, Any]) -> str:
                 "",
                 f"- **4X → 10X Passband ΔE00**: Raw `{cmm['raw_4x_to_10x_mean_de00']:.4f}` → "
                 f"CMCC-v3 **`{cmm['cmcc_4x_to_10x_mean_de00']:.4f}`** (P95 `{cmm['cmcc_4x_to_10x_p95_de00']:.4f}`, "
-                f"Glass `{cmm['cmcc_4x_to_10x_glass_de00']:.4f}`)",
+                f"Glass {glass_txt})",
             ]
         )
         if "cmcc_sr_to_10x_mean_de00" in cmm:
@@ -1467,7 +2038,22 @@ def build_argparser() -> argparse.ArgumentParser:
         default=",".join(DEFAULT_REQUIRED_TRACKS),
         help="Comma-separated required tracks (default: 10X,4X,SR_25X,LIVE_VIEW_STUDENT).",
     )
-    p.add_argument("--require-cross-mag", action="store_true", help="Fail suite if cross_mag_continuity is absent.")
+    p.add_argument(
+        "--require-cross-mag",
+        action="store_true",
+        default=True,
+        help="Require CMCC-v3 cross_mag_continuity (default: True; use --allow-missing-cross-mag to opt out).",
+    )
+    p.add_argument(
+        "--allow-missing-cross-mag",
+        action="store_true",
+        help="Opt out of requiring cross_mag_continuity during partial dry-runs.",
+    )
+    p.add_argument(
+        "--allow-partial-pillars",
+        action="store_true",
+        help="Allow skipping optional KID/PRDC/SQUIRREL/FPS pillars during partial ablation dry-runs.",
+    )
     p.add_argument("--max-images", type=int, default=0, help="Cap evaluated images per track (0 = all).")
     p.add_argument("--n-boot", type=int, default=1000, help="Bootstrap iterations for KID & paired ΔKID CIs.")
     p.add_argument("--seed", type=int, default=2026, help="Deterministic random seed.")
@@ -1484,25 +2070,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.manifest is None:
         raise SystemExit("ERROR: --manifest is required (or pass --print-sample-manifest).")
 
-    manifest_path = args.manifest.resolve()
+    ws_root = args.workspace_root.resolve() if args.workspace_root is not None else None
+    manifest_path = _resolve_contained_path(args.manifest, workspace_root=ws_root)
     suite_cfg = json.loads(manifest_path.read_text(encoding="utf-8"))
     req_tracks = [t.strip() for t in str(args.required_tracks).split(",") if t.strip()]
 
-    out_dir = args.out_dir
-    out_json = args.out_json or (out_dir / "CLINICAL_GATE_VERDICT.json" if out_dir is not None else None)
-    out_md = args.out_md or (out_dir / "CLINICAL_GATE_VERDICT.md" if out_dir is not None else None)
-    out_webgl2 = args.out_webgl2_json or (
-        out_dir / "cmcc_webgl2_profile.json"
-        if (out_dir is not None and isinstance(suite_cfg.get("cross_mag_continuity"), Mapping))
-        else None
+    out_dir = _resolve_contained_path(args.out_dir, workspace_root=ws_root) if args.out_dir is not None else None
+    out_json = (
+        _resolve_contained_path(args.out_json, workspace_root=ws_root)
+        if args.out_json is not None
+        else (out_dir / "CLINICAL_GATE_VERDICT.json" if out_dir is not None else None)
     )
+    out_md = (
+        _resolve_contained_path(args.out_md, workspace_root=ws_root)
+        if args.out_md is not None
+        else (out_dir / "CLINICAL_GATE_VERDICT.md" if out_dir is not None else None)
+    )
+    if args.out_webgl2_json is not None:
+        out_webgl2: Optional[Path] = _resolve_contained_path(args.out_webgl2_json, workspace_root=ws_root)
+    elif out_dir is not None and isinstance(suite_cfg.get("cross_mag_continuity"), Mapping):
+        out_webgl2 = out_dir / "cmcc_webgl2_profile.json"
+    else:
+        out_webgl2 = None
 
+    require_cm = not bool(args.allow_missing_cross_mag)
     verdict_doc = run_clinical_suite_gate(
         suite_cfg,
         base_dir=manifest_path.parent,
-        workspace_root=args.workspace_root,
+        workspace_root=ws_root,
         required_tracks=req_tracks,
-        require_cross_mag=bool(args.require_cross_mag),
+        require_cross_mag=require_cm,
+        allow_partial_pillars=bool(args.allow_partial_pillars),
         out_webgl2_json=out_webgl2,
         max_images=int(args.max_images),
         n_boot=int(args.n_boot),
