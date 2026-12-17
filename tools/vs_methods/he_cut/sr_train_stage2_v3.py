@@ -53,6 +53,7 @@ from .losses import lsgan_d_loss, lsgan_g_loss
 from .patch_bank import crop_laplacian_var
 from .sota_plugins import (
     BeerLambertChromatinContrastLoss,
+    GICytologyStrayLightLoss,
     HaarWaveletHFDiscriminator,
     R3GANProjLoss,
     TissueFoldSaturationCapLoss,
@@ -60,6 +61,7 @@ from .sota_plugins import (
     cross_frc_band_cap_loss,
     ensure_spectral_norm_initialized,
     lr_cosine_with_floor,
+    tail_squirrel_od_loss,
 )
 from .sr_eval_metrics import compute_cross_frc, compute_morphometry_parity
 from .sr_net import _build_resnet_from_sd
@@ -222,10 +224,17 @@ class SRStage2V3Trainer(SRTrainer):
             quantile=float(getattr(a, "fold_cap_quantile", 0.99)),
             mag="10X",
         ).to(self.dev)
+        self.gi_cytology_loss = GICytologyStrayLightLoss(
+            mag="10X",
+            deadzone=float(getattr(a, "gi_cytology_deadzone", 0.06)),
+        ).to(self.dev)
 
         # Mutable Stage-2 weights (adjusted automatically if Auto-Damp triggers!)
         self.eff_lambda_l1 = float(a.lambda_l1)
         self.eff_lambda_opt = float(a.lambda_opt)
+        self.eff_lambda_tail_squirrel = float(getattr(a, "lambda_tail_squirrel", 0.25))
+        self.squirrel_top_frac = float(getattr(a, "squirrel_top_frac", 0.02))
+        self.squirrel_sigma = float(getattr(a, "squirrel_sigma", 1.25))
         self.eff_lambda_glass = float(a.lambda_glass)
         self.eff_lambda_dists = float(a.lambda_dists)
         self.eff_lambda_fft = float(a.lambda_fft)
@@ -235,6 +244,7 @@ class SRStage2V3Trainer(SRTrainer):
         self.eff_lambda_swd = float(getattr(a, "lambda_swd", 0.80))
         self.eff_lambda_chromatin = float(getattr(a, "lambda_chromatin", 0.18))
         self.eff_lambda_fold_cap = float(getattr(a, "lambda_fold_cap", 0.15))
+        self.eff_lambda_gi_cytology = float(getattr(a, "lambda_gi_cytology", 0.15))
 
         self.d_burnin_iters = max(0, int(getattr(a, "d_burnin_iters", 300)))
         self.adv_ramp_start = int(getattr(a, "adv_ramp_start", 300))
@@ -293,12 +303,14 @@ class SRStage2V3Trainer(SRTrainer):
                 "opt_d_reg": self.opt_d_reg.state_dict(),
                 "chrom_loss": self.chrom_loss.state_dict(),
                 "fold_cap_loss": self.fold_cap_loss.state_dict(),
+                "gi_cytology_loss": self.gi_cytology_loss.state_dict(),
                 "auto_damp_count": self.auto_damp_count,
                 "baseline_val_nuc_dice": self.baseline_val_nuc_dice,
                 "best_pareto_score": self.best_pareto_score,
                 "eff_weights": {
                     "l1": self.eff_lambda_l1,
                     "opt": self.eff_lambda_opt,
+                    "tail_squirrel": self.eff_lambda_tail_squirrel,
                     "adv": self.eff_lambda_adv,
                     "swd": self.eff_lambda_swd,
                     "frc_delta_band": self.eff_frc_delta_band,
@@ -367,6 +379,8 @@ class SRStage2V3Trainer(SRTrainer):
             self.chrom_loss.load_state_dict(ck["chrom_loss"])
         if "fold_cap_loss" in ck:
             self.fold_cap_loss.load_state_dict(ck["fold_cap_loss"])
+        if "gi_cytology_loss" in ck:
+            self.gi_cytology_loss.load_state_dict(ck["gi_cytology_loss"])
         if "lecam" in ck:
             self.lecam.load_state_dict(ck["lecam"])
         if "scaler_g" in ck:
@@ -388,6 +402,7 @@ class SRStage2V3Trainer(SRTrainer):
         if isinstance(ew, dict):
             self.eff_lambda_l1 = float(ew.get("l1", self.eff_lambda_l1))
             self.eff_lambda_opt = float(ew.get("opt", self.eff_lambda_opt))
+            self.eff_lambda_tail_squirrel = float(ew.get("tail_squirrel", self.eff_lambda_tail_squirrel))
             self.eff_lambda_adv = float(ew.get("adv", self.eff_lambda_adv))
             self.eff_lambda_swd = float(ew.get("swd", self.eff_lambda_swd))
             self.eff_frc_delta_band = float(ew.get("frc_delta_band", self.eff_frc_delta_band))
@@ -403,6 +418,7 @@ class SRStage2V3Trainer(SRTrainer):
         self.eff_lambda_adv = max(0.15, round(self.eff_lambda_adv * 0.55, 4))
         self.eff_lambda_swd = max(0.20, round(self.eff_lambda_swd * 0.56, 4))
         self.eff_lambda_opt = min(3.50, round(self.eff_lambda_opt * 1.27, 4))
+        self.eff_lambda_tail_squirrel = min(1.00, round(max(0.15, self.eff_lambda_tail_squirrel) * 1.35, 4))
         self.eff_lambda_l1 = min(1.50, round(self.eff_lambda_l1 * 1.60, 4))
         self.eff_frc_delta_band = min(self.eff_frc_delta_band, 0.06)
         self.auto_damp_count += 1
@@ -411,6 +427,7 @@ class SRStage2V3Trainer(SRTrainer):
             "lambda_adv": self.eff_lambda_adv,
             "lambda_swd": self.eff_lambda_swd,
             "lambda_opt": self.eff_lambda_opt,
+            "lambda_tail_squirrel": self.eff_lambda_tail_squirrel,
             "lambda_l1": self.eff_lambda_l1,
             "frc_delta_band": self.eff_frc_delta_band,
         }
@@ -544,6 +561,7 @@ class SRStage2V3Trainer(SRTrainer):
 
         l_l1 = torch.zeros((), device=self.dev)
         l_opt = torch.zeros((), device=self.dev)
+        l_sq = torch.zeros((), device=self.dev)
         l_glass = torch.zeros((), device=self.dev)
         l_dists = torch.zeros((), device=self.dev)
         l_fft = torch.zeros((), device=self.dev)
@@ -552,9 +570,12 @@ class SRStage2V3Trainer(SRTrainer):
         l_swd = torch.zeros((), device=self.dev)
         l_chrom = torch.zeros((), device=self.dev)
         l_fold = torch.zeros((), device=self.dev)
+        l_gi = torch.zeros((), device=self.dev)
         loss_g = torch.zeros((), device=self.dev)
         chrom_logs: Dict[str, float] = {}
         fold_logs: Dict[str, float] = {}
+        gi_logs: Dict[str, float] = {}
+        sq_logs: Dict[str, float] = {}
         adv_mult = self._adv_ramp_mult(self.it)
 
         if in_burnin:
@@ -562,6 +583,8 @@ class SRStage2V3Trainer(SRTrainer):
                 self.chrom_loss.update_real_stats(swd_target, m_tis_real, m_glass_real)
             if self.eff_lambda_fold_cap > 0.0:
                 self.fold_cap_loss.update_real_stats(swd_target, m_tis_real, m_glass_real)
+            if self.eff_lambda_gi_cytology > 0.0:
+                self.gi_cytology_loss.update_real_stats(swd_target, m_tis_real, m_glass_real)
         else:
             with ac:
                 l_l1 = shift_tolerant_patch_l1_loss(
@@ -578,6 +601,17 @@ class SRStage2V3Trainer(SRTrainer):
                     if self.eff_lambda_opt > 0.0
                     else torch.zeros((), device=self.dev)
                 )
+                if self.eff_lambda_tail_squirrel > 0.0:
+                    l_sq, sq_logs = tail_squirrel_od_loss(
+                        pred_10x,
+                        y10,
+                        lr_hw=lr_hw,
+                        m_tissue=m_tissue,
+                        m_glass=m_glass,
+                        mag="10X",
+                        top_frac=self.squirrel_top_frac,
+                        sigma_px=self.squirrel_sigma,
+                    )
                 l_glass = (
                     masked_glass_loss(pred_10x, y10, m_glass=m_glass)
                     if self.eff_lambda_glass > 0.0
@@ -658,10 +692,15 @@ class SRStage2V3Trainer(SRTrainer):
                     l_fold, fold_logs = self.fold_cap_loss(
                         pred_10x, swd_target, m_tissue, m_glass, m_tis_real, m_glass_real
                     )
+                if self.eff_lambda_gi_cytology > 0.0:
+                    l_gi, gi_logs = self.gi_cytology_loss(
+                        x4, pred_10x, swd_target, m_tissue, m_glass, m_tis_real, m_glass_real
+                    )
 
                 loss_g = (
                     self.eff_lambda_l1 * l_l1.float()
                     + self.eff_lambda_opt * l_opt.float()
+                    + self.eff_lambda_tail_squirrel * l_sq.float()
                     + self.eff_lambda_glass * l_glass.float()
                     + self.eff_lambda_dists * l_dists.float()
                     + self.eff_lambda_fft * l_fft.float()
@@ -670,6 +709,7 @@ class SRStage2V3Trainer(SRTrainer):
                     + swd_term
                     + self.eff_lambda_chromatin * l_chrom.float()
                     + self.eff_lambda_fold_cap * l_fold.float()
+                    + self.eff_lambda_gi_cytology * l_gi.float()
                 )
 
             self.opt_g.zero_grad(set_to_none=True)
@@ -686,6 +726,7 @@ class SRStage2V3Trainer(SRTrainer):
             "g_total": float(loss_g.detach().item()),
             "l1": float(l_l1.detach().item()),
             "opt4x": float(l_opt.detach().item()),
+            "tail_sq": float(l_sq.detach().item()),
             "glass": float(l_glass.detach().item()),
             "dists": float(l_dists.detach().item()),
             "fft": float(l_fft.detach().item()),
@@ -695,12 +736,15 @@ class SRStage2V3Trainer(SRTrainer):
             "swd": float(l_swd.detach().item()),
             "chrom": float(l_chrom.detach().item()),
             "fold_cap": float(l_fold.detach().item()),
+            "gi_cyto": float(l_gi.detach().item()),
             "burnin": 1.0 if in_burnin else 0.0,
             "lr": lr,
         }
         vals.update(gp_logs)
+        vals.update(sq_logs)
         vals.update(chrom_logs)
         vals.update(fold_logs)
+        vals.update(gi_logs)
         self.it += 1
         if not all(math.isfinite(v) for v in vals.values()):
             raise FloatingPointError(f"non-finite Stage-2 SR loss at iter {self.it}: {vals}")
@@ -849,10 +893,26 @@ class SRStage2V3Trainer(SRTrainer):
         val_ds = SRPairedBankDataset(a.bank_dir, split="val", augment=False) if has_val else None
 
         pin = self.dev.type == "cuda"
+        train_sampler = None
+        curric_update_every = max(1, int(getattr(a, "curriculum_update_every", 200)))
+        if bool(getattr(a, "use_curriculum", 0)):
+            from .curriculum_sampler import CurriculumSampler, build_sr_curriculum_profile
+
+            sr_prof = build_sr_curriculum_profile(
+                a.bank_dir,
+                split="train",
+                device=self.dev,
+                cache_path=self.run / "sr_v3_curriculum_profile_train.npz",
+            )
+            train_sampler = CurriculumSampler(sr_prof, seed=int(getattr(a, "seed", 2026)))
+            train_sampler.set_step(self.it, int(a.iters))
+            print(f"[sr_v3_curriculum] {json.dumps(train_sampler.last_diag)}", flush=True)
+
         train_loader = DataLoader(
             train_ds,
             batch_size=int(a.batch),
-            shuffle=True,
+            shuffle=(train_sampler is None),
+            sampler=train_sampler,
             num_workers=int(a.workers),
             pin_memory=pin,
             drop_last=(len(train_ds) >= int(a.batch)),
@@ -899,6 +959,8 @@ class SRStage2V3Trainer(SRTrainer):
         t0 = time.time()
         it0 = self.it
         while self.it < int(a.iters):
+            if train_sampler is not None and self.it > 0 and (self.it % curric_update_every == 0):
+                train_sampler.set_step(self.it, int(a.iters))
             batch = next(pair_it)
             r10 = next(real_it) if real_it is not None else None
             vals = self.step(batch, real_10x_he=r10)
@@ -977,6 +1039,21 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--lambda-fold-cap", type=float, default=0.15)
     ap.add_argument("--fold-cap-min-od", type=float, default=1.28)
     ap.add_argument("--fold-cap-quantile", type=float, default=0.99)
+    ap.add_argument(
+        "--lambda-tail-squirrel",
+        type=float,
+        default=0.25,
+        help="Wave-5.1 Top-2%% Tail-SQUIRREL OD passband anti-hallucination loss weight (CARBON §1.3)",
+    )
+    ap.add_argument("--squirrel-top-frac", type=float, default=0.02)
+    ap.add_argument("--squirrel-sigma", type=float, default=1.25)
+    ap.add_argument(
+        "--lambda-gi-cytology",
+        type=float,
+        default=0.15,
+        help="Wave-5.1 GICytologyStrayLightLoss weight for 10X fold/goblet/eosin/clock-face fidelity",
+    )
+    ap.add_argument("--gi-cytology-deadzone", type=float, default=0.06)
     ap.add_argument("--min-lr-ratio", type=float, default=0.20)
     ap.add_argument("--focus-gate-drop-pct", type=float, default=25.0)
     ap.add_argument("--focus-gate-abs-min", type=float, default=30.0)

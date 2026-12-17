@@ -55,6 +55,7 @@ from .losses import lsgan_d_loss, lsgan_g_loss, multilayer_nce
 from .patch_bank import BankDataset
 from .sota_plugins import (
     BeerLambertChromatinContrastLoss,
+    GICytologyStrayLightLoss,
     HaarWaveletHFDiscriminator,
     R3GANProjLoss,
     TissueFoldSaturationCapLoss,
@@ -210,19 +211,39 @@ def _align_mask_to_view(mask_4d: torch.Tensor, meta: Optional[ViewMeta]) -> torc
     return m
 
 
+def _patch_s1_forward(patch_mod: nn.Module, x: torch.Tensor) -> List[torch.Tensor]:
+    """Run ONLY PatchGAN scale-1 (0.5x downsampled, 98.3% Mid / 92.7% Nuc on 2688, 0 RGB s0 leak)."""
+    if hasattr(patch_mod, "scales") and len(patch_mod.scales) > 1 and hasattr(patch_mod, "downsample"):
+        return [patch_mod.scales[1](patch_mod.downsample(x))]
+    out = patch_mod(x)
+    return [out] if isinstance(out, torch.Tensor) else list(out)
+
+
 def _forward_disc_with_feats(
     disc: nn.Module,
     x_m11: torch.Tensor,
     *,
     stochastic: bool,
     wavelet_disc: Optional[nn.Module] = None,
+    swd_use_global: bool = False,
+    patch_s1_only: bool = False,
+    skip_proj_native: bool = False,
 ) -> Dict[str, Any]:
-    """Forward all discriminator branches returning logits, detached-ready proj feats, and SWD feats."""
+    """Forward discriminator branches returning logits, detached-ready proj feats, and SWD feats.
+
+    In Frequency-Decoupled mode (``patch_s1_only=True, skip_proj_native=True, swd_use_global=True``):
+      - Bypasses RGB ``PatchGAN-s0`` and ``Kaiko-Native 1:1`` (eliminating 210,000x color leak &
+        tug-of-war while speeding up steps ~35% — TRAP-FD-02 & TRAP-FD-03),
+      - Anchors ``SWD`` strictly to ``Kaiko-Global 224x224`` (r=0.99988 on full 30/30 cohort!).
+    """
     patch_mod, proj_mod = _get_disc_parts(disc)
     logits: List[torch.Tensor] = []
     if patch_mod is not None:
-        p_out = patch_mod(x_m11)
-        logits.extend([p_out] if isinstance(p_out, torch.Tensor) else list(p_out))
+        if patch_s1_only:
+            logits.extend(_patch_s1_forward(patch_mod, x_m11))
+        else:
+            p_out = patch_mod(x_m11)
+            logits.extend([p_out] if isinstance(p_out, torch.Tensor) else list(p_out))
     if wavelet_disc is not None:
         w_out = wavelet_disc(x_m11)
         logits.extend([w_out] if isinstance(w_out, torch.Tensor) else list(w_out))
@@ -236,14 +257,18 @@ def _forward_disc_with_feats(
         )
         logits.extend(g_logits)
         proj_feats.extend(g_feats)
-        if bool(getattr(proj_mod, "dual_scale", False)):
+        if bool(getattr(proj_mod, "dual_scale", False)) and (not skip_proj_native):
             n_logits, n_feats, n_meta = _extract_proj_view_with_meta(
                 proj_mod, x_m11, native=True, stochastic=stochastic
             )
             logits.extend(n_logits)
             proj_feats.extend(n_feats)
-            swd_feats = n_feats
-            swd_meta = n_meta
+            if swd_use_global:
+                swd_feats = g_feats
+                swd_meta = g_meta
+            else:
+                swd_feats = n_feats
+                swd_meta = n_meta
         else:
             swd_feats = g_feats
             swd_meta = g_meta
@@ -263,16 +288,22 @@ def _real_ref_logits_zero_vit(
     real_proj_feats_det: Sequence[torch.Tensor],
     *,
     wavelet_disc: Optional[nn.Module] = None,
+    real_b_wave: Optional[torch.Tensor] = None,
+    patch_s1_only: bool = False,
 ) -> List[torch.Tensor]:
     """Compute updated ``D(real_b)`` logits after D-step with ZERO extra ViT forward passes."""
     patch_mod, proj_mod = _get_disc_parts(disc)
     outs: List[torch.Tensor] = []
     rb = real_b.detach()
     if patch_mod is not None:
-        p_out = patch_mod(rb)
-        outs.extend([p_out] if isinstance(p_out, torch.Tensor) else list(p_out))
+        if patch_s1_only:
+            outs.extend(_patch_s1_forward(patch_mod, rb))
+        else:
+            p_out = patch_mod(rb)
+            outs.extend([p_out] if isinstance(p_out, torch.Tensor) else list(p_out))
     if wavelet_disc is not None:
-        w_out = wavelet_disc(rb)
+        rb_w = real_b_wave.detach() if real_b_wave is not None else rb
+        w_out = wavelet_disc(rb_w)
         outs.extend([w_out] if isinstance(w_out, torch.Tensor) else list(w_out))
     if proj_mod is not None:
         heads = proj_mod.heads
@@ -395,30 +426,82 @@ def compute_he_bank_focus_weights(
 
 
 class FocusWeightedBankDataset(BankDataset):
-    """BankDataset applying stratified focus-quantile sampling weights on H&E crops."""
+    """BankDataset with stratified focus-quantile weights + optional Dual-Stream Native HF (TRAP-FD-01)."""
 
     def __init__(
         self,
         *args: Any,
         he_focus_weights: Optional[np.ndarray] = None,
+        dual_stream_native_hf: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
+        self.dual_stream_native_hf = bool(dual_stream_native_hf)
+        self._he_is_native = np.ones(self.n_b, dtype=np.float64)
+        flag_path = self.dir / f"{self.split}_he_is_native.npy"
+        if flag_path.is_file():
+            try:
+                arr = np.load(str(flag_path)).reshape(-1)
+                if arr.shape[0] == self.n_b:
+                    self._he_is_native = (arr > 0).astype(np.float64)
+            except Exception:
+                pass
+        base = np.ones(self.n_b, dtype=np.float64)
+        if self._b_indices is not None:
+            base[:] = 0.0
+            base[self._b_indices] = 1.0
+        elif self._b_cdf is not None:
+            base = np.diff(np.concatenate(([0.0], self._b_cdf)))
         if he_focus_weights is not None:
             fw = np.asarray(he_focus_weights, dtype=np.float64).reshape(-1)
             if fw.shape[0] != self.n_b:
                 raise ValueError(f"he_focus_weights length {fw.shape[0]} != n_b {self.n_b}")
-            base = np.ones(self.n_b, dtype=np.float64)
-            if self._b_indices is not None:
-                base[:] = 0.0
-                base[self._b_indices] = 1.0
-            elif self._b_cdf is not None:
-                base = np.diff(np.concatenate(([0.0], self._b_cdf)))
             comb = np.maximum(0.0, base * np.maximum(0.0, fw))
             total = float(comb.sum())
             if total > 0.0:
                 self._b_indices = None
                 self._b_cdf = np.cumsum(comb) / total
+                base = comb
+
+        self._b_hf_cdf: Optional[np.ndarray] = None
+        if self.dual_stream_native_hf:
+            hf_w = np.maximum(0.0, base * self._he_is_native)
+            # Apply 1/sqrt(N_p) patient balance on native HF stream when patient hashes exist
+            pat_hashes = _load_he_patient_hashes(self.dir, self.split, self.n_b)
+            if pat_hashes is not None and float(hf_w.sum()) > 0.0:
+                from .curriculum_sampler import compute_patient_balance_weights, encode_patient_ids
+
+                pids = encode_patient_ids(pat_hashes, self.n_b)
+                hf_w = hf_w * compute_patient_balance_weights(pids, patient_power=0.5, active_mask=(hf_w > 0.0))
+            hf_tot = float(hf_w.sum())
+            if hf_tot > 0.0:
+                self._b_hf_cdf = np.cumsum(hf_w) / hf_tot
+                self._b_hf_cdf[-1] = 1.0
+
+    def __getitem__(self, idx: int) -> Dict[str, Any]:
+        if not self.dual_stream_native_hf:
+            return super().__getitem__(idx)
+        self._open()
+        assert self._a is not None and self._b is not None
+        eff_idx = int(idx) + self.offset
+        mix = ((self.seed * 1000003) ^ (eff_idx * 2654435761)) & 0xFFFFFFFFFFFFFFFF
+        rng = np.random.default_rng(mix)
+        a_idx = int(rng.integers(0, self.n_a))
+        if self._b_indices is not None:
+            b_idx = int(self._b_indices[int(rng.integers(0, len(self._b_indices)))])
+        elif self._b_cdf is not None:
+            b_idx = min(int(np.searchsorted(self._b_cdf, float(rng.random()), side="right")), self.n_b - 1)
+        else:
+            b_idx = int(rng.integers(0, self.n_b))
+        if self._b_hf_cdf is not None:
+            bhf_idx = min(int(np.searchsorted(self._b_hf_cdf, float(rng.random()), side="right")), self.n_b - 1)
+        else:
+            bhf_idx = b_idx
+        return {
+            "A": self._crop(self._a[a_idx], rng, is_tho=True),
+            "B": self._crop(self._b[b_idx], rng, is_tho=False),
+            "B_hf": self._crop(self._b[bhf_idx], rng, is_tho=False),
+        }
 
 
 # =============================================================================
@@ -463,8 +546,16 @@ class SotaV5Trainer(Trainer):
             mag=str(a.mag),
         ).to(self.dev)
 
+        self.lambda_gi_cytology = float(getattr(a, "lambda_gi_cytology", 0.0))
+        self.gi_cytology_loss = GICytologyStrayLightLoss(
+            mag=str(a.mag),
+            deadzone=float(getattr(a, "gi_cytology_deadzone", 0.06)),
+        ).to(self.dev)
+        self.he_native_hf_only = bool(getattr(a, "he_native_hf_only", 0))
+
         self.wavelet_disc: Optional[HaarWaveletHFDiscriminator] = None
-        if bool(getattr(a, "d_wavelet", 0)):
+        # Auto-enable DC-free HaarWaveletHFDiscriminator in Frequency-Decoupled mode (TRAP-FD-03)
+        if bool(getattr(a, "d_wavelet", 0)) or self.he_native_hf_only:
             self.wavelet_disc = HaarWaveletHFDiscriminator(
                 in_ch=3, ndf=max(16, int(a.ndf) * 3 // 4), phase_jitter=True
             ).to(self.dev)
@@ -517,6 +608,7 @@ class SotaV5Trainer(Trainer):
         st["opt_d_reg"] = self.opt_d_reg.state_dict()
         st["chrom_loss"] = self.chrom_loss.state_dict()
         st["fold_cap_loss"] = self.fold_cap_loss.state_dict()
+        st["gi_cytology_loss"] = self.gi_cytology_loss.state_dict()
         if self.wavelet_disc is not None:
             st["wavelet_disc"] = self.wavelet_disc.state_dict()
         st["sota_v5"] = True
@@ -577,6 +669,8 @@ class SotaV5Trainer(Trainer):
             self.chrom_loss.load_state_dict(best_st["chrom_loss"])
         if "fold_cap_loss" in best_st:
             self.fold_cap_loss.load_state_dict(best_st["fold_cap_loss"])
+        if "gi_cytology_loss" in best_st:
+            self.gi_cytology_loss.load_state_dict(best_st["gi_cytology_loss"])
         if "warm_started" in best_st:
             self._warm_started = bool(best_st["warm_started"])
         if "best_kid" in best_st:
@@ -625,6 +719,7 @@ class SotaV5Trainer(Trainer):
         real_a: torch.Tensor,
         real_b: torch.Tensor,
         pair_batch: Optional[Dict[str, torch.Tensor]] = None,
+        real_b_hf: Optional[torch.Tensor] = None,
     ) -> Dict[str, float]:
         a, bsz = self.a, int(real_a.shape[0])
         lr = self.lr_at(self.it)
@@ -668,17 +763,21 @@ class SotaV5Trainer(Trainer):
                 idt_b, fk2_raw = self.G.forward_with_feats(real_b, layers)
             fk2 = [f.detach() for f in fk2_raw]
 
-        # Precompute adaptive tissue/glass masks once per step (reused by SWD, Chromatin & Glass)
+        # Precompute adaptive tissue/glass masks once per step (reused by SWD, Chromatin, GI-Cytology & Glass)
         need_masks = (
             float(getattr(a, "lambda_glass", 0.0)) > 0.0
             or self.lambda_swd > 0.0
             or self.lambda_chromatin > 0.0
             or self.lambda_fold_cap > 0.0
+            or self.lambda_gi_cytology > 0.0
         )
         m_glass_a: Optional[torch.Tensor] = None
         m_tis_a: Optional[torch.Tensor] = None
         m_glass_b: Optional[torch.Tensor] = None
         m_tis_b: Optional[torch.Tensor] = None
+        m_glass_hf: Optional[torch.Tensor] = None
+        m_tis_hf: Optional[torch.Tensor] = None
+        use_fd = bool(self.he_native_hf_only and real_b_hf is not None)
         if need_masks:
             with torch.no_grad():
                 ra_01 = (real_a.detach().float().clamp(-1.0, 1.0) + 1.0) * 0.5
@@ -686,9 +785,12 @@ class SotaV5Trainer(Trainer):
                 m_glass_a, m_tis_a = compute_adaptive_tissue_glass_masks(ra_01)
                 # Use H&E-aware chromatic mask for real_b so pale pink Eosin stroma is never treated as glass
                 m_glass_b, m_tis_b = _compute_he_tissue_glass_masks(rb_01)
+                if use_fd and real_b_hf is not None:
+                    rhf_01 = (real_b_hf.detach().float().clamp(-1.0, 1.0) + 1.0) * 0.5
+                    m_glass_hf, m_tis_hf = _compute_he_tissue_glass_masks(rhf_01)
 
         # ---------------------------------------------------------------------
-        # 1) Discriminator step (R3GAN-Proj + Split-Space Lazy R1/R2)
+        # 1) Discriminator step (R3GAN-Proj + Decoupled Lazy R1/R2 + TRAP-FD-01..03)
         # ---------------------------------------------------------------------
         patch_mod, proj_mod = _get_disc_parts(self.D)
         proj_heads = getattr(proj_mod, "heads", None) if proj_mod is not None else None
@@ -701,15 +803,40 @@ class SotaV5Trainer(Trainer):
 
         if self.freeze.has_trainable_d(self.it):
             with ac:
-                d_pack = _forward_disc_with_feats(
-                    self.D,
-                    torch.cat([real_b, fake_b.detach()], dim=0),
-                    stochastic=True,
-                    wavelet_disc=self.wavelet_disc,
-                )
-                d_both = d_pack["logits"]
-                d_real = [o[:bsz].float() for o in d_both]
-                d_fake = [o[bsz:].float() for o in d_both]
+                if use_fd and real_b_hf is not None:
+                    # Frequency-Decoupled Dual-Stream (TRAP-FD-01..03):
+                    # - real_b (30/30 BN) -> Kaiko-Global (224x224) + SWD(g_feats) + PatchGAN-s1 (192px)
+                    # - real_b_hf (16/16 native 3840) -> DC-free HaarWaveletHFDiscriminator ONLY (rel_DC=2e-6!)
+                    d_pack = _forward_disc_with_feats(
+                        self.D,
+                        torch.cat([real_b, fake_b.detach()], dim=0),
+                        stochastic=True,
+                        wavelet_disc=None,
+                        swd_use_global=True,
+                        patch_s1_only=True,
+                        skip_proj_native=True,
+                    )
+                    d_macro = d_pack["logits"]
+                    d_real = [o[:bsz].float() for o in d_macro]
+                    d_fake = [o[bsz:].float() for o in d_macro]
+                    if self.wavelet_disc is not None:
+                        w_both = self.wavelet_disc(torch.cat([real_b_hf, fake_b.detach()], dim=0))
+                        d_real.extend([o[:bsz].float() for o in w_both])
+                        d_fake.extend([o[bsz:].float() for o in w_both])
+                else:
+                    d_pack = _forward_disc_with_feats(
+                        self.D,
+                        torch.cat([real_b, fake_b.detach()], dim=0),
+                        stochastic=True,
+                        wavelet_disc=self.wavelet_disc,
+                        swd_use_global=self.he_native_hf_only,
+                        patch_s1_only=self.he_native_hf_only,
+                        skip_proj_native=self.he_native_hf_only,
+                    )
+                    d_both = d_pack["logits"]
+                    d_real = [o[:bsz].float() for o in d_both]
+                    d_fake = [o[bsz:].float() for o in d_both]
+
                 real_proj_feats_det = [f[:bsz].detach() for f in d_pack["proj_feats"]]
                 fake_proj_feats_det = [f[bsz:].detach() for f in d_pack["proj_feats"]]
                 real_swd_feats_det = [f[:bsz].detach() for f in d_pack["swd_feats"]]
@@ -737,9 +864,19 @@ class SotaV5Trainer(Trainer):
             if self.gan_loss_mode == "r3gan" and (self.it % self.r3_reg_every == 0):
                 disc_fn_ar = (
                     (lambda u: _forward_disc_with_feats(
-                        self.D, u, stochastic=False, wavelet_disc=self.wavelet_disc
+                        self.D,
+                        u,
+                        stochastic=False,
+                        wavelet_disc=self.wavelet_disc,
+                        patch_s1_only=self.he_native_hf_only,
+                        skip_proj_native=self.he_native_hf_only,
                     )["logits"])
                     if self.r3gan.gp_mode == "approx_ar12"
+                    else None
+                )
+                fd_patch_fn = (
+                    (lambda u: _patch_s1_forward(patch_mod, u))
+                    if (self.he_native_hf_only and patch_mod is not None)
                     else None
                 )
                 gp_pen, gp_logs = self.r3gan.r1_r2_penalty(
@@ -751,6 +888,8 @@ class SotaV5Trainer(Trainer):
                     fake_feats=fake_proj_feats_det,
                     it=self.it,
                     wavelet_disc=self.wavelet_disc,
+                    real_img_wave=(real_b_hf if use_fd else None),
+                    patch_fn=fd_patch_fn,
                     disc_fn=disc_fn_ar,
                     d_real=[o.detach() for o in d_real],
                     d_fake=[o.detach() for o in d_fake],
@@ -765,7 +904,14 @@ class SotaV5Trainer(Trainer):
             # Keep SWD active even on steps where D is frozen (OPUS-MED-05)
             if self.lambda_swd > 0.0 and not in_burnin and proj_mod is not None:
                 with torch.no_grad(), ac:
-                    r_pack = _forward_disc_with_feats(self.D, real_b, stochastic=True)
+                    r_pack = _forward_disc_with_feats(
+                        self.D,
+                        real_b,
+                        stochastic=True,
+                        swd_use_global=self.he_native_hf_only,
+                        patch_s1_only=self.he_native_hf_only,
+                        skip_proj_native=self.he_native_hf_only,
+                    )
                 real_proj_feats_det = [f.detach() for f in r_pack["proj_feats"]]
                 real_swd_feats_det = [f.detach() for f in r_pack["swd_feats"]]
                 real_swd_meta = r_pack["swd_meta"]
@@ -794,17 +940,25 @@ class SotaV5Trainer(Trainer):
         loss_swd = torch.zeros((), device=self.dev)
         loss_chrom = torch.zeros((), device=self.dev)
         loss_fold = torch.zeros((), device=self.dev)
+        loss_gi = torch.zeros((), device=self.dev)
         loss_glass = torch.zeros((), device=self.dev)
         chrom_logs: Dict[str, float] = {}
         fold_logs: Dict[str, float] = {}
+        gi_logs: Dict[str, float] = {}
         p2_logs: Dict[str, float] = {}
 
         if in_burnin:
-            # Warm up Chromatin & Fold-Cap real-H&E EMA stats and train PatchSampleMLP (Fm) only
+            # Warm up Chromatin (FD split: lap from native B_hf, macro from 30/30 B), Fold-Cap & GI-Cytology
             if self.lambda_chromatin > 0.0 and m_tis_b is not None and m_glass_b is not None:
-                self.chrom_loss.update_real_stats(real_b, m_tis_b, m_glass_b)
+                if use_fd and real_b_hf is not None and m_tis_hf is not None and m_glass_hf is not None:
+                    self.chrom_loss.update_real_stats(real_b, m_tis_b, m_glass_b, update_lap=False, update_macro=True)
+                    self.chrom_loss.update_real_stats(real_b_hf, m_tis_hf, m_glass_hf, update_lap=True, update_macro=False)
+                else:
+                    self.chrom_loss.update_real_stats(real_b, m_tis_b, m_glass_b)
             if self.lambda_fold_cap > 0.0 and m_tis_b is not None and m_glass_b is not None:
                 self.fold_cap_loss.update_real_stats(real_b, m_tis_b, m_glass_b)
+            if self.lambda_gi_cytology > 0.0 and m_tis_b is not None and m_glass_b is not None:
+                self.gi_cytology_loss.update_real_stats(real_b, m_tis_b, m_glass_b)
 
             with ac:
                 with torch.no_grad(), _freeze_bn_stats(self.G):
@@ -843,11 +997,19 @@ class SotaV5Trainer(Trainer):
                     fake_b,
                     stochastic=True,
                     wavelet_disc=self.wavelet_disc,
+                    swd_use_global=self.he_native_hf_only,
+                    patch_s1_only=self.he_native_hf_only,
+                    skip_proj_native=self.he_native_hf_only,
                 )
                 d_fake_g = g_pack["logits"]
                 if self.gan_loss_mode == "r3gan":
                     d_real_ref = _real_ref_logits_zero_vit(
-                        self.D, real_b, real_proj_feats_det, wavelet_disc=self.wavelet_disc
+                        self.D,
+                        real_b,
+                        real_proj_feats_det,
+                        wavelet_disc=self.wavelet_disc,
+                        real_b_wave=(real_b_hf if use_fd else None),
+                        patch_s1_only=self.he_native_hf_only,
                     )
                     loss_gan = self.r3gan.g_loss(d_fake_g, d_real_ref)
                 else:
@@ -902,7 +1064,7 @@ class SotaV5Trainer(Trainer):
                     else:
                         loss_g = loss_g + self.lambda_swd * loss_swd
 
-                # Beer-Lambert Chromatin Contrast Loss (0.0 glass grad)
+                # Beer-Lambert Chromatin Contrast Loss (0.0 glass grad; FD split: lap from B_hf, macro from 30/30 B)
                 if (
                     self.lambda_chromatin > 0.0
                     and m_tis_a is not None
@@ -911,11 +1073,19 @@ class SotaV5Trainer(Trainer):
                     and m_glass_b is not None
                 ):
                     loss_chrom, chrom_logs = self.chrom_loss(
-                        fake_b, real_b, m_tis_a, m_glass_a, m_tis_b, m_glass_b
+                        fake_b,
+                        real_b,
+                        m_tis_a,
+                        m_glass_a,
+                        m_tis_b,
+                        m_glass_b,
+                        real_b_hf=(real_b_hf if use_fd else None),
+                        m_tis_hf=(m_tis_hf if use_fd else None),
+                        m_glass_hf=(m_glass_hf if use_fd else None),
                     )
                     loss_g = loss_g + self.lambda_chromatin * loss_chrom
 
-                # Upper-Tail Tissue-Fold Saturation Cap (0.0 glass grad, NX7 §2.2)
+                # Upper-Tail Tissue-Fold Saturation Cap (0.0 glass grad, full 30/30 cohort, NX7 §2.2)
                 if (
                     self.lambda_fold_cap > 0.0
                     and m_tis_a is not None
@@ -927,6 +1097,19 @@ class SotaV5Trainer(Trainer):
                         fake_b, real_b, m_tis_a, m_glass_a, m_tis_b, m_glass_b
                     )
                     loss_g = loss_g + self.lambda_fold_cap * loss_fold
+
+                # Wave-5.1 GI Cytology & Stray-Light Loss (0.0 glass grad, CARBON §2.3)
+                if (
+                    self.lambda_gi_cytology > 0.0
+                    and m_tis_a is not None
+                    and m_glass_a is not None
+                    and m_tis_b is not None
+                    and m_glass_b is not None
+                ):
+                    loss_gi, gi_logs = self.gi_cytology_loss(
+                        real_a, fake_b, real_b, m_tis_a, m_glass_a, m_tis_b, m_glass_b
+                    )
+                    loss_g = loss_g + self.lambda_gi_cytology * loss_gi
 
                 # Eroded empty-glass chroma/darkness guard
                 if lambda_glass > 0.0 and m_glass_a is not None:
@@ -986,15 +1169,19 @@ class SotaV5Trainer(Trainer):
             "swd": float(loss_swd.detach().item()),
             "chrom": float(loss_chrom.detach().item()),
             "fold_cap": float(loss_fold.detach().item()),
+            "gi_cyto": float(loss_gi.detach().item()),
             "lr": lr,
             "lr_d": lr * self.lr_d_mult,
             "burnin": 1.0 if in_burnin else 0.0,
         }
+        if use_fd:
+            vals["fd_dual_stream"] = 1.0
         if float(getattr(a, "lambda_glass", 0.0)) > 0.0:
             vals["glass_reg"] = float(loss_glass.detach().item())
         vals.update(gp_logs)
         vals.update(chrom_logs)
         vals.update(fold_logs)
+        vals.update(gi_logs)
         vals.update(p2_logs)
         if self.freeze.is_active:
             vals.update(self.freeze.log_dict(self.it, lr))
@@ -1017,44 +1204,109 @@ class SotaV5Trainer(Trainer):
             float(getattr(a, "tho_gain_max", 1.20)),
         )
 
-        # Optional Stratified Tissue-Masked Focus-Quantile Gate on H&E train bank
-        he_focus_w: Optional[np.ndarray] = None
-        focus_drop = float(getattr(a, "focus_gate_drop_pct", 20.0))
-        if focus_drop > 0.0:
-            abs_min = float(getattr(a, "focus_gate_abs_min", -1.0))
-            he_focus_w, qc = compute_he_bank_focus_weights(
-                Path(a.bank_dir),
+        use_curriculum = bool(getattr(a, "use_curriculum", 0))
+        curric_update_every = max(1, int(getattr(a, "curriculum_update_every", 200)))
+        curric_ds_handle = None
+
+        if use_curriculum:
+            from .curriculum_sampler import CurriculumBankDataset, CurriculumWeightConfig
+
+            pat_pow = float(getattr(a, "curriculum_patient_power", 0.5))
+            # When he_native_hf_only=1, keep ALL 30/30 patients (both native 3840 & 2688) for full-cohort
+            # color/semantics while gating HF branches strictly on B_is_native == 1!
+            cfg_b = CurriculumWeightConfig(
+                patient_power=pat_pow,
+                enable_nyquist_gate=(not self.he_native_hf_only),
+                upscaled_weight=1.0 if self.he_native_hf_only else (
+                    0.0 if bool(getattr(a, "he_native_only", False)) else float(getattr(a, "he_upscaled_weight", 0.0))
+                ),
+                focus_drop_pct=float(getattr(a, "focus_gate_drop_pct", 20.0)),
+                focus_soft_gamma=float(getattr(a, "focus_gate_gamma", 0.35)),
+            )
+            cfg_a = CurriculumWeightConfig(
+                patient_power=pat_pow,
+                enable_nyquist_gate=False,
+                focus_drop_pct=5.0,
+                abs_min_lap_tissue=10.0,
+                focus_soft_gamma=0.15,
+            )
+            cfg_b_hf = (
+                CurriculumWeightConfig(
+                    patient_power=pat_pow,
+                    enable_nyquist_gate=True,
+                    upscaled_weight=0.0,
+                    focus_drop_pct=float(getattr(a, "focus_gate_drop_pct", 20.0)),
+                    focus_soft_gamma=float(getattr(a, "focus_gate_gamma", 0.35)),
+                )
+                if self.he_native_hf_only
+                else None
+            )
+            curric_ds = CurriculumBankDataset(
+                a.bank_dir,
                 "train",
-                a.mag,
-                drop_pct=focus_drop,
-                abs_min_lap=(abs_min if abs_min >= 0.0 else None),
-                soft_gamma=float(getattr(a, "focus_gate_gamma", 0.35)),
+                a.crop,
+                mag=a.mag,
+                cfg_a=cfg_a,
+                cfg_b=cfg_b,
+                dual_he_hf_stream=self.he_native_hf_only,
+                cfg_b_hf=cfg_b_hf,
+                return_indices=False,
                 cache_dir=self.run,
                 device=self.dev,
+                length=max(a.batch, remaining * a.batch),
+                augment=True,
+                seed=a.seed,
+                offset=self.it * a.batch,
+                tho_gain_range=tho_gain_range,
+                he_native_only=(False if self.he_native_hf_only else bool(getattr(a, "he_native_only", False))),
+                he_upscaled_weight=(1.0 if self.he_native_hf_only else float(getattr(a, "he_upscaled_weight", 1.0))),
             )
-            print(f"[focus_gate] {json.dumps(qc)}", flush=True)
-            if self.drive and (self.run / "train_focus_gate_qc.json").exists():
-                try:
-                    _atomic_copy(
-                        self.run / "train_focus_gate_qc.json",
-                        self.drive / "train_focus_gate_qc.json",
-                    )
-                except OSError:
-                    pass
+            curric_ds.set_step(self.it, a.iters)
+            print(f"[curriculum_he] {json.dumps(curric_ds.last_diag_b)}", flush=True)
+            if self.he_native_hf_only and getattr(curric_ds, "last_diag_b_hf", None):
+                print(f"[curriculum_he_hf] {json.dumps(curric_ds.last_diag_b_hf)}", flush=True)
+            train_ds: Any = curric_ds
+            curric_ds_handle = curric_ds
+        else:
+            # Optional Stratified Tissue-Masked Focus-Quantile Gate on H&E train bank
+            he_focus_w: Optional[np.ndarray] = None
+            focus_drop = float(getattr(a, "focus_gate_drop_pct", 20.0))
+            if focus_drop > 0.0:
+                abs_min = float(getattr(a, "focus_gate_abs_min", -1.0))
+                he_focus_w, qc = compute_he_bank_focus_weights(
+                    Path(a.bank_dir),
+                    "train",
+                    a.mag,
+                    drop_pct=focus_drop,
+                    abs_min_lap=(abs_min if abs_min >= 0.0 else None),
+                    soft_gamma=float(getattr(a, "focus_gate_gamma", 0.35)),
+                    cache_dir=self.run,
+                    device=self.dev,
+                )
+                print(f"[focus_gate] {json.dumps(qc)}", flush=True)
+                if self.drive and (self.run / "train_focus_gate_qc.json").exists():
+                    try:
+                        _atomic_copy(
+                            self.run / "train_focus_gate_qc.json",
+                            self.drive / "train_focus_gate_qc.json",
+                        )
+                    except OSError:
+                        pass
 
-        train_ds = FocusWeightedBankDataset(
-            a.bank_dir,
-            "train",
-            a.crop,
-            length=max(a.batch, remaining * a.batch),
-            augment=True,
-            seed=a.seed,
-            offset=self.it * a.batch,
-            tho_gain_range=tho_gain_range,
-            he_native_only=bool(getattr(a, "he_native_only", False)),
-            he_upscaled_weight=float(getattr(a, "he_upscaled_weight", 1.0)),
-            he_focus_weights=he_focus_w,
-        )
+            train_ds = FocusWeightedBankDataset(
+                a.bank_dir,
+                "train",
+                a.crop,
+                length=max(a.batch, remaining * a.batch),
+                augment=True,
+                seed=a.seed,
+                offset=self.it * a.batch,
+                tho_gain_range=tho_gain_range,
+                he_native_only=(False if self.he_native_hf_only else bool(getattr(a, "he_native_only", False))),
+                he_upscaled_weight=(1.0 if self.he_native_hf_only else float(getattr(a, "he_upscaled_weight", 1.0))),
+                he_focus_weights=he_focus_w,
+                dual_stream_native_hf=self.he_native_hf_only,
+            )
         val_ds = BankDataset(a.bank_dir, "val", a.crop, augment=False, seed=a.seed)
         loader = torch.utils.data.DataLoader(
             train_ds,
@@ -1107,10 +1359,14 @@ class SotaV5Trainer(Trainer):
                     except StopIteration:
                         pair_iter = iter(pair_loader)
                         pbatch = next(pair_iter)
+                if curric_ds_handle is not None and self.it > 0 and (self.it % curric_update_every == 0):
+                    curric_ds_handle.set_step(self.it, a.iters)
+                b_hf = batch.get("B_hf")
                 vals = self.step(
                     batch["A"].to(self.dev, non_blocking=True),
                     batch["B"].to(self.dev, non_blocking=True),
                     pair_batch=pbatch,
+                    real_b_hf=(b_hf.to(self.dev, non_blocking=True) if isinstance(b_hf, torch.Tensor) else None),
                 )
                 is_final = self.it == a.iters
                 if a.log_every > 0 and (self.it % a.log_every == 0 or is_final):
@@ -1179,6 +1435,27 @@ def build_argparser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--fold-cap-min-od", type=float, default=1.28)
     ap.add_argument("--fold-cap-quantile", type=float, default=0.99)
+    ap.add_argument(
+        "--lambda-gi-cytology",
+        type=float,
+        default=0.0,
+        help="Wave-5.1 GICytologyStrayLightLoss weight (stray-light fold + goblet + pure-Eosin + clock-face; 0.20 recommended)",
+    )
+    ap.add_argument("--gi-cytology-deadzone", type=float, default=0.06)
+    ap.add_argument(
+        "--he-native-hf-only",
+        type=int,
+        default=0,
+        help="Frequency-Decoupled Full-Cohort + Native-3840 HF gating (1=30/30 BN for Kaiko-global/SWD, native-3840 for HF D & Chromatin)",
+    )
+    ap.add_argument(
+        "--use-curriculum",
+        type=int,
+        default=0,
+        help="Enable patient-balanced CurriculumBankDataset (1/sqrt(N_p) + 7 GI strata + Nyquist/Focus gate)",
+    )
+    ap.add_argument("--curriculum-update-every", type=int, default=200)
+    ap.add_argument("--curriculum-patient-power", type=float, default=0.5)
     ap.add_argument("--d-wavelet", type=int, default=0, help="Enable 2-level HaarWaveletHFDiscriminator (1/0)")
     ap.add_argument("--d-burnin-iters", type=int, default=250, help="D/Fm burn-in iterations freezing G & G_ema")
     ap.add_argument("--lr-d-mult", type=float, default=0.5, help="TTUR discriminator LR multiplier (lr_D = mult * lr_G)")

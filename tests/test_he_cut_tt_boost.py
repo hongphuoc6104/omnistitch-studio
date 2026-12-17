@@ -22,14 +22,18 @@ if str(REPO_ROOT) not in sys.path:
 from tools.vs_methods.he_cut.networks import ResnetGenerator  # noqa: E402
 from tools.vs_methods.he_cut.tt_boost import (  # noqa: E402
     boosted_infer_fov,
+    calibrate_patient_conformal_threshold,
+    compute_hybrid_hallucination_score,
     compute_optical_trust_bundle,
     compute_optical_trust_map,
     d4_invert_tensor,
     d4_transform_tensor,
     detect_wsi_warp_border_mask,
+    estimate_static_sensor_dust_map,
     main as tt_boost_main,
     normalize_source_tho_illumination,
     od_equivariant_tta_predict,
+    resolve_target_luma,
 )
 
 
@@ -380,6 +384,75 @@ class TestOpticalTTBoost(unittest.TestCase):
             got_out = normalize_source_tho_illumination(hal_u8, out=mm)
             self.assertIs(got_out, mm)
             self.assertTrue(np.array_equal(np.asarray(mm), ref_out))
+
+    def test_wave51_self_calibration_v2_dry_mie_wb_sensor_dust_halluc_and_conformal(self) -> None:
+        # 1) Magnification-matched target_luma: 4X/SR -> 0.62, 10X -> 0.72
+        self.assertAlmostEqual(resolve_target_luma("4X"), 0.62, places=4)
+        self.assertAlmostEqual(resolve_target_luma("SR_2.5X"), 0.62, places=4)
+        self.assertAlmostEqual(resolve_target_luma("10X"), 0.72, places=4)
+        self.assertAlmostEqual(resolve_target_luma(None), 0.69, places=4)
+
+        hal_u8, _, glass_m = _make_vignetted_lamp_tho(h=160, w=192, vig_strength=0.18, seed=61)
+        out_4x, info_4x = normalize_source_tho_illumination(hal_u8, mag="4X", return_info=True)
+        out_10x, info_10x = normalize_source_tho_illumination(hal_u8, mag="10X", return_info=True)
+        self.assertAlmostEqual(info_4x["target_luma"], 0.62, places=4)
+        self.assertAlmostEqual(info_10x["target_luma"], 0.72, places=4)
+        lum_4x = float((out_4x[glass_m].astype(np.float32) / 255.0).mean())
+        lum_10x = float((out_10x[glass_m].astype(np.float32) / 255.0).mean())
+        self.assertLess(lum_4x, lum_10x - 0.06)
+
+        # 2) Rank-1 Dry-Tissue Achromatic Mie Ray WB at glass_frac == 0.0% under Halogen 3200K lamp
+        rng = np.random.default_rng(73)
+        yy, xx = np.meshgrid(np.linspace(-1.0, 1.0, 160), np.linspace(-1.0, 1.0, 160), indexing="ij")
+        mie = np.clip(0.32 + 0.08 * np.sin(xx * 25.0) * np.cos(yy * 25.0) + rng.normal(0.0, 0.045, (160, 160)), 0.14, 0.44)
+        lamp = np.array([1.22, 1.00, 0.70], dtype=np.float32).reshape(1, 1, 3)
+        dense_hal = np.clip(mie[..., None] * lamp * 255.0, 0.0, 255.0).astype(np.uint8)
+        corr_dense, info_d = normalize_source_tho_illumination(dense_hal, mag="10X", return_info=True)
+        self.assertFalse(info_d["valid_anchor"])
+        self.assertEqual(info_d["wb_fallback_mode"], "rank1_dry_mie_wb")
+        raw_rb = abs(float(dense_hal[..., 0].mean() - dense_hal[..., 2].mean()))
+        cor_rb = abs(float(corr_dense[..., 0].mean() - corr_dense[..., 2].mean()))
+        self.assertLess(cor_rb, raw_rb * 0.25)
+
+        # 3) Stationary CMOS sensor dust isolation across M=7 shifting 100%-dense tissue FOVs
+        frames = []
+        gy, gx = np.ogrid[:96, :96]
+        sensor_spot = ((gy - 44) ** 2 + (gx - 52) ** 2) <= 9
+        for k in range(7):
+            # Random moving dense tissue texture across each FOV
+            bg = np.clip(0.48 + 0.06 * np.sin((gx + k * 19) * 0.35) * np.cos((gy + k * 13) * 0.35), 0.22, 0.70)
+            frm = np.stack([bg, bg, bg], axis=-1).astype(np.float32)
+            frm[sensor_spot] *= 0.45  # stationary semi-opaque CMOS dust donut on top of tissue!
+            frames.append(np.clip(frm * 255.0, 0.0, 255.0).astype(np.uint8))
+        d_trans, dust_mask = estimate_static_sensor_dust_map(frames)
+        self.assertTrue(bool(dust_mask[44, 52]))
+        self.assertLess(float(d_trans[44, 52]), 0.65)
+        self.assertGreater(float(d_trans[~sensor_spot].mean()), 0.98)
+
+        # 4) Zero-GT Hybrid Hallucination Score S_halluc(x, y)
+        tho_clean = np.full((128, 128, 3), 178, dtype=np.uint8)
+        tho_clean[20:108, 20:108] = 128
+        he_clean = np.full((128, 128, 3), 180, dtype=np.uint8)
+        he_clean[20:108, 20:108] = np.array([196, 128, 172], dtype=np.uint8)
+        he_hal = he_clean.copy()
+        he_hal[54:74, 54:74] = np.array([15, 25, 245], dtype=np.uint8)  # neon cobalt hallucination
+        u_max = np.zeros((128, 128), dtype=np.float32)
+        u_max[54:74, 54:74] = 0.60
+        s_clean, sum_clean = compute_hybrid_hallucination_score(tho_clean, he_clean, u_max_od=None, mag="10X")
+        s_hal, sum_hal = compute_hybrid_hallucination_score(tho_clean, he_hal, u_max_od=u_max, mag="10X")
+        self.assertGreater(float(s_hal[54:74, 54:74].mean()), float(s_clean[54:74, 54:74].mean()) * 5.0)
+        self.assertGreater(sum_hal["s_halluc_p95"], sum_clean["s_halluc_p95"])
+
+        # 5) Patient-Clustered Conformal Risk Control (C=5 val patients, alpha_cluster=0.20)
+        p_scores = [[0.05, 0.08, 0.12, 0.55, 0.72] for _ in range(5)]
+        p_errors = [[0.0, 0.0, 0.0, 1.0, 1.0] for _ in range(5)]
+        crc = calibrate_patient_conformal_threshold(p_scores, p_errors, alpha_cluster=0.20)
+        self.assertTrue(crc["feasible"])
+        self.assertEqual(crc["c_patients"], 5)
+        self.assertLessEqual(crc["finite_sample_upper_risk"], 0.20)
+        self.assertEqual(crc["empirical_cluster_risk"], 0.0)
+        self.assertGreaterEqual(crc["tau_hat"], 0.12)
+        self.assertLess(crc["tau_hat"], 0.55)
 
 
 if __name__ == "__main__":

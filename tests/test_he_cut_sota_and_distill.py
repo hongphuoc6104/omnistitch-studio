@@ -36,6 +36,7 @@ from tools.vs_methods.he_cut.proj_disc import build_discriminator  # noqa: E402
 from tools.vs_methods.he_cut.sota_plugins import (  # noqa: E402
     BeerLambertChromatinContrastLoss,
     BoundedBeerLambertResidualHead,
+    GICytologyStrayLightLoss,
     HaarWaveletHFDiscriminator,
     R3GANProjLoss,
     TissueFoldSaturationCapLoss,
@@ -47,6 +48,7 @@ from tools.vs_methods.he_cut.sota_plugins import (  # noqa: E402
     rpgan_d_loss,
     rpgan_g_loss,
     stratified_focus_quantile_gate,
+    tail_squirrel_od_loss,
     tissue_masked_laplacian_var,
     zero_centered_gp,
 )
@@ -1000,6 +1002,153 @@ class TestRealtimeStudentsAndDistill(unittest.TestCase):
             self.assertEqual(t2.it, 2)
             self.assertTrue(t2._warm_started)
             self.assertGreater(len(t2.opt_d_reg.state), 0)
+
+    def test_wave51_gi_cytology_straylight_and_tail_squirrel_losses(self) -> None:
+        torch.manual_seed(211)
+        # 1) GICytologyStrayLightLoss: bf16-safe, 0.000000 glass grad, fold crush penalty, 4X/10X resize support
+        gi = GICytologyStrayLightLoss(mag="10X", deadzone=0.06, min_tissue_px=128)
+        h, w = 96, 96
+        real_u8 = _make_synthetic_he_patch(size=h, border=True, blur_sigma=0.0, seed=77)
+        tho_u8 = _make_synthetic_tho_patch(size=h, seed=78)
+        t_real = torch.from_numpy(real_u8).permute(2, 0, 1).unsqueeze(0).float() / 127.5 - 1.0
+        t_tho = torch.from_numpy(tho_u8).permute(2, 0, 1).unsqueeze(0).float() / 127.5 - 1.0
+        m_tis = torch.zeros(1, 1, h, w)
+        m_tis[:, :, :, int(w * 0.50) :] = 1.0
+        m_glass = 1.0 - m_tis
+
+        # Inject a dark crushed tissue fold inside tissue -> positive fold penalty, 0.000000 glass grad!
+        t_fold = t_real.clone()
+        t_fold[:, :, 24:72, 60:86] = -0.96
+        t_fold = t_fold.detach().requires_grad_(True)
+        with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+            l_gi, logs_gi = gi(t_tho, t_fold, t_real, m_tis, m_glass, m_tis, m_glass)
+        l_gi.backward()
+        self.assertTrue(torch.isfinite(l_gi).item())
+        self.assertGreater(float(l_gi.item()), 0.05)
+        self.assertIn("gi_fold_ratio", logs_gi)
+        self.assertIn("gi_clock_ratio", logs_gi)
+        self.assertEqual(float(t_fold.grad[:, :, :, : int(w * 0.50)].abs().max().item()), 0.0)
+        self.assertGreater(float(t_fold.grad[:, :, :, int(w * 0.50) :].abs().max().item()), 0.0)
+
+        # Cross-NA SR shape compatibility (4X tho 32x32 vs 10X fake 96x96)
+        t_tho_4x = torch.nn.functional.interpolate(t_tho, size=(32, 32), mode="bilinear", align_corners=False)
+        l_gi_sr, _ = gi(t_tho_4x, t_real.clone().requires_grad_(True), t_real, m_tis, m_glass, m_tis, m_glass)
+        self.assertTrue(torch.isfinite(l_gi_sr).item())
+
+        # 2) tail_squirrel_od_loss: ~0 on exact match, strong localized gradient on 10x10 hallucinated nucleus!
+        ref_10x = torch.from_numpy(_make_synthetic_he_patch(size=80, border=False, seed=81)).permute(
+            2, 0, 1
+        ).unsqueeze(0).float() / 127.5 - 1.0
+        mt_80 = torch.ones(1, 1, 80, 80)
+        mg_80 = torch.zeros(1, 1, 80, 80)
+        l_eq, sq_eq = tail_squirrel_od_loss(ref_10x.clone().requires_grad_(True), ref_10x, (32, 32), m_tissue=mt_80, m_glass=mg_80)
+        self.assertLess(float(l_eq.item()), 1e-4)
+        self.assertGreater(sq_eq["sq_rsp"], 0.99)
+
+        pred_hal = ref_10x.clone()
+        pred_hal[:, 0, 34:46, 34:46] = -0.80  # localized 12x12 purple hallucination
+        pred_hal[:, 1, 34:46, 34:46] = -0.88
+        pred_hal[:, 2, 34:46, 34:46] = 0.05
+        pred_hal = pred_hal.detach().requires_grad_(True)
+        with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+            l_hal, sq_hal = tail_squirrel_od_loss(pred_hal, ref_10x, (32, 32), m_tissue=mt_80, m_glass=mg_80, top_frac=0.02)
+        l_hal.backward()
+        self.assertTrue(torch.isfinite(l_hal).item())
+        self.assertGreater(float(l_hal.item()), 0.05)
+        self.assertGreater(sq_hal["sq_tail_od"], 0.15)
+        g_spot = float(pred_hal.grad[:, :, 34:46, 34:46].abs().mean().item())
+        g_bg = float(pred_hal.grad[:, :, 4:16, 4:16].abs().mean().item())
+        self.assertGreater(g_spot, g_bg * 10.0)
+
+    def test_wave51_frequency_decoupled_dual_stream_curriculum_and_sr_v3_weapons(self) -> None:
+        torch.manual_seed(223)
+        with tempfile.TemporaryDirectory(prefix="test_w51_fd_") as tmp:
+            root = Path(tmp)
+            bank_dir = root / "bank_4x_mixed"
+            run_dir = root / "run_v51_fd"
+            _create_synthetic_bank(bank_dir, n_train=12, n_val=4, size=96)
+            # Mark half as native 3840 (sharp) and half as upscaled 2688 (blurred)
+            he_arr = np.load(str(bank_dir / "train_he.npy"))
+            is_nat = np.array([1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0], dtype=np.uint8)
+            for i in range(6, 12):
+                he_arr[i] = cv2.GaussianBlur(he_arr[i], (0, 0), sigmaX=2.2)
+            np.save(str(bank_dir / "train_he.npy"), he_arr)
+            np.save(str(bank_dir / "train_he_is_native.npy"), is_nat)
+
+            ap = build_v5_argparser()
+            args = ap.parse_args(
+                [
+                    "--mag", "4X", "--bank-dir", str(bank_dir), "--run-dir", str(run_dir),
+                    "--iters", "3", "--batch", "2", "--crop", "64", "--ngf", "16", "--ndf", "16",
+                    "--d-type", "both", "--proj-backbone", "tiny", "--proj-head-ch", "16", "--proj-input-size", "48",
+                    "--proj-dual-scale", "1", "--num-patches", "16", "--r3-reg-every", "1",
+                    "--d-wavelet", "0", "--he-native-hf-only", "1", "--use-curriculum", "1",
+                    "--lambda-gi-cytology", "0.20", "--d-burnin-iters", "1",
+                    "--amp", "0", "--workers", "0", "--log-every", "1",
+                    "--panel-every", "0", "--eval-every", "0", "--ckpt-every", "3",
+                ]
+            )
+            tr = SotaV5Trainer(args)
+            # TRAP-FD-03: HaarWaveletHFDiscriminator auto-enabled when --he-native-hf-only 1!
+            self.assertIsNotNone(tr.wavelet_disc)
+            tr.fit()
+            self.assertEqual(tr.it, 3)
+            log_rows = [json.loads(line) for line in (run_dir / "log.jsonl").read_text(encoding="utf-8").strip().splitlines()]
+            self.assertEqual(log_rows[-1].get("fd_dual_stream"), 1.0)
+            self.assertTrue(math.isfinite(log_rows[-1]["gi_cyto"]))
+            self.assertIn("r1_wave", log_rows[-1])
+            self.assertGreater(log_rows[-1]["r1_wave"], 0.0)
+
+            # Verify BeerLambertChromatinContrastLoss FD split: ema_lap_h tracks native HF, ema_gap_h tracks full cohort
+            crit = BeerLambertChromatinContrastLoss(mag="4X", deadzone=0.05)
+            sharp_ref = _make_synthetic_he_patch(size=96, border=False, blur_sigma=0.0, seed=303)
+            blur_ref = cv2.GaussianBlur(sharp_ref, (0, 0), sigmaX=2.2)
+            t_sharp = torch.from_numpy(sharp_ref).permute(2, 0, 1).unsqueeze(0).float() / 127.5 - 1.0
+            t_blur = torch.from_numpy(blur_ref).permute(2, 0, 1).unsqueeze(0).float() / 127.5 - 1.0
+            mt = torch.ones(1, 1, 96, 96)
+            mg = torch.zeros(1, 1, 96, 96)
+            crit(t_sharp.clone().requires_grad_(True), t_blur, mt, mg, mt, mg, real_b_hf=t_sharp, m_tis_hf=mt, m_glass_hf=mg)
+            crit_blur_only = BeerLambertChromatinContrastLoss(mag="4X", deadzone=0.05)
+            crit_blur_only.update_real_stats(t_blur, mt, mg)
+            self.assertGreater(float(crit.ema_lap_h.item()), float(crit_blur_only.ema_lap_h.item()) * 1.5)
+            self.assertAlmostEqual(float(crit.ema_gap_h.item()), float(crit_blur_only.ema_gap_h.item()), places=5)
+
+            # Verify SRStage2V3Trainer with Wave-5.1 Tail-SQUIRREL + GI-Cytology + Curriculum
+            sr_bank = root / "sr_bank"
+            sr_bank.mkdir(parents=True)
+            tr_x4 = np.stack([_make_synthetic_tho_patch(size=32, seed=50 + i) for i in range(4)])
+            tr_y10 = np.stack([_make_synthetic_he_patch(size=80, seed=60 + i) for i in range(4)])
+            tr_mt = np.full((4, 80, 80), 255, dtype=np.uint8)
+            tr_mg = np.zeros((4, 80, 80), dtype=np.uint8)
+            np.save(str(sr_bank / "train_sr_x4x.npy"), tr_x4)
+            np.save(str(sr_bank / "train_sr_y10x_he.npy"), tr_y10)
+            np.save(str(sr_bank / "train_sr_m_tissue.npy"), tr_mt)
+            np.save(str(sr_bank / "train_sr_m_glass.npy"), tr_mg)
+            sr_run = root / "run_sr_v31"
+            sr_args = build_sr_v3_argparser().parse_args(
+                [
+                    "--sr-arch", "convnext_liif_25x", "--bank-dir", str(sr_bank), "--run-dir", str(sr_run),
+                    "--iters", "2", "--batch", "2", "--workers", "0", "--ngf", "16", "--n-blocks", "2", "--ndf", "16",
+                    "--d-type", "patch", "--d-burnin-iters", "1", "--r3-reg-every", "1",
+                    "--lambda-dists", "0.0", "--lambda-tail-squirrel", "0.25", "--lambda-gi-cytology", "0.15",
+                    "--use-curriculum", "1", "--log-every", "1", "--panel-every", "0", "--eval-every", "0",
+                    "--save-every", "2", "--amp", "0",
+                ]
+            )
+            sr_tr = SRStage2V3Trainer(sr_args)
+            sr_tr.fit()
+            self.assertEqual(sr_tr.it, 2)
+            sr_last = json.loads((sr_run / "log.jsonl").read_text(encoding="utf-8").strip().splitlines()[-1])
+            self.assertIn("sq_tail_od", sr_last)
+            self.assertIn("sq_rsp", sr_last)
+            self.assertIn("gi_cyto", sr_last)
+            prev_sq = sr_tr.eff_lambda_tail_squirrel
+            sr_tr.trigger_auto_damp("w51_test")
+            self.assertGreater(sr_tr.eff_lambda_tail_squirrel, prev_sq)
+            sr_tr.save()
+            sr_tr2 = SRStage2V3Trainer(sr_args)
+            self.assertTrue(sr_tr2.try_resume())
+            self.assertAlmostEqual(sr_tr2.eff_lambda_tail_squirrel, sr_tr.eff_lambda_tail_squirrel, places=6)
 
 
 if __name__ == "__main__":

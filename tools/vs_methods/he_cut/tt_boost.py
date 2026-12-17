@@ -198,10 +198,25 @@ def _estimate_clean_glass_mask_proxy(
     return glass
 
 
+def resolve_target_luma(mag: Optional[str] = None, target_luma: Optional[float] = None) -> float:
+    """Resolve magnification-matched working-point glass luminance (4X/SR -> 0.62, 10X -> 0.72)."""
+    if target_luma is not None:
+        return float(target_luma)
+    if mag is None:
+        return 0.69
+    m = str(mag).strip().upper()
+    if m.startswith("4X") or "SR" in m:
+        return 0.62
+    if m.startswith("10X"):
+        return 0.72
+    return 0.69
+
+
 def normalize_source_tho_illumination(
     img_u8: np.ndarray,
     *,
-    target_luma: float = 0.69,
+    mag: Optional[str] = None,
+    target_luma: Optional[float] = None,
     target_glass_chroma: Tuple[float, float, float] = DEFAULT_CANONICAL_GLASS_CHROMA,
     wb_strength: float = 1.0,
     gain_min: float = 0.65,
@@ -212,6 +227,7 @@ def normalize_source_tho_illumination(
     min_glass_frac: float = 0.03,
     valid_mask: Optional[np.ndarray] = None,
     out: Optional[np.ndarray] = None,
+    allow_dry_mie_wb_fallback: bool = True,
     return_info: bool = False,
 ) -> Union[np.ndarray, Tuple[np.ndarray, Dict[str, Any]]]:
     """Flatten 2D quadratic vignette + adaptively align glass white balance on source THÔ.
@@ -219,12 +235,14 @@ def normalize_source_tho_illumination(
     Uses blank-free Huber-IRLS 2D quadratic log-luminance fitting strictly on eroded clean
     glass plus a spatially-constant, luminance-neutral lamp chromaticity gain so halogen
     yellow / LED blue microscope drift is neutralized while preserving 100% of local tissue
-    Mie scattering contrast. Processes row-chunks directly without materializing a full-res
-    float32 copy (supports caller-supplied disk-backed ``out`` memmap for gigapixel WSIs).
+    Mie scattering contrast. When ``glass_frac < min_glass_frac`` (e.g. 100% dense tissue),
+    activates the Rank-1 Dry-Tissue Achromatic Mie Ray WB fallback whenever significant lamp
+    chromaticity cast is detected. Supports caller-supplied disk-backed ``out`` memmap.
     """
     if img_u8.ndim != 3 or img_u8.shape[2] != 3:
         raise ValueError(f"Expected RGB image (H, W, 3), got shape {img_u8.shape}")
 
+    eff_target_luma = resolve_target_luma(mag=mag, target_luma=target_luma)
     is_u8 = img_u8.dtype == np.uint8
     h, w = int(img_u8.shape[0]), int(img_u8.shape[1])
 
@@ -251,15 +269,60 @@ def normalize_source_tho_illumination(
     lum = (0.299 * sm[..., 0] + 0.587 * sm[..., 1] + 0.114 * sm[..., 2]).astype(np.float64)
 
     if glass_frac < float(min_glass_frac) or int(glass.sum()) < 48:
+        wb_fb = np.ones(3, dtype=np.float32)
+        fb_mode = "identity"
+        eff_wb = float(np.clip(wb_strength, 0.0, 1.0))
+        if allow_dry_mie_wb_fallback and eff_wb > 1e-6:
+            # Rank-1 Dry-Tissue Achromatic Mie Ray WB (CARBON §3.2(3)):
+            # Smooth interior dry tissue has near-zero pigment absorption -> median RGB ratio reveals pure lamp tint.
+            gx = cv2.Sobel(lum.astype(np.float32), cv2.CV_32F, 1, 0, ksize=3)
+            gy = cv2.Sobel(lum.astype(np.float32), cv2.CV_32F, 0, 1, ksize=3)
+            grad = np.hypot(gx, gy)
+            g_thr = float(np.percentile(grad, 65.0))
+            interior = (lum >= 0.16) & (lum <= 0.90) & (grad <= max(g_thr, 1e-3))
+            if vm_sm is not None:
+                interior &= vm_sm
+            if int(interior.sum()) >= 64:
+                med_rgb = np.median(sm[interior], axis=0).astype(np.float64)
+                med_lum = max(0.05, float(0.299 * med_rgb[0] + 0.587 * med_rgb[1] + 0.114 * med_rgb[2]))
+                cur_chroma = np.clip(med_rgb / med_lum, 0.25, 2.50)
+                tgt_arr = np.asarray(target_glass_chroma, dtype=np.float64)
+                tgt_lum = max(0.05, float(0.299 * tgt_arr[0] + 0.587 * tgt_arr[1] + 0.114 * tgt_arr[2]))
+                tgt_chroma = tgt_arr / tgt_lum
+                # Activate only on genuine lamp color cast (preserves bit-exact identity on neutral dense crops)
+                if float(np.max(np.abs(cur_chroma - tgt_chroma))) > 0.04:
+                    raw_wb = np.power(tgt_chroma / cur_chroma, eff_wb)
+                    lo_wb, hi_wb = float(wb_gain_bounds[0]), float(wb_gain_bounds[1])
+                    wb_c = np.clip(raw_wb, lo_wb, hi_wb)
+                    wb_lum = max(0.05, float(0.299 * wb_c[0] + 0.587 * wb_c[1] + 0.114 * wb_c[2]))
+                    wb_fb = np.clip(wb_c / wb_lum, lo_wb, hi_wb).astype(np.float32)
+                    fb_mode = "rank1_dry_mie_wb"
+
         info = {
             "valid_anchor": False,
+            "wb_fallback_mode": fb_mode,
             "clean_glass_frac": round(glass_frac, 4),
             "vignette_drop_pct": 0.0,
-            "wb_gains": [1.0, 1.0, 1.0],
-            "target_luma": float(target_luma),
-            "coeffs": [math.log(max(float(target_luma), 1e-4)), 0.0, 0.0, 0.0, 0.0, 0.0],
+            "wb_gains": [round(float(x), 4) for x in wb_fb],
+            "target_luma": float(eff_target_luma),
+            "coeffs": [math.log(max(float(eff_target_luma), 1e-4)), 0.0, 0.0, 0.0, 0.0, 0.0],
         }
-        if out is not None:
+        if fb_mode == "rank1_dry_mie_wb":
+            dst_fb = out if out is not None else np.empty((h, w, 3), dtype=(np.uint8 if is_u8 else np.float32))
+            for rs in range(0, h, 512):
+                re = min(h, rs + 512)
+                blk_01 = (
+                    np.asarray(img_u8[rs:re], dtype=np.float32) / 255.0
+                    if is_u8
+                    else np.clip(np.asarray(img_u8[rs:re], dtype=np.float32), 0.0, 1.0)
+                )
+                adj = np.clip(blk_01 * wb_fb[None, None, :], 0.0, 1.0)
+                if is_u8:
+                    dst_fb[rs:re] = np.clip(adj * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+                else:
+                    dst_fb[rs:re] = adj.astype(np.float32)
+            res_out = dst_fb
+        elif out is not None:
             for rs in range(0, h, 512):
                 re = min(h, rs + 512)
                 out[rs:re] = img_u8[rs:re]
@@ -312,7 +375,7 @@ def normalize_source_tho_illumination(
     xs = np.linspace(-1.0, 1.0, w, dtype=np.float32)[None, :]
     ys_all = np.linspace(-1.0, 1.0, h, dtype=np.float32)
     c_f = coef.astype(np.float32)
-    t_lum = float(target_luma)
+    t_lum = float(eff_target_luma)
     g_lo, g_hi = float(gain_min), float(gain_max)
 
     for rs in range(0, h, 512):
@@ -341,6 +404,7 @@ def normalize_source_tho_illumination(
 
     info = {
         "valid_anchor": True,
+        "wb_fallback_mode": "clean_glass_anchor",
         "clean_glass_frac": round(glass_frac, 4),
         "vignette_drop_pct": round(vig_drop, 2),
         "wb_gains": [round(float(x), 4) for x in wb_gains],
@@ -348,6 +412,38 @@ def normalize_source_tho_illumination(
         "coeffs": [float(x) for x in coef],
     }
     return (dst, info) if return_info else dst
+
+
+def estimate_static_sensor_dust_map(
+    frames_rgb: Sequence[np.ndarray],
+    *,
+    hp_sigma: float = 11.0,
+    iqr_thresh: float = 0.12,
+    dust_drop_thresh: float = 0.08,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Separate stationary CMOS sensor dust ``D_sensor(u, v)`` from moving tissue across ``M >= 3`` FOVs.
+
+    Uses Temporal Median High-Pass Log-Residual (``CARBON_NBLM_CROSS_NA_AND_10X_V5.md`` §3.2(2) /
+    ``PMC7308847``) so stationary sensor-glass dust lying *on top of 100% dense tissue* is isolated
+    cleanly without requiring blank glass frames. Returns ``(transmittance_map_01, dust_mask_bool)``.
+    """
+    if len(frames_rgb) < 3:
+        raise ValueError(f"estimate_static_sensor_dust_map requires >= 3 frames, got {len(frames_rgb)}")
+    res_stack: List[np.ndarray] = []
+    for frm in frames_rgb:
+        f01 = frm.astype(np.float32) / 255.0 if frm.dtype == np.uint8 else np.clip(frm.astype(np.float32), 0.0, 1.0)
+        lum = (0.299 * f01[..., 0] + 0.587 * f01[..., 1] + 0.114 * f01[..., 2]).clip(0.02, 1.0)
+        log_l = np.log(lum)
+        low = cv2.GaussianBlur(log_l, (0, 0), sigmaX=float(hp_sigma), borderType=cv2.BORDER_REPLICATE)
+        res_stack.append((log_l - low).astype(np.float32))
+    arr = np.stack(res_stack, axis=0)  # (M, H, W)
+    med = np.median(arr, axis=0)
+    q75, q25 = np.percentile(arr, [75.0, 25.0], axis=0)
+    iqr = (q75 - q25).astype(np.float32)
+    stationary = (iqr < float(iqr_thresh)) & (med < -float(dust_drop_thresh))
+    log_d = np.where(stationary, np.clip(med, -1.6, 0.0), 0.0).astype(np.float32)
+    d_trans = np.exp(log_d).astype(np.float32)
+    return d_trans, stationary.astype(bool)
 
 
 # =============================================================================
@@ -855,6 +951,150 @@ def compute_optical_trust_bundle(
     )
 
 
+def compute_hybrid_hallucination_score(
+    tho_u8: np.ndarray,
+    virtual_he_u8: np.ndarray,
+    u_max_od: Optional[Union[np.ndarray, torch.Tensor]] = None,
+    *,
+    mag: str = "10X",
+    weights: Tuple[float, float, float] = (0.50, 0.25, 0.25),
+) -> Tuple[np.ndarray, Dict[str, float]]:
+    """Zero-GT Hybrid Hallucination Score ``S_halluc(x, y)`` (CARBON §1.3 Layer 4).
+
+    Fuses three orthogonal label-free signals:
+      1. ``U_max_od``: C4/D4 OD epistemic disagreement across symmetry views,
+      2. ``|v_perp . OD_I0(HE)|``: out-of-H&E-cone physical residual anchored to local ``I_0``,
+      3. ``AQuA-Lite 1-Step Destain Drift``: consistency between low-pass virtual H&E OD density
+         and source dry-tissue Mie attenuation on the 4X/input grid.
+    """
+    tho_01 = tho_u8.astype(np.float32) / 255.0 if tho_u8.dtype == np.uint8 else np.clip(tho_u8.astype(np.float32), 0.0, 1.0)
+    he_01 = (
+        virtual_he_u8.astype(np.float32) / 255.0
+        if virtual_he_u8.dtype == np.uint8
+        else np.clip(virtual_he_u8.astype(np.float32), 0.0, 1.0)
+    )
+    h_in, w_in = int(tho_01.shape[0]), int(tho_01.shape[1])
+    h_out, w_out = int(he_01.shape[0]), int(he_01.shape[1])
+
+    # 1) Epistemic U_max_od
+    if u_max_od is not None:
+        um = u_max_od.detach().float().cpu().numpy() if isinstance(u_max_od, torch.Tensor) else np.asarray(u_max_od, dtype=np.float32)
+        um = np.squeeze(um)
+        if um.ndim == 3:
+            um = um.mean(axis=0 if um.shape[0] <= 4 else -1)
+        u_out = np.maximum(0.0, _warp_2d_exact_3x3(um.astype(np.float32), (h_out, w_out), is_mask=False))
+    else:
+        u_out = np.zeros((h_out, w_out), dtype=np.float32)
+
+    # 2) I0-anchored off-cone Beer-Lambert residual
+    t_tho = torch.from_numpy(np.ascontiguousarray(tho_01.transpose(2, 0, 1))).unsqueeze(0)
+    with torch.no_grad():
+        mg_t, _ = compute_adaptive_tissue_glass_masks(t_tho)
+    m_glass_in = mg_t[0, 0].cpu().numpy() >= 0.50
+    wsi_border_in, _ = detect_wsi_warp_border_mask(tho_01)
+    m_glass_out = _warp_2d_exact_3x3(m_glass_in & (~wsi_border_in), (h_out, w_out), is_mask=True)
+    if int(m_glass_out.sum()) > 128:
+        i0_he = np.clip(np.median(he_01[m_glass_out], axis=0), 0.45, 0.98).astype(np.float32)
+    else:
+        i0_he = (
+            np.array([0.617, 0.629, 0.623], dtype=np.float32)
+            if str(mag).upper() == "4X"
+            else np.array([0.706, 0.718, 0.706], dtype=np.float32)
+        )
+    he_od = np.maximum(-np.log10(np.clip(he_01 / i0_he[None, None, :], 1.0 / 255.0, 1.0)), 0.0).astype(np.float32)
+    off_cone = np.abs(np.tensordot(he_od, CTUP_HE_BASIS_INV[2], axes=([-1], [0]))).astype(np.float32)
+
+    # 3) AQuA-Lite 1-Step Deterministic Destain Drift on source grid
+    tho_lum = (0.299 * tho_01[..., 0] + 0.587 * tho_01[..., 1] + 0.114 * tho_01[..., 2]).astype(np.float32)
+    tho_bg = np.maximum(_estimate_local_glass_luma_2d(tho_01, ds=8), 0.35)
+    rho_mie = np.clip(-np.log10(np.clip(tho_lum / tho_bg, 0.03, 1.0)), 0.0, 1.5)
+    he_od_mag = np.sqrt(np.sum(he_od * he_od, axis=-1)).astype(np.float32)
+    he_od_lp = cv2.GaussianBlur(he_od_mag, (0, 0), sigmaX=1.25, borderType=cv2.BORDER_REPLICATE)
+    he_od_in = _warp_2d_exact_3x3(he_od_lp, (h_in, w_in), is_mask=False)
+    valid_in = ~wsi_border_in
+    s_mie = max(float(np.percentile(rho_mie[valid_in], 95.0)), 0.08) if bool(valid_in.any()) else 1.0
+    s_he = max(float(np.percentile(he_od_in[valid_in], 95.0)), 0.08) if bool(valid_in.any()) else 1.0
+    drift_in = np.abs((he_od_in / s_he) - (rho_mie / s_mie)).astype(np.float32)
+    drift_out = np.clip(_warp_2d_exact_3x3(drift_in, (h_out, w_out), is_mask=False), 0.0, 2.0)
+
+    w1, w2, w3 = float(weights[0]), float(weights[1]), float(weights[2])
+    s_map = (w1 * u_out + w2 * off_cone + w3 * drift_out).astype(np.float32)
+    wsi_border_out = _warp_2d_exact_3x3(wsi_border_in, (h_out, w_out), is_mask=True)
+    s_map = np.where(wsi_border_out, 0.0, s_map).astype(np.float32)
+    valid_out = ~wsi_border_out
+    summary = {
+        "s_halluc_mean": round(float(s_map[valid_out].mean()) if bool(valid_out.any()) else 0.0, 4),
+        "s_halluc_p95": round(float(np.percentile(s_map[valid_out], 95.0)) if bool(valid_out.any()) else 0.0, 4),
+        "aqua_lite_drift_mean": round(float(drift_out[valid_out].mean()) if bool(valid_out.any()) else 0.0, 4),
+        "off_cone_mean": round(float(off_cone[valid_out].mean()) if bool(valid_out.any()) else 0.0, 4),
+    }
+    return s_map, summary
+
+
+def calibrate_patient_conformal_threshold(
+    patient_tile_scores: Sequence[Sequence[float]],
+    patient_tile_errors: Sequence[Sequence[float]],
+    *,
+    alpha_cluster: float = 0.20,
+    loss_bound: float = 1.0,
+) -> Dict[str, Any]:
+    """Patient-Clustered Conformal Risk Control (Angelopoulos et al., ICLR 2024; CARBON §1.3 Layer 5).
+
+    Finds the largest deferral threshold ``tau_hat`` (accept tiles with ``score <= tau_hat``,
+    defer tiles with ``score > tau_hat``) satisfying the finite-sample patient-cluster guarantee:
+        ``(C / (C + 1)) * R_hat_C(tau) + B / (C + 1) <= alpha_cluster``
+    where ``R_hat_C(tau)`` averages per-patient accepted error rates across ``C`` independent patients.
+    """
+    c_pat = len(patient_tile_scores)
+    if c_pat < 1 or c_pat != len(patient_tile_errors):
+        raise ValueError(f"Mismatched patient lists: {c_pat} vs {len(patient_tile_errors)}")
+    p_scores = [np.asarray(s, dtype=np.float64).reshape(-1) for s in patient_tile_scores]
+    p_errors = [np.clip(np.asarray(e, dtype=np.float64).reshape(-1), 0.0, float(loss_bound)) for e in patient_tile_errors]
+    for i, (s, e) in enumerate(zip(p_scores, p_errors)):
+        if s.size == 0 or s.size != e.size:
+            raise ValueError(f"Invalid tile scores/errors for patient {i}: {s.size} vs {e.size}")
+
+    all_scores = np.concatenate(p_scores)
+    uniq = np.unique(all_scores)
+    cands = np.concatenate(([float(uniq[0]) - 1e-6], uniq))
+
+    def _cluster_risk(tau: float) -> Tuple[float, float]:
+        per_p_risk: List[float] = []
+        n_def = 0
+        n_tot = 0
+        for s, e in zip(p_scores, p_errors):
+            acc = s <= tau
+            per_p_risk.append(float(np.mean(np.where(acc, e, 0.0))))
+            n_def += int((~acc).sum())
+            n_tot += int(s.size)
+        return float(np.mean(per_p_risk)), float(n_def) / float(max(1, n_tot))
+
+    best_tau = float(cands[0])
+    best_emp_risk, best_def = _cluster_risk(best_tau)
+    best_upper = (c_pat * best_emp_risk + float(loss_bound)) / float(c_pat + 1)
+    feasible = best_upper <= float(alpha_cluster)
+
+    for tau in cands:
+        emp_r, def_rate = _cluster_risk(float(tau))
+        upper = (c_pat * emp_r + float(loss_bound)) / float(c_pat + 1)
+        if upper <= float(alpha_cluster):
+            feasible = True
+            best_tau = float(tau)
+            best_emp_risk = emp_r
+            best_def = def_rate
+            best_upper = upper
+
+    return {
+        "tau_hat": round(best_tau, 6),
+        "alpha_cluster": float(alpha_cluster),
+        "c_patients": int(c_pat),
+        "finite_sample_upper_risk": round(best_upper, 6),
+        "empirical_cluster_risk": round(best_emp_risk, 6),
+        "deferral_rate": round(best_def, 4),
+        "feasible": bool(feasible),
+    }
+
+
 def compute_optical_trust_map(
     tho_u8: np.ndarray,
     virtual_he_u8: np.ndarray,
@@ -937,10 +1177,11 @@ def boosted_infer_fov(
         border_core = np.zeros((h_in, w_in), dtype=bool)
         work_01 = raw_01.copy()
 
-    # Step 2: Illumination flat-fielding + hospital lamp glass white-balance alignment
+    # Step 2: Illumination flat-fielding + hospital lamp glass white-balance alignment (mag-aware target_luma)
     if normalize_illum:
         work_01, illum_info = normalize_source_tho_illumination(
             work_01,
+            mag=mag,
             wb_strength=wb_strength,
             valid_mask=(~border_core),
             return_info=True,
