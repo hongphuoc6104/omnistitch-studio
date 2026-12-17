@@ -34,3 +34,22 @@ Thumbs.db
 # Locally rendered JOSS artifacts
 paper/paper.pdf
 paper/jats/
+
+# Security, Credentials, Weights & Local Memory Caches (Never Commit)
+.env
+.env.*
+*secret*
+*cookie*
+storage_state.json
+token.json
+accounts.json
+.notebooklm.json
+.nblm/
+.colab_scratch/
+.test_scratch/
+*.pth
+*.torch
+*.ckpt
+*.safetensors
+*.npy
+*.npz

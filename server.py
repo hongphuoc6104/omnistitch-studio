@@ -253,6 +253,12 @@ class AlignmentToolRequestHandler(BaseHTTPRequestHandler):
         elif path.startswith("/api/projects/") and path.endswith("/patch"):
             proj_id = urllib.parse.unquote(path.split("/")[3])
             self.handle_native_patch(proj_id)
+        elif path.startswith("/api/projects/") and path.endswith("/ai/stain_preview"):
+            proj_id = urllib.parse.unquote(path.split("/")[3])
+            self.handle_ai_stain_preview(proj_id)
+        elif path.startswith("/api/projects/") and path.endswith("/ai/export_stained_wsi"):
+            proj_id = urllib.parse.unquote(path.split("/")[3])
+            self.handle_ai_export_stained_wsi(proj_id)
         elif path.startswith("/api/projects/") and path.endswith("/exports"):
             proj_id = urllib.parse.unquote(path.split("/")[3])
             self.handle_manual_export(proj_id)
@@ -1107,6 +1113,149 @@ class AlignmentToolRequestHandler(BaseHTTPRequestHandler):
             thread.start()
 
             self.send_json({"status": "started", "projectId": proj_id})
+        except Exception as e:
+            self.send_json({"error": str(e)}, status=500)
+
+    def handle_ai_stain_preview(self, proj_id):
+        try:
+            from backend.project_schemas import ProjectState
+            from backend.dgr_virtual_stain import stain_region_on_demand, get_default_stainer
+
+            content_length = int(self.headers.get('Content-Length', 0))
+            post_data = self.rfile.read(content_length)
+            data = json.loads(post_data.decode('utf-8')) if content_length > 0 else {}
+
+            layer_id = data.get("layerId")
+            points_world = data.get("pointsWorld")
+            shape_type = data.get("shapeType", "rectangle")
+            max_pixels = data.get("maxPixels", 4194304)
+            model_path = data.get("modelPath")
+
+            proj = None
+            if "project" in data and isinstance(data["project"], dict) and data["project"].get("layers"):
+                try:
+                    proj = ProjectState.from_dict(data["project"])
+                except Exception:
+                    proj = None
+            if not proj:
+                from backend.project_store import load_project
+                proj = load_project(proj_id)
+
+            if not proj:
+                self.send_json({"error": "Project không tồn tại"}, status=404)
+                return
+
+            layer = next((l for l in proj.layers if l.id == layer_id), None)
+            if not layer or not layer.visible:
+                self.send_json({"error": f"Layer {layer_id} không tồn tại trong project"}, status=404)
+                return
+
+            if not points_world or len(points_world) < 3:
+                world_rect = data.get("worldRect")
+                if world_rect and len(world_rect) >= 4:
+                    rx, ry, rw, rh = world_rect[:4]
+                    points_world = [[rx, ry], [rx+rw, ry], [rx+rw, ry+rh], [rx, ry+rh]]
+                else:
+                    self.send_json({"error": "pointsWorld is invalid"}, status=400)
+                    return
+
+            stainer = get_default_stainer(model_path=model_path)
+            res = stain_region_on_demand(
+                layer=layer,
+                points_world=points_world,
+                shape_type=shape_type,
+                max_pixels=max_pixels,
+                workspace_root=WORKSPACE_DIR,
+                stainer=stainer
+            )
+
+            png_bytes = res["png_bytes"]
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(png_bytes)))
+            self.send_header("X-Stain-Model", res.get("model", "DGR-AF2HE"))
+            self.send_header("X-Inference-Time-Ms", str(res.get("inference_time_ms", 0)))
+            self.send_header("X-Patch-Width", str(res["width"]))
+            self.send_header("X-Patch-Height", str(res["height"]))
+            self.send_header("X-Sampling-Scale", str(res["sampling_scale"]))
+            self.send_header("X-Valid-Coverage", str(res["valid_coverage"]))
+            self.send_header("X-Device", res.get("device", "cpu"))
+            self.end_headers()
+            self.wfile.write(png_bytes)
+        except Exception as e:
+            self.send_json({"error": str(e)}, status=500)
+
+    def handle_ai_export_stained_wsi(self, proj_id):
+        try:
+            from backend.project_schemas import ProjectState
+            from backend.dgr_virtual_stain import export_stained_wsi, get_default_stainer
+
+            content_length = int(self.headers.get('Content-Length', 0))
+            post_data = self.rfile.read(content_length)
+            data = json.loads(post_data.decode('utf-8')) if content_length > 0 else {}
+
+            from backend.project_store import load_project
+            proj = load_project(proj_id)
+
+            if not proj or not proj.layers:
+                self.send_json({"error": "Project không có layer nào để xuất"}, status=400)
+                return
+
+            def update_progress(percent, step):
+                global stitching_task
+                with stitching_task_lock:
+                    stitching_task["is_running"] = True
+                    stitching_task["progress"] = percent
+                    stitching_task["step_name"] = step
+                    stitching_task["logs"].append({"percent": percent, "step": step})
+
+            with stitching_task_lock:
+                if stitching_task["is_running"]:
+                    self.send_json({"status": "busy", "message": "Một task đang chạy"}, status=409)
+                    return
+                stitching_task.update({
+                    "is_running": True,
+                    "progress": 5,
+                    "step_name": "Khởi tạo xuất WSI nhuộm ảo DGR...",
+                    "logs": [],
+                    "error": None,
+                    "result": None
+                })
+
+            def run_stained_export():
+                global stitching_task
+                try:
+                    folder_name = proj.folderName or proj_id
+                    case_code = extract_case_code(folder_name)
+                    target_out_dir = os.path.join(OUTPUTS_DIR, case_code) if case_code and case_code != "ungrouped" else OUTPUTS_DIR
+                    os.makedirs(target_out_dir, exist_ok=True)
+                    stainer = get_default_stainer(model_path=data.get("modelPath"))
+                    res = export_stained_wsi(
+                        project=proj,
+                        output_dir=target_out_dir,
+                        workspace_root=WORKSPACE_DIR,
+                        output_name=folder_name,
+                        background_mode=data.get("backgroundMode") or "white",
+                        progress_callback=update_progress,
+                        tile_size=data.get("tileSize", 1024),
+                        stainer=stainer,
+                        target_ext=data.get("exportFormat") or "tif"
+                    )
+                    with stitching_task_lock:
+                        stitching_task["is_running"] = False
+                        stitching_task["progress"] = 100
+                        stitching_task["step_name"] = "Xuất WSI nhuộm ảo hoàn tất!"
+                        stitching_task["result"] = res
+                except Exception as ex:
+                    with stitching_task_lock:
+                        stitching_task["is_running"] = False
+                        stitching_task["error"] = str(ex)
+
+            thread = threading.Thread(target=run_stained_export)
+            thread.daemon = True
+            thread.start()
+
+            self.send_json({"status": "started", "projectId": proj_id, "mode": "ai_virtual_stain"})
         except Exception as e:
             self.send_json({"error": str(e)}, status=500)
 

@@ -625,6 +625,7 @@ def export_manual_project_tiled(
     memory_budget_bytes: Optional[int] = None,
     tile_size: Optional[int] = None,
     target_ext: str = "tif",
+    virtual_stainer: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Render and publish TIFF, mask, metadata, and DZI without full-canvas RAM arrays."""
     os.makedirs(output_dir, exist_ok=True)
@@ -706,6 +707,14 @@ def export_manual_project_tiled(
                     budget,
                     stats,
                 )
+                if virtual_stainer is not None and np.any(mask_tile > 0):
+                    if channels == 4:
+                        rgb = image_tile[:, :, :3]
+                        alpha = image_tile[:, :, 3:4]
+                        stained_rgb = virtual_stainer.stain_patch(rgb)
+                        image_tile = np.concatenate((stained_rgb, alpha), axis=2)
+                    else:
+                        image_tile = virtual_stainer.stain_patch(image_tile)
                 image_map[y:y2, x:x2] = image_tile
                 mask_map[y:y2, x:x2] = mask_tile
                 completed += 1
@@ -716,6 +725,12 @@ def export_manual_project_tiled(
 
         crop_info["renderMode"] = "tiled"
         crop_info["tiledRender"] = stats
+        if virtual_stainer is not None:
+            crop_info["virtualStain"] = {
+                "applied": True,
+                "model": getattr(virtual_stainer, "model_name", "DGR-AF2HE"),
+                "device": str(getattr(virtual_stainer, "device", "unknown"))
+            }
         staged_output = os.path.join(stage_root, f"{folder_name}.{target_ext}")
         if progress_callback:
             progress_callback(78, "Đang ghi tiled BigTIFF...")
@@ -795,7 +810,8 @@ def export_manual_project(
     background_mode: str = "transparent",
     progress_callback: Optional[Callable[[int, str], None]] = None,
     variant_id: Optional[str] = None,
-    export_all: bool = False
+    export_all: bool = False,
+    virtual_stainer: Optional[Any] = None
 ) -> Dict[str, Any]:
     """
     Xuất project thành file WSI (TIFF + DZI pyramid) kèm companion training mask:
@@ -873,6 +889,7 @@ def export_manual_project(
             background_mode=background_mode,
             progress_callback=progress_callback,
             target_ext=ext,
+            virtual_stainer=virtual_stainer,
         )
 
     _, output_bounds, _ = _manual_output_geometry(project)

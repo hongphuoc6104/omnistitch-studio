@@ -1,0 +1,569 @@
+"""Full-FOV tiled inference for HE-CUT (THÔ -> lab-realistic H&E).
+
+Runs ``G_ema`` in ``eval()`` mode (frozen BatchNorm running stats -> translation-equivariant,
+zero per-tile color jumps) across overlapping tiles with raised-cosine or linear Partition-of-
+Unity blending. Uses disk-backed ``np.memmap`` accumulators automatically when an image
+exceeds one FOV (``> max_ram_pixels``) to remain streaming-safe (AGENTS.md Invariant #3).
+
+CLI usage:
+    python -m tools.vs_methods.he_cut.infer --ckpt g_ema_100000.pth \
+        --input path/to/file_or_dir --out path/to/out_dir [--tile 1024 --overlap 128]
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import tempfile
+import time
+from pathlib import Path
+from typing import List, Optional, Sequence, Tuple, Union
+
+import cv2
+import numpy as np
+import tifffile
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from PIL import Image
+
+from tools.vs_bench.data import (
+    VALID_IMAGE_EXTS,
+    compute_adaptive_tissue_glass_masks,
+    load_native_rgb_01,
+)
+
+from .networks import ResnetGenerator
+
+DEFAULT_MAX_RAM_PIXELS = 32_000_000  # ~4x a single 3840x2160 FOV (~384 MB float32)
+DEFAULT_DUST_LOCK_BY_MAG = {"4X": 400, "10X": 900}
+
+
+def _resolve_device(device: Optional[Union[str, torch.device]]) -> torch.device:
+    if device is None or str(device).lower() == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(device)
+
+
+def load_generator(
+    ckpt_path: Union[str, Path],
+    device: Optional[Union[str, torch.device]] = None,
+) -> ResnetGenerator:
+    """Load an EMA (or raw) ``ResnetGenerator`` checkpoint in ``eval()`` mode."""
+    dev = _resolve_device(device)
+    payload = torch.load(str(ckpt_path), map_location=dev, weights_only=False)
+    if isinstance(payload, dict) and ("G_ema" in payload or "G" in payload):
+        sd = payload.get("G_ema") or payload["G"]
+        args = payload.get("args") or {}
+    elif isinstance(payload, dict):
+        sd = payload
+        args = {}
+    else:
+        raise ValueError(f"Unrecognized checkpoint format at {ckpt_path}")
+
+    ngf = int(args.get("ngf", sd["model.1.weight"].shape[0]))
+    inferred_blocks = sum(1 for k in sd if k.endswith(".body.1.weight"))
+    n_blocks = int(args.get("n_blocks", inferred_blocks if inferred_blocks > 0 else 9))
+    inferred_aa = any(k.endswith(".filt") for k in sd)
+    antialias = bool(args["antialias"]) if "antialias" in args else inferred_aa
+
+    gen = ResnetGenerator(ngf=ngf, n_blocks=n_blocks, antialias=antialias).to(dev)
+    gen.load_state_dict(sd, strict=True)
+    gen.eval()
+    for p in gen.parameters():
+        p.requires_grad_(False)
+    return gen
+
+
+def compute_tile_starts(length: int, tile: int, overlap: int) -> List[int]:
+    """Compute sorted tile start coordinates covering ``[0, length)`` with ``>= overlap``."""
+    if tile <= 0:
+        raise ValueError(f"tile must be > 0, got {tile}")
+    if overlap < 0 or overlap >= tile:
+        raise ValueError(f"overlap must satisfy 0 <= overlap < tile, got overlap={overlap}, tile={tile}")
+    if length <= tile:
+        return [0]
+    stride = tile - overlap
+    starts = list(range(0, length - tile + 1, stride))
+    if starts[-1] + tile < length:
+        starts.append(length - tile)
+    return starts
+
+
+def make_1d_blend_weights(
+    tile_len: int,
+    prev_end: Optional[int],
+    next_start: Optional[int],
+    tile_start: int,
+    mode: str = "cosine",
+) -> np.ndarray:
+    """1D Partition-of-Unity blend weights (``cosine`` or ``linear``) for one tile."""
+    if mode not in ("cosine", "linear"):
+        raise ValueError(f"blend mode must be 'cosine' or 'linear', got {mode!r}")
+    w = np.ones(tile_len, dtype=np.float32)
+    tile_end = tile_start + tile_len
+
+    if prev_end is not None and prev_end > tile_start:
+        ov_left = min(tile_len, prev_end - tile_start)
+        if ov_left > 0:
+            t = (np.arange(ov_left, dtype=np.float32) + 0.5) / float(ov_left)
+            ramp_in = (0.5 * (1.0 - np.cos(math.pi * t))) if mode == "cosine" else t
+            w[:ov_left] = ramp_in
+
+    if next_start is not None and next_start < tile_end:
+        ov_right = min(tile_len, tile_end - next_start)
+        if ov_right > 0:
+            t = (np.arange(ov_right, dtype=np.float32) + 0.5) / float(ov_right)
+            ramp_out = (0.5 * (1.0 + np.cos(math.pi * t))) if mode == "cosine" else (1.0 - t)
+            w[-ov_right:] = np.minimum(w[-ov_right:], ramp_out)
+
+    return np.clip(w, 1e-6, 1.0)
+
+
+def _pad_to_multiple(x: torch.Tensor, mult: int = 4) -> Tuple[torch.Tensor, int, int]:
+    """Pad 4D tensor ``(1, C, H, W)`` on bottom/right so H, W are multiples of ``mult``."""
+    h, w = int(x.shape[2]), int(x.shape[3])
+    ph = (mult - h % mult) % mult
+    pw = (mult - w % mult) % mult
+    if ph == 0 and pw == 0:
+        return x, 0, 0
+    mode = "reflect" if (ph < h and pw < w) else "replicate"
+    return F.pad(x, (0, pw, 0, ph), mode=mode), ph, pw
+
+
+def resolve_dust_lock_area(
+    dust_lock: Optional[int],
+    mag: Optional[str] = None,
+    ckpt_path: Optional[Union[str, Path]] = None,
+) -> int:
+    """Resolve micro-dust lock max area (default: 400 for 4X, 900 for 10X, 0 to disable)."""
+    if dust_lock is not None and int(dust_lock) >= 0:
+        return int(dust_lock)
+    mag_u = str(mag or "").strip().upper()
+    if mag_u not in DEFAULT_DUST_LOCK_BY_MAG and ckpt_path is not None:
+        s = str(ckpt_path).lower()
+        if "10x" in s:
+            mag_u = "10X"
+        elif "4x" in s:
+            mag_u = "4X"
+    return int(DEFAULT_DUST_LOCK_BY_MAG.get(mag_u, DEFAULT_DUST_LOCK_BY_MAG["4X"]))
+
+
+def _compute_isolated_dust_alpha(
+    in_01: np.ndarray,
+    max_dust_area: int,
+    min_glass_surround: float,
+    feather_px: int,
+) -> np.ndarray:
+    """Detect isolated micro-dust components on glass and return float32 ``[0, 1]`` alpha."""
+    h_in, w_in = int(in_01.shape[0]), int(in_01.shape[1])
+    t = torch.from_numpy(np.ascontiguousarray(in_01.transpose(2, 0, 1))).unsqueeze(0)
+    with torch.no_grad():
+        m_glass_t, _ = compute_adaptive_tissue_glass_masks(t)
+    m_glass = m_glass_t[0, 0].cpu().numpy()
+
+    # Combine adaptive non-glass mask with sub-5x5 dark micro-specks that morphological
+    # opening inside compute_adaptive_tissue_glass_masks may absorb into glass.
+    lum = (
+        0.299 * in_01[..., 0]
+        + 0.587 * in_01[..., 1]
+        + 0.114 * in_01[..., 2]
+    ).astype(np.float32)
+    lum_bg = cv2.blur(lum, (15, 15), borderType=cv2.BORDER_REPLICATE)
+    glass_bin = m_glass >= 0.50
+    tiny_dark_speck = glass_bin & ((lum_bg - lum) > 0.08)
+    cand_u8 = ((~glass_bin) | tiny_dark_speck).astype(np.uint8)
+
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(cand_u8, connectivity=8)
+    dust_core = np.zeros((h_in, w_in), dtype=np.uint8)
+    if num_labels <= 1:
+        return np.zeros((h_in, w_in), dtype=np.float32)
+
+    ring_r = 4
+    ring_kernel = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE, (2 * ring_r + 1, 2 * ring_r + 1)
+    )
+    pad = ring_r + 2
+    max_area = int(max_dust_area)
+    min_surr = float(min_glass_surround)
+
+    for cid in range(1, num_labels):
+        area = int(stats[cid, cv2.CC_STAT_AREA])
+        if area <= 0 or area > max_area:
+            continue
+        x = int(stats[cid, cv2.CC_STAT_LEFT])
+        y = int(stats[cid, cv2.CC_STAT_TOP])
+        bw = int(stats[cid, cv2.CC_STAT_WIDTH])
+        bh = int(stats[cid, cv2.CC_STAT_HEIGHT])
+
+        rx0 = max(0, x - pad)
+        ry0 = max(0, y - pad)
+        rx1 = min(w_in, x + bw + pad)
+        ry1 = min(h_in, y + bh + pad)
+
+        comp_roi = labels[ry0:ry1, rx0:rx1] == cid
+        dil_roi = cv2.dilate(comp_roi.astype(np.uint8), ring_kernel, iterations=1) > 0
+        ring_roi = dil_roi & (~comp_roi)
+        if not bool(ring_roi.any()):
+            continue
+        # Measure surrounding glass fraction excluding tiny dark specks
+        glass_ring = glass_bin[ry0:ry1, rx0:rx1][ring_roi]
+        if float(glass_ring.mean()) >= min_surr:
+            dust_core[ry0:ry1, rx0:rx1][comp_roi] = 1
+
+    if not bool(dust_core.any()):
+        return np.zeros((h_in, w_in), dtype=np.float32)
+
+    fp = max(0, int(feather_px))
+    if fp > 0:
+        halo_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * fp + 1, 2 * fp + 1))
+        dilated = cv2.dilate(dust_core, halo_k, iterations=1).astype(np.float32)
+        ksize = 2 * fp + 1
+        alpha = cv2.GaussianBlur(
+            dilated, (ksize, ksize), sigmaX=max(0.5, float(fp) * 0.75), borderType=cv2.BORDER_REPLICATE
+        )
+        alpha = np.maximum(alpha, dust_core.astype(np.float32))
+    else:
+        alpha = dust_core.astype(np.float32)
+    return np.clip(alpha, 0.0, 1.0)
+
+
+def apply_isolated_micro_dust_lock(
+    rgb_in_u8: np.ndarray,
+    rgb_out_u8: np.ndarray,
+    max_dust_area: int = 400,
+    min_glass_surround: float = 0.85,
+    feather_px: int = 2,
+) -> np.ndarray:
+    """Restore isolated micro-dust specks surrounded by glass back to native input pixels.
+
+    Uses :func:`compute_adaptive_tissue_glass_masks` and ``cv2.connectedComponentsWithStats``
+    to detect discrete non-glass specks with area ``<= max_dust_area`` surrounded by
+    ``>= min_glass_surround`` glass pixels. Real tissue regions (large area or adjacent to
+    tissue) are untouched. Supports both 1x and upscaled (e.g. 2.5x SR) outputs via
+    row-chunked blending to stay memory-safe on 51.84 MP frames.
+    """
+    if rgb_in_u8.ndim != 3 or rgb_in_u8.shape[2] != 3:
+        raise ValueError(f"Expected rgb_in_u8 shape (H, W, 3), got {rgb_in_u8.shape}")
+    if rgb_out_u8.ndim != 3 or rgb_out_u8.shape[2] != 3:
+        raise ValueError(f"Expected rgb_out_u8 shape (H, W, 3), got {rgb_out_u8.shape}")
+
+    out_is_u8 = rgb_out_u8.dtype == np.uint8
+    if int(max_dust_area) <= 0:
+        return np.array(rgb_out_u8, copy=True)
+
+    in_is_u8 = rgb_in_u8.dtype == np.uint8
+    in_01 = (
+        rgb_in_u8.astype(np.float32) / 255.0
+        if in_is_u8
+        else np.clip(rgb_in_u8.astype(np.float32), 0.0, 1.0)
+    )
+    alpha_in = _compute_isolated_dust_alpha(
+        in_01,
+        max_dust_area=int(max_dust_area),
+        min_glass_surround=float(min_glass_surround),
+        feather_px=int(feather_px),
+    )
+    if float(alpha_in.max()) <= 1e-6:
+        return np.array(rgb_out_u8, copy=True)
+
+    h_in, w_in = int(rgb_in_u8.shape[0]), int(rgb_in_u8.shape[1])
+    h_out, w_out = int(rgb_out_u8.shape[0]), int(rgb_out_u8.shape[1])
+    same_size = (h_out == h_in) and (w_out == w_in)
+
+    # Preserve input scale (0..255 for uint8 output, 0..1 for float output)
+    in_for_blend = (
+        np.clip(in_01 * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+        if out_is_u8
+        else in_01
+    )
+    out = np.empty((h_out, w_out, 3), dtype=(np.uint8 if out_is_u8 else np.float32))
+    sx = float(w_in) / float(max(1, w_out))
+    sy = float(h_in) / float(max(1, h_out))
+
+    row_step = 512
+    for rs in range(0, h_out, row_step):
+        re = min(h_out, rs + row_step)
+        bh = re - rs
+        if same_size:
+            a_blk = alpha_in[rs:re, :, None]
+            in_blk = in_for_blend[rs:re].astype(np.float32)
+        else:
+            # Exact pixel-center 3x3 homography mapping output strip rows [0, bh) -> input coords
+            # u_in = (u_out + 0.5) * sx - 0.5, v_in = (v_out + rs + 0.5) * sy - 0.5
+            H_strip = np.array(
+                [
+                    [sx, 0.0, 0.5 * sx - 0.5],
+                    [0.0, sy, (rs + 0.5) * sy - 0.5],
+                    [0.0, 0.0, 1.0],
+                ],
+                dtype=np.float64,
+            )
+            a_strip = cv2.warpPerspective(
+                alpha_in,
+                H_strip,
+                (w_out, bh),
+                flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                borderMode=cv2.BORDER_REPLICATE,
+            )
+            a_blk = np.clip(a_strip, 0.0, 1.0)[..., None]
+            in_strip = cv2.warpPerspective(
+                in_for_blend,
+                H_strip,
+                (w_out, bh),
+                flags=cv2.INTER_CUBIC | cv2.WARP_INVERSE_MAP,
+                borderMode=cv2.BORDER_REPLICATE,
+            )
+            in_blk = in_strip.astype(np.float32)
+
+        out_blk = rgb_out_u8[rs:re].astype(np.float32)
+        blended = out_blk * (1.0 - a_blk) + in_blk * a_blk
+        if out_is_u8:
+            out[rs:re] = np.clip(blended + 0.5, 0.0, 255.0).astype(np.uint8)
+        else:
+            out[rs:re] = np.clip(blended, 0.0, 1.0).astype(np.float32)
+    return out
+
+
+@torch.no_grad()
+def infer_tiled(
+    model: nn.Module,
+    rgb: np.ndarray,
+    tile: int = 1024,
+    overlap: int = 128,
+    device: Optional[Union[str, torch.device]] = None,
+    blend: str = "cosine",
+    amp: bool = True,
+    max_ram_pixels: int = DEFAULT_MAX_RAM_PIXELS,
+    dust_lock: int = 0,
+    min_glass_surround: float = 0.85,
+    feather_px: int = 2,
+) -> np.ndarray:
+    """Run full-FOV tiled inference on an RGB ``(H, W, 3)`` array.
+
+    Accepts ``uint8`` in ``[0, 255]`` or floating-point in ``[0, 1]`` and returns an array
+    of the exact same shape and dtype (``uint8`` or ``float32``). No white balance or color
+    normalization is applied.
+    """
+    if rgb.ndim != 3 or rgb.shape[2] != 3:
+        raise ValueError(f"Expected RGB array (H, W, 3), got shape {rgb.shape}")
+    if tile < 4:
+        raise ValueError(f"tile must be >= 4, got {tile}")
+    if overlap < 0 or overlap >= tile:
+        raise ValueError(f"overlap must satisfy 0 <= overlap < tile, got {overlap} vs {tile}")
+
+    is_u8 = rgb.dtype == np.uint8
+    h, w = int(rgb.shape[0]), int(rgb.shape[1])
+    th = min(int(tile), h)
+    tw = min(int(tile), w)
+    ov_y = min(int(overlap), th - 1) if th > 1 else 0
+    ov_x = min(int(overlap), tw - 1) if tw > 1 else 0
+
+    if device is None:
+        p = next(model.parameters(), None)
+        dev = p.device if p is not None else _resolve_device("auto")
+    else:
+        dev = _resolve_device(device)
+
+    was_training = model.training
+    model.eval()
+    use_amp = dev.type == "cuda" and bool(amp)
+    amp_dtype = torch.bfloat16 if (use_amp and torch.cuda.is_bf16_supported()) else torch.float16
+
+    y_starts = compute_tile_starts(h, th, ov_y)
+    x_starts = compute_tile_starts(w, tw, ov_x)
+
+    use_memmap = (h * w) > int(max_ram_pixels)
+    tmpdir_ctx = tempfile.TemporaryDirectory(prefix="he_cut_infer_") if use_memmap else None
+    try:
+        if use_memmap and tmpdir_ctx is not None:
+            td = Path(tmpdir_ctx.name)
+            acc = np.memmap(str(td / "acc.dat"), dtype=np.float32, mode="w+", shape=(h, w, 3))
+            wsum = np.memmap(str(td / "wsum.dat"), dtype=np.float32, mode="w+", shape=(h, w))
+            acc[:] = 0.0
+            wsum[:] = 0.0
+        else:
+            acc = np.zeros((h, w, 3), dtype=np.float32)
+            wsum = np.zeros((h, w), dtype=np.float32)
+
+        for yi, y0 in enumerate(y_starts):
+            prev_y_end = (y_starts[yi - 1] + th) if yi > 0 else None
+            next_y_start = y_starts[yi + 1] if (yi + 1 < len(y_starts)) else None
+            wy = make_1d_blend_weights(th, prev_y_end, next_y_start, y0, mode=blend)
+
+            for xi, x0 in enumerate(x_starts):
+                prev_x_end = (x_starts[xi - 1] + tw) if xi > 0 else None
+                next_x_start = x_starts[xi + 1] if (xi + 1 < len(x_starts)) else None
+                wx = make_1d_blend_weights(tw, prev_x_end, next_x_start, x0, mode=blend)
+                w2d = wy[:, None] * wx[None, :]  # (th, tw)
+
+                patch = np.ascontiguousarray(rgb[y0:y0 + th, x0:x0 + tw])
+                t = torch.from_numpy(patch).permute(2, 0, 1).unsqueeze(0).to(dev, dtype=torch.float32)
+                t = (t / 127.5 - 1.0) if is_u8 else (t * 2.0 - 1.0)
+                t_pad, ph, pw = _pad_to_multiple(t, mult=4)
+
+                with torch.autocast(dev.type, dtype=amp_dtype, enabled=use_amp):
+                    pred = model(t_pad)
+                pred = pred.float().clamp(-1.0, 1.0)
+                if ph > 0:
+                    pred = pred[:, :, :-ph, :]
+                if pw > 0:
+                    pred = pred[:, :, :, :-pw]
+
+                pred_01 = ((pred[0] + 1.0) * 0.5).permute(1, 2, 0).cpu().numpy()  # (th, tw, 3)
+                acc[y0:y0 + th, x0:x0 + tw] += pred_01 * w2d[..., None]
+                wsum[y0:y0 + th, x0:x0 + tw] += w2d
+
+        if use_memmap:
+            # Finalize in row chunks so peak RAM stays bounded
+            out_dtype = np.uint8 if is_u8 else np.float32
+            out = np.empty((h, w, 3), dtype=out_dtype)
+            row_step = 512
+            for rs in range(0, h, row_step):
+                re = min(h, rs + row_step)
+                blk = np.clip(acc[rs:re] / np.maximum(wsum[rs:re, :, None], 1e-8), 0.0, 1.0)
+                if is_u8:
+                    out[rs:re] = np.clip(blk * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+                else:
+                    out[rs:re] = blk.astype(np.float32)
+        else:
+            out_01 = np.clip(acc / np.maximum(wsum[..., None], 1e-8), 0.0, 1.0)
+            if is_u8:
+                out = np.clip(out_01 * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+            else:
+                out = out_01.astype(np.float32)
+        if int(dust_lock) > 0:
+            out = apply_isolated_micro_dust_lock(
+                rgb,
+                out,
+                max_dust_area=int(dust_lock),
+                min_glass_surround=float(min_glass_surround),
+                feather_px=int(feather_px),
+            )
+        return out
+    finally:
+        model.train(was_training)
+        if tmpdir_ctx is not None:
+            del acc, wsum
+            tmpdir_ctx.cleanup()
+
+
+def infer_file(
+    model: nn.Module,
+    input_path: Union[str, Path],
+    output_path: Union[str, Path],
+    tile: int = 1024,
+    overlap: int = 128,
+    device: Optional[Union[str, torch.device]] = None,
+    blend: str = "cosine",
+    amp: bool = True,
+    dust_lock: int = 0,
+    min_glass_surround: float = 0.85,
+    feather_px: int = 2,
+) -> Path:
+    """Load one native THÔ image, run tiled HE-CUT inference, and save the RGB result."""
+    src = Path(input_path)
+    dst = Path(output_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    rgb_01 = load_native_rgb_01(src)
+    out_01 = infer_tiled(
+        model,
+        rgb_01,
+        tile=tile,
+        overlap=overlap,
+        device=device,
+        blend=blend,
+        amp=amp,
+        dust_lock=0,
+    )
+    out_u8 = np.clip(out_01 * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+    if int(dust_lock) > 0:
+        in_u8 = np.clip(rgb_01 * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+        out_u8 = apply_isolated_micro_dust_lock(
+            in_u8,
+            out_u8,
+            max_dust_area=int(dust_lock),
+            min_glass_surround=float(min_glass_surround),
+            feather_px=int(feather_px),
+        )
+    if dst.suffix.lower() in (".tif", ".tiff"):
+        tifffile.imwrite(str(dst), out_u8, compression="deflate")
+    else:
+        Image.fromarray(out_u8).save(dst)
+    return dst
+
+
+def _collect_inputs(inp: Path) -> List[Tuple[Path, Path]]:
+    """Return list of ``(src_path, relative_path)`` for a single file or directory."""
+    if inp.is_file():
+        return [(inp, Path(inp.name))]
+    if not inp.is_dir():
+        raise FileNotFoundError(f"Input path not found: {inp}")
+    items: List[Tuple[Path, Path]] = []
+    for p in sorted(inp.rglob("*")):
+        if p.is_file() and p.suffix.lower() in VALID_IMAGE_EXTS:
+            items.append((p, p.relative_to(inp)))
+    return items
+
+
+def build_argparser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="HE-CUT full-FOV tiled inference")
+    ap.add_argument("--ckpt", required=True, help="Path to g_ema_*.pth or last.pth checkpoint")
+    ap.add_argument("--input", required=True, help="Input THÔ image file or directory")
+    ap.add_argument("--out", required=True, help="Output directory")
+    ap.add_argument("--tile", type=int, default=1024, help="Tile size in pixels")
+    ap.add_argument("--overlap", type=int, default=128, help="Tile overlap in pixels")
+    ap.add_argument("--blend", choices=["cosine", "linear"], default="cosine")
+    ap.add_argument("--ext", choices=["png", "tif"], default="png", help="Output image extension")
+    ap.add_argument("--device", default="auto", help="Device (auto, cpu, cuda, cuda:0)")
+    ap.add_argument("--amp", type=int, default=1, help="Enable AMP on CUDA (1/0)")
+    ap.add_argument(
+        "--mag",
+        default="",
+        choices=["", "4X", "10X", "4x", "10x"],
+        help="Optional magnification hint for default --dust-lock (4X -> 400, 10X -> 900)",
+    )
+    ap.add_argument(
+        "--dust-lock",
+        type=int,
+        default=None,
+        help="Isolated micro-dust lock max area in px (default: 400 for 4X, 900 for 10X; 0 to disable)",
+    )
+    ap.add_argument("--dust-surround", type=float, default=0.85, help="Min glass surround fraction for dust lock")
+    ap.add_argument("--dust-feather", type=int, default=2, help="Feather radius (px) for dust lock blending")
+    return ap
+
+
+def main(argv: Optional[Sequence[str]] = None) -> None:
+    a = build_argparser().parse_args(argv)
+    dev = _resolve_device(a.device)
+    model = load_generator(a.ckpt, device=dev)
+    dust_area = resolve_dust_lock_area(a.dust_lock, mag=a.mag, ckpt_path=a.ckpt)
+    inp = Path(a.input)
+    out_root = Path(a.out)
+    out_root.mkdir(parents=True, exist_ok=True)
+    items = _collect_inputs(inp)
+    if not items:
+        raise FileNotFoundError(f"No supported image files found under {inp}")
+    t0 = time.time()
+    for i, (src, rel) in enumerate(items, 1):
+        dst = (out_root / rel).with_suffix(f".{a.ext}")
+        infer_file(
+            model,
+            src,
+            dst,
+            tile=a.tile,
+            overlap=a.overlap,
+            device=dev,
+            blend=a.blend,
+            amp=bool(a.amp),
+            dust_lock=dust_area,
+            min_glass_surround=float(a.dust_surround),
+            feather_px=int(a.dust_feather),
+        )
+        print(f"[infer] {i}/{len(items)} {src.name} -> {dst} (dust_lock={dust_area})", flush=True)
+    print(f"[infer] done {len(items)} files in {time.time() - t0:.1f}s", flush=True)
+
+
+if __name__ == "__main__":
+    main()
