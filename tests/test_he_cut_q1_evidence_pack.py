@@ -33,7 +33,9 @@ if str(REPO_ROOT) not in sys.path:
 
 from tests.test_he_cut_downstream_parity import _make_gi_mucosa_phantom
 from tools.vs_methods.he_cut.q1_evidence_pack import (
+    _latex_escape,
     build_hierarchical_ablation_table,
+    build_q1_evidence_pack,
     compute_binary_roc_auroc_auprc,
     compute_cross_frc_curve,
     compute_selective_risk_coverage_curve,
@@ -338,6 +340,108 @@ class TestQ1EvidencePack(unittest.TestCase):
             self.assertIn("conformal_risk_coverage", tpl)
             self.assertIn("ablation_tables", tpl)
             self.assertIn("cross_frc_curves", tpl)
+
+    def test_adversarial_probes_bug_q1_01_to_05(self) -> None:
+        # BUG-Q1-01: SVG attribute XSS injection via color payload must be neutralized
+        evil_color = '#0072B2" onload="alert(1)" data-x="'
+        svg_xss = render_cross_frc_svg(
+            [{"label": "Evil", "color": evil_color, "freqs_cyc_px": [0.05, 0.25, 0.45], "frc": [0.9, 0.4, 0.1]}]
+        )
+        root_xss = ET.fromstring(svg_xss)
+        for el in root_xss.iter():
+            self.assertNotIn("onload", el.attrib)
+            self.assertNotIn("data-x", el.attrib)
+        self.assertNotIn("onload=", svg_xss)
+
+        # BUG-Q1-02: Single-pass _latex_escape (zero double-escape), clean \label, & newline/pipe cell sanitization
+        self.assertEqual(_latex_escape(r"a\b"), r"a\textbackslash{}b")
+        self.assertNotIn(r"\textbackslash\{\}", _latex_escape(r"a\b"))
+        tbl_inj = build_hierarchical_ablation_table(
+            [
+                {"name": "m_1|pipe\nbreak`tick", "description": "a\\b\nc|d", "is_baseline": True, "kid": 0.05},
+                {"name": "m_2", "kid": 0.02},
+            ],
+            track_label="4X_test",
+        )
+        tex_inj = render_ablation_latex_booktabs(tbl_inj)
+        self.assertIn(r"\label{tab:ablation_4x_test}", tex_inj)
+        self.assertNotIn(r"\label{tab:ablation\_", tex_inj)
+        self.assertIn(r"a\textbackslash{}b c|d", tex_inj)
+        md_inj = render_ablation_markdown(tbl_inj)
+        # Every data row in Markdown must stay on a single line with escaped pipes
+        data_rows = [ln for ln in md_inj.splitlines() if ln.startswith("| 1 ") or ln.startswith("| 2 ")]
+        self.assertEqual(len(data_rows), 2)
+        self.assertIn(r"m_1\|pipe break'tick", data_rows[0])
+
+        # BUG-Q1-03: compute_cross_frc_curve plotted frc_raw SR-band AUC must match summary bit-for-bit under subpixel shift
+        ref_im = _make_gi_mucosa_phantom(192, 192, mag="10X", seed=107)
+        H_sh = np.array([[1.0, 0.0, 1.3], [0.0, 1.0, -0.8], [0.0, 0.0, 1.0]], dtype=np.float64)
+        shifted_im = cv2.warpPerspective(ref_im, H_sh, (192, 192), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT)
+        c_sh = compute_cross_frc_curve(shifted_im, ref_im, pixel_size_um=0.85, max_side=160)
+        freqs = np.asarray(c_sh["freqs_cyc_px"], dtype=np.float64)
+        frc_raw = np.asarray(c_sh["frc_raw"], dtype=np.float64)
+        band = (freqs >= 0.16) & (freqs <= 0.45)
+        recomputed_auc = float(np.mean(np.maximum(frc_raw[band], 0.0)))
+        self.assertAlmostEqual(recomputed_auc, c_sh["summary"]["frc_sr_band_auc"], places=4)
+
+        # BUG-Q1-04: Non-finite NaN/Inf must raise ValueError across AUROC, Spearman, and all 3 SVG renderers
+        with self.assertRaises(ValueError):
+            compute_binary_roc_auroc_auprc([0.1, float("nan"), 0.5, 0.9], [0, 0, 1, 1])
+        with self.assertRaises(ValueError):
+            compute_spearman_corr([0.1, float("nan"), 0.5, 0.9], [0.1, 0.2, 0.5, 0.9])
+        with self.assertRaises(ValueError):
+            render_cross_frc_svg([{"label": "NaN", "freqs_cyc_px": [0.1, 0.2], "frc": [0.5, float("nan")]}])
+        with self.assertRaises(ValueError):
+            render_ablation_delta_svg({"track_label": "4X", "rows": [{"name": "x", "delta_vs_base": {"delta": float("nan")}}]})
+
+        # BUG-Q1-05: (a) Explicit non-zero baseline anchor index; (b) slug deduplication; (c) image extension validation
+        tbl_anchor = build_hierarchical_ablation_table(
+            [
+                {"name": "pre_baseline", "is_baseline": False, "kid": 0.08},
+                {"name": "true_baseline", "is_baseline": True, "kid": 0.05},
+                {"name": "champion", "kid": 0.01},
+            ]
+        )
+        self.assertFalse(tbl_anchor["rows"][0]["is_baseline"])
+        self.assertTrue(tbl_anchor["rows"][1]["is_baseline"])
+        self.assertNotIn("delta_vs_base", tbl_anchor["rows"][1])
+        self.assertAlmostEqual(tbl_anchor["rows"][0]["delta_vs_base"]["delta"], 0.03, places=5)
+        self.assertAlmostEqual(tbl_anchor["rows"][2]["delta_vs_base"]["delta"], -0.04, places=5)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dup = root / "dup_out"
+            res_dup = build_q1_evidence_pack(
+                {
+                    "ablation_tables": [
+                        {
+                            "track_label": "4X-v1",
+                            "stages": [{"name": "a", "kid": 0.05}, {"name": "b", "kid": 0.02}],
+                        },
+                        {
+                            "track_label": "4X_v1",
+                            "stages": [{"name": "a", "kid": 0.04}, {"name": "b", "kid": 0.01}],
+                        },
+                    ]
+                },
+                out_dir=out_dup,
+                workspace_root=root,
+            )
+            self.assertIn("fig_ablation_delta_4x_v1.svg", res_dup["artifacts"])
+            self.assertIn("fig_ablation_delta_4x_v1_2.svg", res_dup["artifacts"])
+            self.assertTrue((out_dup / "fig_ablation_delta_4x_v1.svg").is_file())
+            self.assertTrue((out_dup / "fig_ablation_delta_4x_v1_2.svg").is_file())
+
+            # Non-image file in cross_frc_curves must raise ValueError
+            bad_txt = root / "not_an_image.txt"
+            bad_txt.write_text("hello", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                build_q1_evidence_pack(
+                    {"cross_frc_curves": [{"label": "bad", "pred_image": "not_an_image.txt", "ref_image": "not_an_image.txt"}]},
+                    out_dir=root / "bad_out",
+                    base_dir=root,
+                    workspace_root=root,
+                )
 
 
 if __name__ == "__main__":

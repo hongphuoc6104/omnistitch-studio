@@ -44,6 +44,7 @@ from xml.sax.saxutils import escape as _xml_escape
 
 import numpy as np
 
+from .downstream_parity import VALID_IMAGE_EXTS
 from .suite_gate_runner import (
     _align_baseline_features,
     _load_feature_array,
@@ -55,6 +56,25 @@ from .suite_gate_runner import (
 from .tt_boost import calibrate_patient_conformal_threshold
 
 SCHEMA_VERSION = "ctup_q1_evidence_pack_v1"
+_HEX_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+
+
+def _svg_attr(text: Any) -> str:
+    """XML-escape text for double/single-quoted SVG attributes (prevents XSS/attribute injection)."""
+    return _xml_escape(str(text), {'"': "&quot;", "'": "&apos;"})
+
+
+def _sanitize_hex_color(color: Any, fallback: str = "#0072B2") -> str:
+    """Strictly validate hex color ``#RRGGBB`` (rejects SVG attribute injection payloads)."""
+    s = str(color).strip()
+    return s if _HEX_COLOR_RE.match(s) else fallback
+
+
+def _require_finite_1d(vals: Sequence[float], name: str) -> np.ndarray:
+    arr = np.asarray(vals, dtype=np.float64).reshape(-1)
+    if arr.size == 0 or not bool(np.isfinite(arr).all()):
+        raise ValueError(f"{name} must be non-empty and contain only finite numbers")
+    return arr
 
 # Okabe-Ito colorblind-safe publication palette (Nature BME / Nature Methods standard)
 OKABE_ITO_PALETTE: Tuple[str, ...] = (
@@ -97,6 +117,8 @@ def compute_spearman_corr(x: Sequence[float], y: Sequence[float]) -> float:
     ay = np.asarray(y, dtype=np.float64).reshape(-1)
     if ax.size != ay.size or ax.size < 2:
         return 0.0
+    if not (bool(np.isfinite(ax).all()) and bool(np.isfinite(ay).all())):
+        raise ValueError("compute_spearman_corr inputs must contain only finite numbers")
     rx = _average_ranks(ax)
     ry = _average_ranks(ay)
     dx = rx - float(np.mean(rx))
@@ -118,6 +140,8 @@ def compute_binary_roc_auroc_auprc(
     y = np.asarray(labels, dtype=np.int64).reshape(-1) != 0
     if s.size != y.size or s.size == 0:
         raise ValueError("scores and labels must be non-empty arrays of equal length")
+    if not bool(np.isfinite(s).all()):
+        raise ValueError("scores must contain only finite numbers")
     n_pos = int(np.sum(y))
     n_neg = int(y.size - n_pos)
     if n_pos == 0 or n_neg == 0:
@@ -460,24 +484,39 @@ def evaluate_uncertainty_signal_ablation(
 # =============================================================================
 # 3. Hierarchical Ablation Delta Table (Patient-Cluster KID + Paired ΔKID + LaTeX)
 # =============================================================================
+_LATEX_ESCAPE_MAP: Dict[str, str] = {
+    "\\": r"\textbackslash{}",
+    "&": r"\&",
+    "%": r"\%",
+    "$": r"\$",
+    "#": r"\#",
+    "_": r"\_",
+    "{": r"\{",
+    "}": r"\}",
+    "~": r"\textasciitilde{}",
+    "^": r"\textasciicircum{}",
+    "<": r"\textless{}",
+    ">": r"\textgreater{}",
+}
+_LATEX_ESCAPE_RE = re.compile("|".join(re.escape(k) for k in _LATEX_ESCAPE_MAP))
+
+
 def _latex_escape(text: Any) -> str:
-    """Escape LaTeX special characters safely for ``booktabs`` tables."""
-    s = str(text)
-    repls = (
-        ("\\", r"\textbackslash{}"),
-        ("&", r"\&"),
-        ("%", r"\%"),
-        ("$", r"\$"),
-        ("#", r"\#"),
-        ("_", r"\_"),
-        ("{", r"\{"),
-        ("}", r"\}"),
-        ("~", r"\textasciitilde{}"),
-        ("^", r"\textasciicircum{}"),
-    )
-    for src, dst in repls:
-        s = s.replace(src, dst)
-    return s
+    """Single-pass LaTeX escaper (zero double-escaping, collapses newlines cleanly)."""
+    cleaned = re.sub(r"[\r\n]+", " ", str(text)).strip()
+    return _LATEX_ESCAPE_RE.sub(lambda m: _LATEX_ESCAPE_MAP[m.group(0)], cleaned)
+
+
+def _sanitize_latex_label(label: Any) -> str:
+    """Restrict LaTeX ``\\label{...}`` identifier strictly to pdflatex-safe characters."""
+    s = re.sub(r"[^a-zA-Z0-9:_-]+", "_", str(label)).strip("_")
+    return s or "tab:ablation"
+
+
+def _md_cell_escape(text: Any) -> str:
+    """Escape Markdown table cell delimiters (pipes, backticks, newlines)."""
+    s = re.sub(r"[\r\n]+", " ", str(text)).strip()
+    return s.replace("|", r"\|").replace("`", "'")
 
 
 def build_hierarchical_ablation_table(
@@ -521,11 +560,36 @@ def build_hierarchical_ablation_table(
             _resolve_opt(real_patients), expected_len=fr_shared.shape[0], anonymize_patient=True
         )
 
-    rows: List[Dict[str, Any]] = []
+    # Pre-scan stages for explicit baseline anchor (defaulting to stage 0 if none marked)
+    anchor_idx = 0
+    for i_s, st_s in enumerate(stages):
+        if bool(st_s.get("is_baseline", False)):
+            anchor_idx = i_s
+            break
+
+    anchor_st = stages[anchor_idx]
     anchor_feats: Optional[np.ndarray] = None
     anchor_pids: Optional[List[str]] = None
     anchor_sids: Optional[List[str]] = None
     anchor_kid: Optional[float] = None
+
+    anchor_pf_src = _resolve_opt(anchor_st.get("pred_feats"))
+    if anchor_pf_src is not None:
+        anchor_feats = _load_feature_array(anchor_pf_src)
+        anchor_pids = _load_optional_string_list(
+            _resolve_opt(anchor_st.get("pred_patients")),
+            expected_len=anchor_feats.shape[0],
+            anonymize_patient=True,
+        )
+        anchor_sids = _load_optional_string_list(
+            _resolve_opt(anchor_st.get("pred_sample_ids")),
+            expected_len=anchor_feats.shape[0],
+            anonymize_patient=False,
+        )
+    elif anchor_st.get("kid") is not None:
+        anchor_kid = float(anchor_st["kid"])
+
+    rows: List[Dict[str, Any]] = []
     prev_feats: Optional[np.ndarray] = None
     prev_pids: Optional[List[str]] = None
     prev_sids: Optional[List[str]] = None
@@ -538,7 +602,7 @@ def build_hierarchical_ablation_table(
             "order": idx + 1,
             "name": name,
             "description": desc,
-            "is_baseline": bool(st.get("is_baseline", idx == 0)),
+            "is_baseline": bool(idx == anchor_idx),
         }
 
         st_pf_src = _resolve_opt(st.get("pred_feats"))
@@ -627,7 +691,7 @@ def build_hierarchical_ablation_table(
                     "significant_better": bool(d_raw["significant_better"]),
                 }
 
-            if anchor_feats is not None and fp_cur.shape == anchor_feats.shape:
+            if idx != anchor_idx and anchor_feats is not None and fp_cur.shape == anchor_feats.shape:
                 row["delta_vs_base"] = _compute_delta(anchor_feats, anchor_pids, anchor_sids)
             if prev_feats is not None and fp_cur.shape == prev_feats.shape:
                 row["delta_vs_prev"] = _compute_delta(prev_feats, prev_pids, prev_sids)
@@ -648,7 +712,7 @@ def build_hierarchical_ablation_table(
                     "delta": round(float(st["delta_vs_base"]), 6),
                     "significant_better": bool(st.get("significant_vs_base", False)),
                 }
-            elif anchor_kid is not None and "kid" in row:
+            elif idx != anchor_idx and anchor_kid is not None and "kid" in row:
                 row["delta_vs_base"] = {
                     "delta": round(float(row["kid"]) - anchor_kid, 6),
                     "significant_better": bool(st.get("significant_vs_base", False)),
@@ -686,11 +750,6 @@ def build_hierarchical_ablation_table(
                 row[opt_k] = st[opt_k]
 
         rows.append(row)
-        if idx == 0 or bool(st.get("is_baseline", False)):
-            if anchor_feats is None and fp_cur is not None:
-                anchor_feats, anchor_pids, anchor_sids = fp_cur, pids_cur, sids_cur
-            if anchor_kid is None and "kid" in row:
-                anchor_kid = float(row["kid"])
         if fp_cur is not None:
             prev_feats, prev_pids, prev_sids = fp_cur, pids_cur, sids_cur
         if "kid" in row:
@@ -735,8 +794,10 @@ def render_ablation_markdown(table_doc: Mapping[str, Any]) -> str:
         else:
             prdc_s = "—"
         b1_s = f"`{float(r['betti1_glass_artifact']):.3f}`" if "betti1_glass_artifact" in r else "—"
-        v_s = f"**`{r['verdict']}`**" if "verdict" in r else "—"
-        label = f"`{r['name']}`" + (f" ({r['description']})" if r.get("description") else "")
+        v_s = f"**`{_md_cell_escape(r['verdict'])}`**" if "verdict" in r else "—"
+        safe_name = _md_cell_escape(r["name"])
+        safe_desc = _md_cell_escape(r["description"]) if r.get("description") else ""
+        label = f"`{safe_name}`" + (f" ({safe_desc})" if safe_desc else "")
         lines.append(
             f"| {r['order']} | {label} | {kid_s} | {_fmt_delta(r.get('delta_vs_prev'))} | "
             f"{_fmt_delta(r.get('delta_vs_base'))} | {lap_s} | {prdc_s} | {b1_s} | {v_s} |"
@@ -757,7 +818,7 @@ def render_ablation_latex_booktabs(
     """Render a Q1-journal LaTeX ``booktabs`` table with escaped text and CLAIM-2024 footnote."""
     title_tex = _latex_escape(table_doc.get("table_title", "Hierarchical Ablation Study"))
     track_tex = _latex_escape(table_doc.get("track_label", ""))
-    lbl = label or f"tab:ablation_{str(table_doc.get('track_label', 'track')).lower().replace(' ', '_')}"
+    lbl = _sanitize_latex_label(label or f"tab:ablation_{str(table_doc.get('track_label', 'track')).lower()}")
 
     lines: List[str] = [
         r"\begin{table*}[t]",
@@ -765,7 +826,7 @@ def render_ablation_latex_booktabs(
         f"\\caption{{{title_tex} ({track_tex}). Evaluated against the chemical H\\&E reference standard "
         r"on the internal held-out cohort with patient-clustered Student-$t_{C-1}$ 95\% confidence intervals. "
         r"$^\dagger$ denotes statistically significant paired improvement ($\Delta\text{KID}$ 95\% CI $< 0$).}",
-        f"\\label{{{_latex_escape(lbl)}}}",
+        f"\\label{{{lbl}}}",
         r"\begin{tabular}{r l c c c c c l}",
         r"\toprule",
         r"\# & Ablation Stage & $\mathrm{KID}$ [95\% CI] $\downarrow$ & $\Delta\mathrm{KID}_{\text{prev}}$ & "
@@ -813,68 +874,86 @@ def compute_cross_frc_curve(
     img_pred: np.ndarray,
     img_ref: np.ndarray,
     *,
+    m_glass: Optional[np.ndarray] = None,
     pixel_size_um: float = 0.85,
     tukey_alpha: float = 0.25,
     align_shift: Optional[Tuple[float, float]] = None,
     sr_band: Tuple[float, float] = (0.16, 0.45),
+    max_side: int = 2048,
     label: str = "Candidate",
 ) -> Dict[str, Any]:
-    """Compute full radial Cross-FRC curve arrays and summary statistics at 1:1 sensor pitch."""
-    from .sr_eval_metrics import compute_cross_frc, estimate_shared_lowpass_subpixel_shift
+    """Compute bit-exact radial Cross-FRC curve matching ``sr_eval_metrics.compute_cross_frc``.
 
-    def _to01(im: np.ndarray) -> np.ndarray:
-        raw = np.asarray(im)
-        is_u8 = raw.dtype == np.uint8
-        f = raw.astype(np.float32)
-        if is_u8 or (f.size > 0 and float(np.max(f)) > 2.0):
-            f = f / 255.0
-        return np.clip(f, 0.0, 1.0)
+    Uses Beer-Lambert OD scalar projection (``_od_norm_map``), Tukey-weighted zero-mean,
+    and exact Fourier phase shift (zero bicubic interpolation blur) so plotted ``frc``
+    and ``summary`` agree identically (< 1e-6). Center-crops images exceeding ``max_side``
+    to guard against gigapixel FFT OOM.
+    """
+    from .sr_eval_metrics import (
+        _as_rgb01,
+        _od_norm_map,
+        _tukey_1d,
+        compute_cross_frc,
+        estimate_shared_lowpass_subpixel_shift,
+    )
 
-    p01 = _to01(img_pred)
-    r01 = _to01(img_ref)
+    p01 = _as_rgb01(img_pred)
+    r01 = _as_rgb01(img_ref)
     if p01.shape[:2] != r01.shape[:2]:
         raise ValueError(f"Cross-FRC shape mismatch: pred={p01.shape[:2]} vs ref={r01.shape[:2]}")
 
-    shift = align_shift if align_shift is not None else estimate_shared_lowpass_subpixel_shift(p01, r01)
+    h0, w0 = int(p01.shape[0]), int(p01.shape[1])
+    mg_use = m_glass
+    if max_side > 0 and max(h0, w0) > int(max_side):
+        ch, cw = min(h0, int(max_side)), min(w0, int(max_side))
+        y0, x0 = (h0 - ch) // 2, (w0 - cw) // 2
+        p01 = p01[y0 : y0 + ch, x0 : x0 + cw]
+        r01 = r01[y0 : y0 + ch, x0 : x0 + cw]
+        if mg_use is not None:
+            mg_use = np.asarray(mg_use)[y0 : y0 + ch, x0 : x0 + cw]
+
+    shift = align_shift if align_shift is not None else estimate_shared_lowpass_subpixel_shift(p01, r01, m_glass=mg_use)
     summary = compute_cross_frc(
-        p01, r01, pixel_size_um=float(pixel_size_um), tukey_alpha=float(tukey_alpha), align_shift=shift, sr_band=sr_band
+        p01,
+        r01,
+        m_glass=mg_use,
+        pixel_size_um=float(pixel_size_um),
+        tukey_alpha=float(tukey_alpha),
+        align_shift=shift,
+        sr_band=sr_band,
     )
 
-    # Reconstruct radial bins on the exact same aligned Tukey-windowed grayscale spectra
-    import cv2
-
-    h, w = int(p01.shape[0]), int(p01.shape[1])
-    dy, dx = float(shift[0]), float(shift[1])
-    if abs(dy) > 1e-4 or abs(dx) > 1e-4:
-        H_shift = np.array([[1.0, 0.0, -dx], [0.0, 1.0, -dy], [0.0, 0.0, 1.0]], dtype=np.float64)
-        p01 = cv2.warpPerspective(p01, H_shift, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REFLECT)
-
-    g1 = (0.299 * p01[..., 0] + 0.587 * p01[..., 1] + 0.114 * p01[..., 2]).astype(np.float64)
-    g2 = (0.299 * r01[..., 0] + 0.587 * r01[..., 1] + 0.114 * r01[..., 2]).astype(np.float64)
-    g1 -= float(np.mean(g1))
-    g2 -= float(np.mean(g2))
-
-    def _tukey1d(n: int, alpha: float) -> np.ndarray:
-        if n <= 1 or alpha <= 0.0:
-            return np.ones(n, dtype=np.float64)
-        x = np.linspace(0.0, 1.0, n, dtype=np.float64)
-        win = np.ones(n, dtype=np.float64)
-        lo = x < 0.5 * alpha
-        hi = x > 1.0 - 0.5 * alpha
-        win[lo] = 0.5 * (1.0 + np.cos(math.pi * (2.0 * x[lo] / alpha - 1.0)))
-        win[hi] = 0.5 * (1.0 + np.cos(math.pi * (2.0 * x[hi] / alpha - 2.0 / alpha + 1.0)))
-        return win
-
-    win2d = _tukey1d(h, tukey_alpha)[:, None] * _tukey1d(w, tukey_alpha)[None, :]
-    F1 = np.fft.fftshift(np.fft.fft2(g1 * win2d))
-    F2 = np.fft.fftshift(np.fft.fft2(g2 * win2d))
-
-    fy = np.fft.fftshift(np.fft.fftfreq(h))
-    fx = np.fft.fftshift(np.fft.fftfreq(w))
-    frad = np.hypot(fy[:, None], fx[None, :])
+    # Mirror sr_eval_metrics.compute_cross_frc bit-for-bit on Beer-Lambert OD & Fourier phase shift
+    s1 = _od_norm_map(p01, mg_use)
+    s2 = _od_norm_map(r01, mg_use)
+    h, w = s1.shape
     L = min(h, w)
-    r_max = max(4, L // 2)
-    ring_idx = np.round(frad * float(L)).astype(np.int64)
+    r_max = L // 2
+    if r_max < 6:
+        raise ValueError(f"Crop too small for FRC: {(h, w)}")
+
+    dy, dx = float(shift[0]), float(shift[1])
+    win = np.outer(_tukey_1d(h, tukey_alpha), _tukey_1d(w, tukey_alpha))
+    w_sum = float(win.sum()) + 1e-12
+    u1 = win * (s1 - float((win * s1).sum()) / w_sum)
+    u2 = win * (s2 - float((win * s2).sum()) / w_sum)
+
+    F1_u = np.fft.fft2(u1)
+    if abs(dy) > 1e-6 or abs(dx) > 1e-6:
+        fy_u = np.fft.fftfreq(h, d=1.0)[:, None]
+        fx_u = np.fft.fftfreq(w, d=1.0)[None, :]
+        phase = np.exp(1j * 2.0 * math.pi * (fy_u * dy + fx_u * dx))
+        if h % 2 == 0:
+            phase[h // 2, :] = 1.0
+        if w % 2 == 0:
+            phase[:, w // 2] = 1.0
+        F1_u = F1_u * phase
+
+    F1 = np.fft.fftshift(F1_u)
+    F2 = np.fft.fftshift(np.fft.fft2(u2))
+    fy = np.fft.fftshift(np.fft.fftfreq(h, d=1.0))[:, None]
+    fx = np.fft.fftshift(np.fft.fftfreq(w, d=1.0))[None, :]
+    ring_idx = np.rint(np.sqrt(fy * fy + fx * fx) * float(L)).astype(np.int32)
     valid = (ring_idx >= 1) & (ring_idx <= r_max)
     rf = ring_idx[valid]
     num_r = np.bincount(rf, weights=np.real(F1[valid] * np.conj(F2[valid])), minlength=r_max + 1)[1 : r_max + 1]
@@ -895,6 +974,7 @@ def compute_cross_frc_curve(
         "pixel_size_um": float(pixel_size_um),
         "freqs_cyc_px": [round(float(v), 5) for v in freqs],
         "frc": [round(float(v), 5) for v in frc_sm],
+        "frc_raw": [round(float(v), 5) for v in frc_raw],
         "thr_half_bit": [round(float(v), 5) for v in thr_half_bit],
         "summary": summary,
     }
@@ -920,6 +1000,17 @@ def render_cross_frc_svg(
     """Render a publication-grade pure-SVG Cross-FRC spectral decay plot (zero matplotlib)."""
     if not curves:
         raise ValueError("curves must be non-empty")
+    if not math.isfinite(float(pixel_size_um)) or float(pixel_size_um) <= 0.0:
+        raise ValueError(f"pixel_size_um must be finite and > 0, got {pixel_size_um}")
+    for c_i, c in enumerate(curves):
+        fr_a = _require_finite_1d(c["freqs_cyc_px"], f"curves[{c_i}].freqs_cyc_px")
+        fv_a = _require_finite_1d(c["frc"], f"curves[{c_i}].frc")
+        if fr_a.size != fv_a.size:
+            raise ValueError(f"curves[{c_i}] length mismatch: freqs={fr_a.size} vs frc={fv_a.size}")
+        if c.get("thr_half_bit"):
+            hb_a = _require_finite_1d(c["thr_half_bit"], f"curves[{c_i}].thr_half_bit")
+            if hb_a.size != fr_a.size:
+                raise ValueError(f"curves[{c_i}] thr_half_bit length mismatch")
 
     ml, mr, mt, mb = 64.0, 26.0, 52.0, 52.0
     pw = float(width_px) - ml - mr
@@ -981,9 +1072,10 @@ def render_cross_frc_svg(
 
     # Data curves
     for idx, c in enumerate(curves):
-        col = str(c.get("color", OKABE_ITO_PALETTE[idx % len(OKABE_ITO_PALETTE)]))
+        fallback_col = OKABE_ITO_PALETTE[idx % len(OKABE_ITO_PALETTE)]
+        col = _sanitize_hex_color(c.get("color", fallback_col), fallback=fallback_col)
         pts = _polyline_points([sx(f) for f in c["freqs_cyc_px"]], [sy_frc(v) for v in c["frc"]])
-        parts.append(f'  <polyline fill="none" stroke="{_xml_escape(col)}" stroke-width="2.0" points="{pts}"/>')
+        parts.append(f'  <polyline fill="none" stroke="{_svg_attr(col)}" stroke-width="2.0" points="{pts}"/>')
 
     # Axes frame & titles
     parts.extend(
@@ -1006,14 +1098,15 @@ def render_cross_frc_svg(
         f'rx="3" fill="#FFFFFF" fill-opacity="0.90" stroke="#ABB2B9" stroke-width="0.8"/>'
     )
     for idx, c in enumerate(curves):
-        col = str(c.get("color", OKABE_ITO_PALETTE[idx % len(OKABE_ITO_PALETTE)]))
+        fallback_col = OKABE_ITO_PALETTE[idx % len(OKABE_ITO_PALETTE)]
+        col = _sanitize_hex_color(c.get("color", fallback_col), fallback=fallback_col)
         ly = leg_y + 14.0 + 16.0 * idx
         summ = c.get("summary") or {}
         extra = ""
         if "frc_sr_band_auc" in summ:
             extra = f" (AUC={summ['frc_sr_band_auc']:.3f}, HF={summ.get('frc_hf_halluc_excess', 0.0):.2f})"
         lbl = f"{c.get('label', f'Curve {idx + 1}')}{extra}"
-        parts.append(f'  <line x1="{leg_x + 8:.2f}" y1="{ly - 3:.2f}" x2="{leg_x + 24:.2f}" y2="{ly - 3:.2f}" stroke="{_xml_escape(col)}" stroke-width="2.2"/>')
+        parts.append(f'  <line x1="{leg_x + 8:.2f}" y1="{ly - 3:.2f}" x2="{leg_x + 24:.2f}" y2="{ly - 3:.2f}" stroke="{_svg_attr(col)}" stroke-width="2.2"/>')
         parts.append(f'  <text x="{leg_x + 30:.2f}" y="{ly:.2f}" font-size="9.5" fill="#1C2833">{_xml_escape(lbl)}</text>')
 
     parts.append("</svg>")
@@ -1037,14 +1130,23 @@ def render_risk_coverage_svg(
 ) -> str:
     """Render a publication-grade pure-SVG Selective Risk-Coverage plot with E-AURC shading."""
     rc = crc_result["risk_coverage_test"]
-    covs = [float(v) for v in rc["curve"]["coverage"]]
-    risks = [float(v) for v in rc["curve"]["selective_risk"]]
-    oracles = [float(v) for v in rc["curve"]["oracle_risk"]]
+    covs = _require_finite_1d(rc["curve"]["coverage"], "curve.coverage").tolist()
+    risks = _require_finite_1d(rc["curve"]["selective_risk"], "curve.selective_risk").tolist()
+    oracles = _require_finite_1d(rc["curve"]["oracle_risk"], "curve.oracle_risk").tolist()
     base_err = float(rc["baseline_mean_error"])
+    if not math.isfinite(base_err):
+        raise ValueError(f"Non-finite baseline_mean_error: {base_err}")
+    tau_op = crc_result["test_at_tau_hat"]
+    if not (math.isfinite(float(tau_op["coverage"])) and math.isfinite(float(tau_op["accepted_mean_error"]))):
+        raise ValueError("Non-finite test_at_tau_hat coordinates in render_risk_coverage_svg")
 
     all_y = list(risks) + list(oracles) + [base_err]
-    for ex in extra_curves or []:
-        all_y.extend(float(v) for v in ex["risk_coverage_test"]["curve"]["selective_risk"])
+    for ex_i, ex in enumerate(extra_curves or []):
+        ex_c = _require_finite_1d(ex["risk_coverage_test"]["curve"]["coverage"], f"extra[{ex_i}].coverage")
+        ex_r = _require_finite_1d(ex["risk_coverage_test"]["curve"]["selective_risk"], f"extra[{ex_i}].selective_risk")
+        if ex_c.size != ex_r.size:
+            raise ValueError(f"extra_curves[{ex_i}] coverage/risk length mismatch")
+        all_y.extend(ex_r.tolist())
     y_max = max(max(all_y) * 1.15, 1e-4)
 
     ml, mr, mt, mb = 68.0, 26.0, 44.0, 52.0
@@ -1190,11 +1292,20 @@ def render_ablation_delta_svg(
     xs_all = [0.0]
     for r in delta_rows:
         d = r["delta_vs_base"]
-        xs_all.append(float(d["delta"]))
+        dv = float(d["delta"])
+        if not math.isfinite(dv):
+            raise ValueError(f"Non-finite delta_vs_base['delta'] for row {r.get('name')!r}")
+        xs_all.append(dv)
         if "ci_low" in d:
-            xs_all.append(float(d["ci_low"]))
+            lo_v = float(d["ci_low"])
+            if not math.isfinite(lo_v):
+                raise ValueError(f"Non-finite delta_vs_base['ci_low'] for row {r.get('name')!r}")
+            xs_all.append(lo_v)
         if "ci_high" in d:
-            xs_all.append(float(d["ci_high"]))
+            hi_v = float(d["ci_high"])
+            if not math.isfinite(hi_v):
+                raise ValueError(f"Non-finite delta_vs_base['ci_high'] for row {r.get('name')!r}")
+            xs_all.append(hi_v)
     x_lo = min(xs_all)
     x_hi = max(xs_all)
     pad = max((x_hi - x_lo) * 0.14, 1e-3)
@@ -1375,6 +1486,7 @@ def build_q1_evidence_pack(
         tables_out: List[Dict[str, Any]] = []
         md_blocks: List[str] = [f"# {summary['pack_name']} — Hierarchical Ablation Tables\n"]
         tex_blocks: List[str] = ["% Auto-generated CLAIM-2024 LaTeX booktabs ablation tables\n"]
+        used_slugs: set[str] = set()
         for idx, ab_cfg in enumerate(ab_cfgs):
             tbl = build_hierarchical_ablation_table(
                 ab_cfg["stages"],
@@ -1392,13 +1504,19 @@ def build_q1_evidence_pack(
             md_blocks.append(render_ablation_markdown(tbl))
             tex_blocks.append(render_ablation_latex_booktabs(tbl, label=ab_cfg.get("latex_label")))
 
-            # Render paired-ΔKID forest plot SVG for each table that has baseline deltas
+            # Render paired-ΔKID forest plot SVG for each table that has baseline deltas (collision-free slug)
             has_deltas = any(
                 isinstance(r.get("delta_vs_base"), Mapping) and "delta" in r["delta_vs_base"]
                 for r in tbl["rows"]
             )
             if has_deltas:
-                slug = re.sub(r"[^a-z0-9]+", "_", str(tbl["track_label"]).lower()).strip("_") or f"track_{idx + 1}"
+                base_slug = re.sub(r"[^a-z0-9]+", "_", str(tbl["track_label"]).lower()).strip("_") or f"track_{idx + 1}"
+                slug = base_slug
+                dup_i = 2
+                while slug in used_slugs:
+                    slug = f"{base_slug}_{dup_i}"
+                    dup_i += 1
+                used_slugs.add(slug)
                 f_svg = out_p / f"fig_ablation_delta_{slug}.svg"
                 render_ablation_delta_svg(tbl, out_path=f_svg)
                 summary["artifacts"].append(f_svg.name)
@@ -1423,6 +1541,8 @@ def build_q1_evidence_pack(
 
                 p_path = _resolve_contained_path(c_spec["pred_image"], base_dir=base_dir, workspace_root=workspace_root)
                 r_path = _resolve_contained_path(c_spec["ref_image"], base_dir=base_dir, workspace_root=workspace_root)
+                if p_path.suffix.lower() not in VALID_IMAGE_EXTS or r_path.suffix.lower() not in VALID_IMAGE_EXTS:
+                    raise ValueError(f"Unsupported image extension for Cross-FRC: {p_path.name}, {r_path.name}")
                 with Image.open(p_path) as pim, Image.open(r_path) as rim:
                     p_arr = np.asarray(pim.convert("RGB"), dtype=np.uint8)
                     r_arr = np.asarray(rim.convert("RGB"), dtype=np.uint8)
