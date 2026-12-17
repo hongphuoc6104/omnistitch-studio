@@ -60,9 +60,11 @@ from tools.vs_bench.data import VALID_IMAGE_EXTS
 from .cross_mag_color import (
     CTUP_MAG_ANCHORS,
     I0_CLINICAL_PORCELAIN_SRGB,
+    _RollingRowStripReader,
     _warp_4x_strip_to_10x_phase_locked,
     apply_cmcc_harmonization_streaming,
     estimate_kohler_flatfield_grid,
+    pixel_center_scale_matrix_3x3,
     unpack_webgl2_mat3_uniforms_to_w_delta,
 )
 from .distill_realtime import _BaseEdgeStudent
@@ -102,6 +104,14 @@ def _close_memmap(arr: Any) -> None:
                 pass
 
 
+def _is_within_dir(child: Path, parent: Path) -> bool:
+    try:
+        child.relative_to(parent)
+        return True
+    except ValueError:
+        return False
+
+
 def _resolve_contained_path(
     path: Union[str, Path],
     *,
@@ -109,32 +119,56 @@ def _resolve_contained_path(
     reject_symlinks: bool = True,
     allowed_exts: Optional[Sequence[str]] = None,
 ) -> Path:
-    """Resolve and validate path containment + optional extension allowlist."""
+    """Resolve and validate path containment + symlink rejection + optional extension allowlist."""
     p = Path(path)
     if allowed_exts is not None:
         ext = p.suffix.lower()
         norm_exts = {e.lower() for e in allowed_exts}
         if ext not in norm_exts:
             raise ValueError(f"Disallowed file extension {ext!r} for {p.name}; allowed={sorted(norm_exts)}")
+
     if workspace_root is None:
+        if reject_symlinks:
+            if p.is_symlink():
+                raise ValueError(f"Symlink path rejected: {p}")
+            if not p.is_absolute():
+                cur = Path.cwd()
+                for part in p.parts:
+                    cur = cur / part
+                    if cur.is_symlink():
+                        raise ValueError(f"Symlink component rejected: {cur}")
         return p.resolve()
+
+    root_raw = Path(os.path.abspath(str(workspace_root)))
     root_res = Path(workspace_root).resolve()
-    if reject_symlinks:
-        try:
-            rel_parts = p.relative_to(Path(workspace_root)).parts
-            cur = Path(workspace_root)
-            for part in rel_parts:
-                cur = cur / part
-                if cur.is_symlink():
-                    raise ValueError(f"Symlink component rejected under workspace_root: {cur}")
-        except ValueError as exc:
-            if "Symlink component rejected" in str(exc):
-                raise
     res = p.resolve()
-    try:
-        res.relative_to(root_res)
-    except ValueError as exc:
-        raise ValueError(f"Path escapes workspace_root ({root_res}): {p}") from exc
+    if not _is_within_dir(res, root_res):
+        raise ValueError(f"Path escapes workspace_root ({root_res}): {p}")
+
+    if reject_symlinks:
+        if p.is_symlink():
+            raise ValueError(f"Symlink component rejected under workspace_root: {p}")
+        # Check raw relative components before syntactic '..' collapse (catches 'dir_sym/../file')
+        if not p.is_absolute():
+            cur_rel = Path.cwd()
+            for part in p.parts:
+                cur_rel = cur_rel / part
+                if cur_rel.is_symlink():
+                    raise ValueError(f"Symlink component rejected under workspace_root: {cur_rel}")
+        # Walk upward from normalized absolute path until reaching workspace root (handles OS root symlinks cleanly)
+        cur = Path(os.path.abspath(str(p)))
+        while True:
+            if cur == root_res or cur == root_raw:
+                break
+            if cur.is_symlink():
+                # Allow only an OS-level symlink alias to workspace_root itself whose parent sits outside root_res
+                if cur.resolve() == root_res and not _is_within_dir(cur.parent.resolve(), root_res):
+                    break
+                raise ValueError(f"Symlink component rejected under workspace_root: {cur}")
+            parent = cur.parent
+            if parent == cur:
+                break
+            cur = parent
     return res
 
 
@@ -525,6 +559,42 @@ class WSIModelRunner:
 # =============================================================================
 # 4. Streaming Guard v2.1, Trust Summary, & Full WSI Engine
 # =============================================================================
+def _warp_4x_mask_strip_to_10x(
+    mask_2d: np.ndarray,
+    full_out_hw: Tuple[int, int],
+    y0: int,
+    y1: int,
+) -> np.ndarray:
+    """Project a single-channel 2D boolean mask strip onto 10X rows ``[y0:y1]`` via 3x3 ``cv2.warpPerspective``.
+
+    Strictly allocates only ``O(strip_rows * W)`` memory (zero full-frame 3-channel copy, BUG-WSI-03).
+    """
+    out_h, out_w = int(full_out_hw[0]), int(full_out_hw[1])
+    h4, w4 = int(mask_2d.shape[0]), int(mask_2d.shape[1])
+    sx = float(out_w) / float(max(w4, 1))
+    sy = float(out_h) / float(max(h4, 1))
+    M_full = pixel_center_scale_matrix_3x3(sx, sy)
+
+    y4_min_f = (float(y0) - 0.5 * (sy - 1.0)) / max(sy, 1e-9)
+    y4_max_f = (float(y1 - 1) - 0.5 * (sy - 1.0)) / max(sy, 1e-9)
+    y4_s = max(0, int(math.floor(y4_min_f)) - 2)
+    y4_e = min(h4, int(math.ceil(y4_max_f)) + 3)
+
+    T_dst = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, -float(y0)], [0.0, 0.0, 1.0]], dtype=np.float64)
+    T_src = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, float(y4_s)], [0.0, 0.0, 1.0]], dtype=np.float64)
+    M_strip = T_dst @ M_full @ T_src
+
+    src_u8 = np.ascontiguousarray(mask_2d[y4_s:y4_e].astype(np.uint8) * 255)
+    warped = cv2.warpPerspective(
+        src_u8,
+        M_strip,
+        (out_w, int(y1 - y0)),
+        flags=cv2.INTER_NEAREST,
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+    return warped > 127
+
+
 def _apply_guard_v21_streaming(
     src_tho: np.ndarray,
     stained_out: np.ndarray,
@@ -534,7 +604,7 @@ def _apply_guard_v21_streaming(
     halo_out: int = 96,
     enable_margin_dehaze: bool = True,
 ) -> None:
-    """Apply Guard v2.1 in ``row_step`` strips (in-place on ``stained_out``, O(strip) RAM)."""
+    """Apply Guard v2.1 in ``row_step`` strips (in-place on ``stained_out``, O(strip) RAM, rolling halo)."""
     if int(max_dust_area) <= 0:
         return
     h_in, w_in = int(src_tho.shape[0]), int(src_tho.shape[1])
@@ -542,6 +612,7 @@ def _apply_guard_v21_streaming(
     same_size = (h_in == h_out) and (w_in == w_out)
     rstep = max(64, int(row_step))
     halo = max(32, int(halo_out))
+    out_reader = _RollingRowStripReader(stained_out, stained_out)
 
     for y0 in range(0, h_out, rstep):
         y1 = min(h_out, y0 + rstep)
@@ -549,7 +620,7 @@ def _apply_guard_v21_streaming(
         ye = min(h_out, y1 + halo)
         c0, c1 = y0 - ys, y1 - ys
 
-        out_strip = np.array(stained_out[ys:ye], copy=True)
+        out_strip = out_reader.read_strip(y0, y1, ys, ye, halo)
         if same_size:
             in_strip = np.array(src_tho[ys:ye], copy=False)
         else:
@@ -722,26 +793,33 @@ def stain_wsi_streaming(
             acc = np.zeros((h_out, w_out, 3), dtype=np.float32)
             wsum = np.zeros((h_out, w_out), dtype=np.float32)
 
-        # Build tile task queue & run in micro-batches
+        # Build lightweight tile task queue storing ONLY 1D blend vectors (< 0.5 MiB even on 20k WSI, BUG-WSI-03)
         bs = max(1, int(batch_size))
-        tile_jobs: List[Tuple[int, int, int, int, int, int, np.ndarray]] = []
-        for yi, y0 in enumerate(y_starts):
+        wy_list: List[np.ndarray] = []
+        for yi in range(len(y_starts)):
             yo0, yo1 = y_out_spans[yi]
             prev_yo_end = y_out_spans[yi - 1][1] if yi > 0 else None
             next_yo_start = y_out_spans[yi + 1][0] if (yi + 1 < len(y_out_spans)) else None
-            wy = make_1d_blend_weights(yo1 - yo0, prev_yo_end, next_yo_start, yo0, mode="cosine")
+            wy_list.append(make_1d_blend_weights(yo1 - yo0, prev_yo_end, next_yo_start, yo0, mode="cosine").astype(np.float32))
+        wx_list: List[np.ndarray] = []
+        for xi in range(len(x_starts)):
+            xo0, xo1 = x_out_spans[xi]
+            prev_xo_end = x_out_spans[xi - 1][1] if xi > 0 else None
+            next_xo_start = x_out_spans[xi + 1][0] if (xi + 1 < len(x_out_spans)) else None
+            wx_list.append(make_1d_blend_weights(xo1 - xo0, prev_xo_end, next_xo_start, xo0, mode="cosine").astype(np.float32))
+
+        tile_jobs: List[Tuple[int, int, int, int, int, int, int, int]] = []
+        for yi, y0 in enumerate(y_starts):
+            yo0, yo1 = y_out_spans[yi]
             for xi, x0 in enumerate(x_starts):
                 xo0, xo1 = x_out_spans[xi]
-                prev_xo_end = x_out_spans[xi - 1][1] if xi > 0 else None
-                next_xo_start = x_out_spans[xi + 1][0] if (xi + 1 < len(x_out_spans)) else None
-                wx = make_1d_blend_weights(xo1 - xo0, prev_xo_end, next_xo_start, xo0, mode="cosine")
-                tile_jobs.append((y0, x0, yo0, yo1, xo0, xo1, (wy[:, None] * wx[None, :]).astype(np.float32)))
+                tile_jobs.append((yi, xi, y0, x0, yo0, yo1, xo0, xo1))
 
         thr_01 = float(black_thresh_u8) / 255.0
         for b0 in range(0, len(tile_jobs), bs):
             chunk = tile_jobs[b0 : b0 + bs]
             tiles_in: List[np.ndarray] = []
-            for y0, x0, _yo0, _yo1, _xo0, _xo1, _w2d in chunk:
+            for _yi, _xi, y0, x0, _yo0, _yo1, _xo0, _xo1 in chunk:
                 tile_01 = _extract_tile_reflect_01(src_tho, y0, x0, th, tw)
                 if has_ext_black:
                     ye_raw = min(h_in, y0 + th)
@@ -767,18 +845,25 @@ def stain_wsi_streaming(
                 tiles_in.append(tile_01)
 
             preds_01 = runner.predict_batch_01(tiles_in)
-            for (y0, x0, yo0, yo1, xo0, xo1, w2d), pred in zip(chunk, preds_01):
+            for (yi, xi, _y0, _x0, yo0, yo1, xo0, xo1), pred in zip(chunk, preds_01):
+                w2d = wy_list[yi][:, None] * wx_list[xi][None, :]
                 p_crop = pred[: yo1 - yo0, : xo1 - xo0]
                 acc[yo0:yo1, xo0:xo1] += p_crop * w2d[:, :, None]
                 wsum[yo0:yo1, xo0:xo1] += w2d
 
-        # Normalize Partition-of-Unity accumulators into dst in row chunks
+        # Normalize Partition-of-Unity accumulators into dst in row chunks (in-place buffer -> O(strip) RAM)
         rstep = max(64, int(row_step))
         for rs in range(0, h_out, rstep):
             re = min(h_out, rs + rstep)
-            norm = np.clip(acc[rs:re] / np.maximum(wsum[rs:re, :, None], 1e-6), 0.0, 1.0)
+            norm = np.array(acc[rs:re], dtype=np.float32, copy=True)
+            denom = np.maximum(wsum[rs:re], np.float32(1e-6))
+            np.divide(norm, denom[:, :, None], out=norm)
+            np.clip(norm, 0.0, 1.0, out=norm)
             if dst.dtype == np.uint8:
-                dst[rs:re] = np.clip(np.rint(norm * 255.0), 0.0, 255.0).astype(np.uint8)
+                norm *= 255.0
+                np.rint(norm, out=norm)
+                np.clip(norm, 0.0, 255.0, out=norm)
+                dst[rs:re] = norm.astype(np.uint8)
             else:
                 dst[rs:re] = norm.astype(dst.dtype)
     finally:
@@ -787,14 +872,17 @@ def stain_wsi_streaming(
         if tmpdir_ctx is not None:
             tmpdir_ctx.cleanup()
 
-    # Step 4: Streaming Guard v2.1 (dust / scratch / bubble / mucin-safe margin dehaze)
-    eff_dust_area = resolve_dust_lock_area(dust_lock, mag=mag)
+    # Step 4: Streaming Guard v2.1 — scale dust area by scale^2 & halo by scale on 2.5x SR (BUG-WSI-02)
+    base_dust_area = resolve_dust_lock_area(dust_lock, mag=mag)
+    eff_dust_area = int(round(float(base_dust_area) * eff_scale * eff_scale)) if base_dust_area > 0 else 0
+    guard_halo_out = max(96, int(round(64.0 * eff_scale)))
     if eff_dust_area > 0:
         _apply_guard_v21_streaming(
             src_tho,
             dst,
             max_dust_area=eff_dust_area,
             row_step=row_step,
+            halo_out=guard_halo_out,
             enable_margin_dehaze=enable_margin_dehaze,
         )
 
@@ -840,13 +928,9 @@ def stain_wsi_streaming(
                     thr_raw = float(black_thresh_u8) if raw_s.dtype == np.uint8 else float(black_thresh_u8) / 255.0
                     ext_strip = zone_s & (raw_s.max(axis=-1) <= thr_raw)
             else:
-                # Project 4X exterior mask strip to 10X strip via exact 3x3 cv2.warpPerspective (Invariant #1)
+                # Project single-channel 4X exterior mask strip to 10X via 3x3 cv2.warpPerspective (Invariant #1, BUG-WSI-03)
                 if exact_ext_in is not None:
-                    ext_u8_3 = np.repeat(exact_ext_in[:, :, None].astype(np.uint8) * 255, 3, axis=2)
-                    ext_strip_f = _warp_4x_strip_to_10x_phase_locked(
-                        ext_u8_3, (h_out, w_out), rs, re, interpolation=cv2.INTER_NEAREST
-                    )
-                    ext_strip = ext_strip_f[..., 0] > 0.5
+                    ext_strip = _warp_4x_mask_strip_to_10x(exact_ext_in, (h_out, w_out), rs, re)
                 else:
                     zone_s = _sample_ext_zone_slice(ext_zone_proxy, h_out, w_out, rs, re, 0, w_out)
                     src_proj = _warp_4x_strip_to_10x_phase_locked(
@@ -858,11 +942,11 @@ def stain_wsi_streaming(
                 strip_view[ext_strip] = fill_val
                 dst[rs:re] = strip_view
 
-    # Step 7: Optional OpticalTrustBundle summary sidecar
+    # Step 7: Optional OpticalTrustBundle summary sidecar (detects dust on input-mag tho_roi -> base_dust_area!)
     trust_summary: Dict[str, Any] = {}
     if compute_trust:
         trust_summary = _compute_wsi_trust_summary_streaming(
-            src_tho, dst, mag=mag, max_dust_area=eff_dust_area
+            src_tho, dst, mag=mag, max_dust_area=base_dust_area
         )
 
     elapsed_s = time.perf_counter() - t_start
@@ -879,6 +963,7 @@ def stain_wsi_streaming(
         "hybrid_i0_srgb": [round(float(v), 4) for v in hybrid_i0_01.tolist()],
         "exterior_black_frac": round(float(ext_frac), 5),
         "dust_lock_area": int(eff_dust_area),
+        "dust_lock_area_input_mag": int(base_dust_area),
         "cmcc_applied": bool(cmcc_w_delta is not None or apply_cmcc_porcelain),
         "runtime_s": round(float(elapsed_s), 4),
         "trust": trust_summary,

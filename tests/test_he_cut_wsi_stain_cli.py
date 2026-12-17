@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -20,12 +21,17 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from tools.vs_methods.he_cut.cross_mag_color import export_cmcc_webgl2_profile_json  # noqa: E402
+from tools.vs_methods.he_cut.cross_mag_color import (  # noqa: E402
+    apply_cmcc_harmonization_streaming,
+    export_cmcc_webgl2_profile_json,
+)
 from tools.vs_methods.he_cut.distill_realtime import MicroHEWebGPU  # noqa: E402
 from tools.vs_methods.he_cut.model_profiler import export_safe_state_dict  # noqa: E402
 from tools.vs_methods.he_cut.sr_net import ConvNeXtLIIFSR25xGenerator  # noqa: E402
 from tools.vs_methods.he_cut.wsi_stain_cli import (  # noqa: E402
     WSIModelRunner,
+    _apply_guard_v21_streaming,
+    _resolve_contained_path,
     compute_tile_starts_aligned,
     detect_exterior_black_mask_2d,
     estimate_hybrid_i0_srgb,
@@ -298,6 +304,147 @@ class TestWSIStainCLI(unittest.TestCase):
                 wsi_cli_main(["--model", str(model_pth), "--input", str(root / ".." / "escape.tif"), "--out", str(out_tif), "--workspace-root", str(root)])
             with self.assertRaisesRegex(ValueError, "SHA-256"):
                 wsi_cli_main(["--model", str(model_pth), "--expected-sha256", "0" * 64, "--input", str(in_tif), "--out", str(out_tif), "--workspace-root", str(root)])
+
+    def test_red_team_bug_wsi_01_to_04_in_place_seams_sr_dust_o1_ram_and_rel_symlinks(self) -> None:
+        # --- BUG-WSI-01: In-place CMCC-v3 & Guard v2.1 streaming MUST have 0/255 strip-boundary seam ---
+        img = _make_synthetic_tho_wsi(256, 128, seed=41)
+        # Non-trivial W_delta with active spatial Scharr/Airy terms (rows 9..17) so halo corruption fires hard!
+        W_delta = np.zeros((18, 3), dtype=np.float64)
+        W_delta[0:3, :] = np.eye(3) * 0.08
+        W_delta[9:12, :] = 0.25
+        W_delta[12:15, :] = 0.20
+
+        cmcc_ref = apply_cmcc_harmonization_streaming(img, W_delta, mag="4X", row_step=512, out=None)
+        cmcc_inplace = img.copy()
+        apply_cmcc_harmonization_streaming(cmcc_inplace, W_delta, mag="4X", row_step=64, out=cmcc_inplace)
+        cmcc_diff = int(np.max(np.abs(cmcc_ref.astype(np.int16) - cmcc_inplace.astype(np.int16))))
+        self.assertEqual(cmcc_diff, 0, msg=f"BUG-WSI-01 CMCC in-place strip seam max_diff={cmcc_diff}/255 != 0")
+
+        # Also verify Guard v2.1 in-place streaming with dust specks straddling strip boundary y=64
+        tho_dust = np.full((192, 128, 3), [168, 170, 166], dtype=np.uint8)
+        tho_dust[58:68, 50:60] = 35
+        stained_purple = np.full((192, 128, 3), [240, 240, 240], dtype=np.uint8)
+        stained_purple[56:70, 48:62] = [165, 35, 195]
+        guard_ref = stained_purple.copy()
+        _apply_guard_v21_streaming(tho_dust, guard_ref, max_dust_area=400, row_step=512, halo_out=32)
+        guard_stream = stained_purple.copy()
+        _apply_guard_v21_streaming(tho_dust, guard_stream, max_dust_area=400, row_step=64, halo_out=32)
+        guard_diff = int(np.max(np.abs(guard_ref.astype(np.int16) - guard_stream.astype(np.int16))))
+        self.assertEqual(guard_diff, 0, msg=f"BUG-WSI-01 Guard v2.1 in-place strip seam max_diff={guard_diff}/255 != 0")
+
+        # --- BUG-WSI-02: 2.5x SR MUST scale Guard v2.1 max_dust_area by scale^2 (400 -> 2500 px) ---
+        class _DustHallucinatingSR25x(nn.Module):
+            scale = 2.5
+
+            def __init__(self) -> None:
+                super().__init__()
+                self.dummy = nn.Parameter(torch.zeros(1))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                h_out = int(round(x.shape[2] * 2.5))
+                w_out = int(round(x.shape[3] * 2.5))
+                up = nn.functional.interpolate(x, size=(h_out, w_out), mode="bilinear", align_corners=False)
+                up01 = (up + 1.0) * 0.5
+                is_dark = (up01.amax(dim=1, keepdim=True) < 0.35).float()
+                # Turn dark dust into bright purple hallucination (RGB ~ [153, 38, 191], chroma ~ 153)
+                out01 = torch.full_like(up01, 0.94)
+                out01[:, 0:1] = out01[:, 0:1] * (1.0 - is_dark) + 0.60 * is_dark
+                out01[:, 1:2] = out01[:, 1:2] * (1.0 - is_dark) + 0.15 * is_dark
+                out01[:, 2:3] = out01[:, 2:3] * (1.0 - is_dark) + 0.75 * is_dark
+                return out01 * 2.0 - 1.0
+
+        img_4x_dust = np.full((128, 128, 3), [172, 174, 170], dtype=np.uint8)
+        # 16x16 = 256 px dust speck at 4X (< 400 px) -> expands to 40x40 = 1600 px at 10X SR!
+        img_4x_dust[56:72, 56:72] = 30
+        sr_runner = WSIModelRunner.from_module(_DustHallucinatingSR25x().eval(), device="cpu", scale=2.5, amp=False)
+        sr_out, sr_meta = stain_wsi_streaming(
+            sr_runner,
+            img_4x_dust,
+            mag="4X",
+            tile_in=128,
+            overlap_in=0,
+            fill_black_border=False,
+            dust_lock=None,
+            compute_trust=False,
+        )
+        self.assertEqual(sr_meta["dust_lock_area"], 2500)
+        dust_roi = sr_out[140:180, 140:180].astype(np.int16)
+        dust_chroma = int(np.max(np.max(dust_roi, axis=-1) - np.min(dust_roi, axis=-1)))
+        self.assertLess(
+            dust_chroma,
+            30,
+            msg=f"BUG-WSI-02 2.5x SR failed to lock 256px-4X (1600px-10X) dust: max chroma={dust_chroma}/255",
+        )
+
+        # --- BUG-WSI-03: Zero pre-allocated 2D w2d tile weight table & zero per-strip full-frame ext_u8_3 ---
+        fast_runner = WSIModelRunner.from_module(_FastLinearPointwiseStainer().eval(), device="cpu", amp=False)
+        with tempfile.TemporaryDirectory(prefix="test_wsi_bug03_") as tmp:
+            root = Path(tmp)
+            in_mm = np.memmap(str(root / "in.dat"), dtype=np.uint8, mode="w+", shape=(1024, 1024, 3))
+            out_mm = np.memmap(str(root / "out.dat"), dtype=np.uint8, mode="w+", shape=(1024, 1024, 3))
+            try:
+                in_mm[:] = 160
+                tracemalloc.start()
+                try:
+                    # 9x9 = 81 tiles of 256x256 -> pre-storing 2D w2d alone costs > 20.25 MiB!
+                    _, meta_mem = stain_wsi_streaming(
+                        fast_runner,
+                        in_mm,
+                        mag="4X",
+                        tile_in=256,
+                        overlap_in=160,
+                        batch_size=1,
+                        dust_lock=0,
+                        fill_black_border=False,
+                        max_ram_pixels=16_384,
+                        row_step=256,
+                        compute_trust=False,
+                        out=out_mm,
+                    )
+                    _, peak_bytes = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+                self.assertEqual(meta_mem["num_tiles"], 81)
+                peak_mib = peak_bytes / (1024.0 * 1024.0)
+                self.assertLess(peak_mib, 10.0, msg=f"BUG-WSI-03 tile weight RAM bloat: peak={peak_mib:.2f} MiB >= 10 MiB")
+            finally:
+                for mm in (in_mm, out_mm):
+                    if getattr(mm, "_mmap", None) is not None:
+                        mm._mmap.close()
+
+        # --- BUG-WSI-04: Relative-path symlink bypass & workspace_root=None symlink rejection ---
+        with tempfile.TemporaryDirectory(prefix="test_wsi_bug04_") as tmp:
+            ws = Path(tmp)
+            real_dir = ws / "real_dir"
+            real_dir.mkdir()
+            real_img = ws / "real.tif"
+            inner_img = real_dir / "inner.tif"
+            real_img.write_bytes(b"RIFF")
+            inner_img.write_bytes(b"RIFF")
+            sym_file = ws / "sym.tif"
+            sym_dir = ws / "dir_sym"
+            sym_file.symlink_to(real_img)
+            sym_dir.symlink_to(real_dir)
+
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(str(ws))
+                # Relative file symlink with resolved workspace_root MUST be rejected
+                with self.assertRaisesRegex(ValueError, "Symlink"):
+                    _resolve_contained_path("sym.tif", workspace_root=ws.resolve(), reject_symlinks=True)
+                # Relative directory symlink with resolved workspace_root MUST be rejected
+                with self.assertRaisesRegex(ValueError, "Symlink"):
+                    _resolve_contained_path("dir_sym/inner.tif", workspace_root=ws.resolve(), reject_symlinks=True)
+                # workspace_root=None with reject_symlinks=True MUST still reject symlinks
+                with self.assertRaisesRegex(ValueError, "Symlink"):
+                    _resolve_contained_path("sym.tif", workspace_root=None, reject_symlinks=True)
+                with self.assertRaisesRegex(ValueError, "Symlink"):
+                    _resolve_contained_path(sym_file, workspace_root=None, reject_symlinks=True)
+                # Legitimate relative regular file MUST succeed
+                ok = _resolve_contained_path("real.tif", workspace_root=ws.resolve(), reject_symlinks=True)
+                self.assertEqual(ok, real_img.resolve())
+            finally:
+                os.chdir(prev_cwd)
 
 
 if __name__ == "__main__":

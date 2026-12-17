@@ -948,6 +948,39 @@ def _harmonize_od_strip(
     return np.maximum(od + float(w_harm) * delta, -0.15)
 
 
+class _RollingRowStripReader:
+    """Reads unmutated ``arr[ys:ye]`` strips safely even when ``arr`` aliases ``dst`` (BUG-WSI-01).
+
+    Keeps a tiny rolling buffer of at most ``halo`` original rows (``< 1 MiB``) so in-place
+    streaming passes produce exact ``0/255`` bit-identical output to monolithic passes.
+    """
+
+    def __init__(self, arr: np.ndarray, dst: np.ndarray) -> None:
+        self.arr = arr
+        same_mm = (
+            isinstance(arr, np.memmap)
+            and isinstance(dst, np.memmap)
+            and arr.filename is not None
+            and arr.filename == dst.filename
+        )
+        self.in_place = bool((arr is dst) or np.shares_memory(arr, dst) or same_mm)
+        self._prev_raw: Optional[np.ndarray] = None
+        self._prev_start: int = 0
+
+    def read_strip(self, y0: int, y1: int, ys: int, ye: int, halo: int) -> np.ndarray:
+        if not self.in_place:
+            return self.arr[ys:ye]
+        if self._prev_raw is not None and ys < y0:
+            off = ys - self._prev_start
+            strip = np.concatenate([self._prev_raw[off:], np.array(self.arr[y0:ye], copy=True)], axis=0)
+        else:
+            strip = np.array(self.arr[ys:ye], copy=True)
+        next_ys = max(0, y1 - halo)
+        self._prev_raw = np.array(strip[(next_ys - ys) : (y1 - ys)], copy=True)
+        self._prev_start = next_ys
+        return strip
+
+
 def apply_cmcc_harmonization_streaming(
     rgb_01: np.ndarray,
     W_delta: Optional[np.ndarray],
@@ -966,7 +999,7 @@ def apply_cmcc_harmonization_streaming(
     """Apply CMCC-v3 harmonization + clinical D65 porcelain synthesis in row-chunked strips (Invariant #3).
 
     Supports writing directly into a pre-allocated ``out`` buffer (e.g., gigapixel ``np.memmap``)
-    with zero full-frame intermediate float64 allocation.
+    including safe in-place ``out=rgb_01`` with zero full-frame intermediate float64 allocation.
     """
     h, w = int(rgb_01.shape[0]), int(rgb_01.shape[1])
     is_u8 = rgb_01.dtype == np.uint8
@@ -984,12 +1017,13 @@ def apply_cmcc_harmonization_streaming(
     i0_disp_lin = srgb_to_linear(np.asarray(i0_display_srgb, dtype=np.float64))
     halo = int(math.ceil(2.0 * eff_step)) + 2
     rstep = max(16, int(row_step))
+    reader = _RollingRowStripReader(rgb_01, dst)
 
     for y0 in range(0, h, rstep):
         y1 = min(h, y0 + rstep)
         ys = max(0, y0 - halo)
         ye = min(h, y1 + halo)
-        strip_in = _to_float01(rgb_01[ys:ye])
+        strip_in = _to_float01(reader.read_strip(y0, y1, ys, ye, halo))
         od_strip = _harmonize_od_strip(
             strip_in, fg, h, w, ys, ye, W_delta, step_px=eff_step, w_harm=w_harm
         )
@@ -1103,6 +1137,10 @@ def blend_continuous_zoom_streaming(
         ).astype(np.float64)
         return lp, od_hi - lp
 
+    reader_4x = None if needs_4x_warp else _RollingRowStripReader(img_4x_01, dst)
+    reader_sr = None if img_sr_01 is None else _RollingRowStripReader(img_sr_01, dst)
+    reader_10x = None if img_10x_01 is None else _RollingRowStripReader(img_10x_01, dst)
+
     for y0 in range(0, out_h, rstep):
         y1 = min(out_h, y0 + rstep)
         ys = max(0, y0 - halo)
@@ -1113,15 +1151,25 @@ def blend_continuous_zoom_streaming(
         if needs_4x_warp:
             strip_4x = _warp_4x_strip_to_10x_phase_locked(img_4x_01, (out_h, out_w), ys, ye)
         else:
-            strip_4x = _to_float01(img_4x_01[ys:ye])
+            assert reader_4x is not None
+            strip_4x = _to_float01(reader_4x.read_strip(y0, y1, ys, ye, halo))
         od_4x = _harmonize_od_strip(
             strip_4x, fg_4x, out_h, out_w, ys, ye, W_delta_4x, step_px=eff_step_4x, w_harm=1.0
         )
 
         # Stage 1: 4X -> 2.5x SR OD-Laplacian cross-fade
         if img_sr_01 is not None and fg_sr is not None and a1 > 1e-9:
+            assert reader_sr is not None
             od_sr = _harmonize_od_strip(
-                _to_float01(img_sr_01[ys:ye]), fg_sr, out_h, out_w, ys, ye, W_delta_sr, step_px=float(step_px_sr), w_harm=1.0
+                _to_float01(reader_sr.read_strip(y0, y1, ys, ye, halo)),
+                fg_sr,
+                out_h,
+                out_w,
+                ys,
+                ye,
+                W_delta_sr,
+                step_px=float(step_px_sr),
+                w_harm=1.0,
             )
             od_sr_lp, od_sr_hf = _split_lp_hf(od_sr)
             od_4_sr = (1.0 - a1) * od_4x + a1 * od_sr_lp + a1_hf * od_sr_hf
@@ -1130,8 +1178,17 @@ def blend_continuous_zoom_streaming(
 
         # Stage 2: (4X/SR) -> native 10X cross-fade
         if img_10x_01 is not None and fg_10x is not None and a2 > 1e-9:
+            assert reader_10x is not None
             od_10x = _harmonize_od_strip(
-                _to_float01(img_10x_01[ys:ye]), fg_10x, out_h, out_w, ys, ye, None, step_px=1.0, w_harm=0.0
+                _to_float01(reader_10x.read_strip(y0, y1, ys, ye, halo)),
+                fg_10x,
+                out_h,
+                out_w,
+                ys,
+                ye,
+                None,
+                step_px=1.0,
+                w_harm=0.0,
             )
             if img_sr_01 is None:
                 od_10_lp, od_10_hf = _split_lp_hf(od_10x)
