@@ -57,7 +57,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from tools.vs_bench.data import VALID_IMAGE_EXTS, load_native_rgb_01
+from tools.vs_bench.data import (
+    VALID_IMAGE_EXTS,
+    compute_adaptive_tissue_glass_masks,
+    load_native_rgb_01,
+)
 
 from .infer import (
     apply_isolated_micro_dust_lock,
@@ -65,7 +69,7 @@ from .infer import (
     resolve_dust_lock_area,
 )
 from .patch_bank import _npy_shape, normalize_pixel_pitch
-from .sota_plugins import HaarDWT2D, lr_cosine_with_floor
+from .sota_plugins import HaarDWT2D, lr_cosine_with_floor, tissue_masked_laplacian_var
 from .train import (
     _atomic_copy,
     _atomic_torch_save,
@@ -642,6 +646,234 @@ class HaarWaveletHFLoss(nn.Module):
         }
 
 
+def _compute_he_tissue_glass_masks_detached(y_he_m11: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Compute detached H&E-aware ``(m_glass, m_tissue)`` in ``[0, 1]`` from ``[-1, 1]`` H&E."""
+    with torch.no_grad():
+        x = ((y_he_m11.detach().float().clamp(-1.0, 1.0) + 1.0) * 0.5).clamp(0.0, 1.0)
+        _, m_tis_adp = compute_adaptive_tissue_glass_masks(x)
+        rb_excess = torch.maximum(x[:, 0:1], x[:, 2:3]) - x[:, 1:2]
+        chroma_raw = (rb_excess > 0.042).float()
+        eroded = 1.0 - F.max_pool2d(1.0 - chroma_raw, kernel_size=3, stride=1, padding=1)
+        opened = F.max_pool2d(eroded, kernel_size=3, stride=1, padding=1)
+        m_he_chroma = F.avg_pool2d(opened, kernel_size=5, stride=1, padding=2, count_include_pad=False).clamp(0.0, 1.0)
+        m_tis = torch.maximum(m_tis_adp.clamp(0.0, 1.0), m_he_chroma).clamp(0.0, 1.0)
+        m_glass = (1.0 - m_tis).clamp(0.0, 1.0)
+        return m_glass, m_tis
+
+
+def _erode_binary_mask_2d(mask_b1hw: torch.Tensor, erode_px: int = 2) -> torch.Tensor:
+    """Erode a binary ``(B, 1, H, W)`` mask by ``erode_px`` and clear outer border pixels."""
+    m = (mask_b1hw.detach().float() >= 0.5).float()
+    ep = max(0, int(erode_px))
+    if ep > 0 and min(int(m.shape[-2]), int(m.shape[-1])) > (2 * ep + 2):
+        k = 2 * ep + 1
+        m = 1.0 - F.max_pool2d(1.0 - m, kernel_size=k, stride=1, padding=ep)
+    b_pad = max(1, ep)
+    if int(m.shape[-2]) > 2 * b_pad and int(m.shape[-1]) > 2 * b_pad:
+        m = m.clone()
+        m[:, :, :b_pad, :] = 0.0
+        m[:, :, -b_pad:, :] = 0.0
+        m[:, :, :, :b_pad] = 0.0
+        m[:, :, :, -b_pad:] = 0.0
+    return m.clamp(0.0, 1.0)
+
+
+def _estimate_i0_per_image_detached(
+    target_01: torch.Tensor,
+    m_glass: torch.Tensor,
+    *,
+    mag: str = "10X",
+) -> torch.Tensor:
+    """Estimate detached per-image brightfield glass white point ``I0`` in ``(B, 3, 1, 1)``."""
+    b = int(target_01.shape[0])
+    default_i0 = 0.62 if str(mag).strip().upper().startswith("4X") else 0.72
+    i0 = torch.full((b, 3, 1, 1), default_i0, device=target_01.device, dtype=torch.float32)
+    with torch.no_grad():
+        mg_bin = (m_glass.detach().float() >= 0.65)
+        for bi in range(b):
+            sel = mg_bin[bi, 0]
+            if int(sel.sum().item()) >= 64:
+                pix = target_01[bi, :, sel]  # (3, N)
+                med = pix.median(dim=1).values.clamp(0.50, 0.98)
+                i0[bi, :, 0, 0] = med
+    return i0
+
+
+class BeerLambertODGradHaarLoss(nn.Module):
+    """Tissue-masked Smooth-Shifted Beer-Lambert OD Scharr Gradient + Haar HF Detail Loss.
+
+    Cures pure-L1 student chromatin over-smoothing (``GATE-CAL-04``) by matching isotropic
+    3x3 Scharr gradients (vector + magnitude) and 2-level Haar ``LH/HL/HH`` detail strictly
+    in Smooth-Shifted Beer-Lambert Optical Density space inside eroded tissue masks, leaving
+    **exact 0.0 gradient** on open brightfield glass (zero glass noise/speckle).
+    """
+
+    def __init__(self, *, mag: str = "10X", eps_od: float = 0.03, erode_px: int = 2) -> None:
+        super().__init__()
+        self.mag = str(mag).strip().upper()
+        self.eps_od = float(eps_od)
+        self.erode_px = max(0, int(erode_px))
+        self.dwt = HaarDWT2D(channels=3)
+        kx = torch.tensor(
+            [[-3.0, 0.0, 3.0], [-10.0, 0.0, 10.0], [-3.0, 0.0, 3.0]],
+            dtype=torch.float32,
+        ) / 32.0
+        ky = kx.t().contiguous()
+        self.register_buffer("kx", kx.view(1, 1, 3, 3).repeat(3, 1, 1, 1))
+        self.register_buffer("ky", ky.view(1, 1, 3, 3).repeat(3, 1, 1, 1))
+
+    def _smooth_od(self, rgb_01: torch.Tensor, i0: torch.Tensor) -> torch.Tensor:
+        eps = self.eps_od
+        num = rgb_01.clamp(0.0, 1.0) + eps
+        den = (i0 + eps).clamp_min(eps + 0.1)
+        return -torch.log10((num / den).clamp_min(1e-4))
+
+    def _scharr_xy(self, od: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        pad = F.pad(od, (1, 1, 1, 1), mode="replicate")
+        gx = F.conv2d(pad, self.kx, groups=3)
+        gy = F.conv2d(pad, self.ky, groups=3)
+        return gx, gy
+
+    def forward(
+        self,
+        pred_m11: torch.Tensor,
+        target_m11: torch.Tensor,
+        *,
+        m_tissue: Optional[torch.Tensor] = None,
+        m_glass: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        p01 = (pred_m11.float().clamp(-1.0, 1.0) + 1.0) * 0.5
+        t01 = (target_m11.detach().float().clamp(-1.0, 1.0) + 1.0) * 0.5
+
+        if m_tissue is None or m_glass is None:
+            mg_auto, mt_auto = _compute_he_tissue_glass_masks_detached(target_m11)
+            m_tis_in = mt_auto if m_tissue is None else m_tissue.detach().float()
+            m_glass_in = mg_auto if m_glass is None else m_glass.detach().float()
+        else:
+            m_tis_in = m_tissue.detach().float()
+            m_glass_in = m_glass.detach().float()
+
+        m_core = _erode_binary_mask_2d(m_tis_in, erode_px=self.erode_px)
+        tis_px = float(m_core.sum().item())
+        if tis_px < 16.0:
+            zero = 0.0 * pred_m11.float().sum()
+            return zero, {"od_grad_scharr": 0.0, "od_grad_haar": 0.0}
+
+        i0 = _estimate_i0_per_image_detached(t01, m_glass_in, mag=self.mag)
+        od_p = self._smooth_od(p01, i0)
+        od_t = self._smooth_od(t01, i0).detach()
+
+        # 1) Isotropic Scharr vector + magnitude matching strictly inside eroded tissue
+        gxp, gyp = self._scharr_xy(od_p)
+        gxt, gyt = self._scharr_xy(od_t)
+        denom3 = (m_core.sum() * 3.0).clamp_min(1.0)
+        l_vec = (((gxp - gxt).abs() + (gyp - gyt).abs()) * m_core).sum() / denom3
+        mag_p = torch.sqrt(gxp * gxp + gyp * gyp + 1e-6)
+        mag_t = torch.sqrt(gxt * gxt + gyt * gyt + 1e-6)
+        l_mag = ((mag_p - mag_t).abs() * m_core).sum() / denom3
+        l_scharr = l_vec + 0.5 * l_mag
+
+        # 2) Tissue-masked 2-level Haar LH/HL/HH detail matching in Beer-Lambert OD
+        # Mask strictly where >=75% of the Haar cell lies inside eroded tissue -> 0.0 glass grad!
+        ll1_p, hf1_p = self.dwt(od_p)
+        ll1_t, hf1_t = self.dwt(od_t)
+        h1, w1 = int(hf1_p.shape[-2]), int(hf1_p.shape[-1])
+        m1 = (F.avg_pool2d(m_core[:, :, : h1 * 2, : w1 * 2], kernel_size=2, stride=2) >= 0.75).float()
+        m1_cnt = float(m1.sum().item())
+        if m1_cnt >= 4.0:
+            l_hf1 = ((hf1_p - hf1_t).abs() * m1).sum() / (m1.sum() * float(hf1_p.shape[1])).clamp_min(1.0)
+        else:
+            l_hf1 = torch.zeros((), device=pred_m11.device, dtype=torch.float32)
+
+        l_hf2 = torch.zeros((), device=pred_m11.device, dtype=torch.float32)
+        if min(h1, w1) >= 4:
+            _, hf2_p = self.dwt(ll1_p)
+            _, hf2_t = self.dwt(ll1_t)
+            h2, w2 = int(hf2_p.shape[-2]), int(hf2_p.shape[-1])
+            m2 = (F.avg_pool2d(m1[:, :, : h2 * 2, : w2 * 2], kernel_size=2, stride=2) >= 0.75).float()
+            if float(m2.sum().item()) >= 4.0:
+                l_hf2 = ((hf2_p - hf2_t).abs() * m2).sum() / (m2.sum() * float(hf2_p.shape[1])).clamp_min(1.0)
+        l_haar = 0.5 * (l_hf1 + l_hf2)
+
+        total = l_scharr + 0.5 * l_haar
+        return total, {
+            "od_grad_scharr": float(l_scharr.detach().item()),
+            "od_grad_haar": float(l_haar.detach().item()),
+        }
+
+
+def tissue_log_lapvar_loss(
+    pred_m11: torch.Tensor,
+    target_m11: torch.Tensor,
+    *,
+    m_tissue: Optional[torch.Tensor] = None,
+    mag: str = "10X",
+    eps: float = 1.0,
+    min_target_var: float = 4.0,
+    erode_px: int = 2,
+) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """1:1 native-resolution tissue log-Laplacian-variance loss (AGENTS.md Invariant #2).
+
+    Computes ``|log(Var_tissue(∇² pred) + eps) - log(Var_tissue(∇² target) + eps)|`` on
+    native 1:1 Rec.601 ``[0..255]`` luminance strictly inside eroded tissue masks:
+    - Exact **0.0 gradient** on open brightfield glass (never injects glass noise).
+    - **100% shift-invariant** across non-rigid cross-capture cover-glass warps (``GATE-CAL-02``).
+    - Cures pure-L1 student & SR chromatin blur without sharpening overshoot.
+    """
+    _ = mag  # reserved for future mag-specific calibration
+    p01 = (pred_m11.float().clamp(-1.0, 1.0) + 1.0) * 0.5
+    t01 = (target_m11.detach().float().clamp(-1.0, 1.0) + 1.0) * 0.5
+
+    if m_tissue is None:
+        _, m_tis_in = _compute_he_tissue_glass_masks_detached(target_m11)
+    else:
+        m_tis_in = m_tissue.detach().float()
+    m_core = _erode_binary_mask_2d(m_tis_in, erode_px=erode_px)
+
+    lum_p = (0.299 * p01[:, 0:1] + 0.587 * p01[:, 1:2] + 0.114 * p01[:, 2:3]) * 255.0
+    lum_t = (0.299 * t01[:, 0:1] + 0.587 * t01[:, 1:2] + 0.114 * t01[:, 2:3]) * 255.0
+    lap_p = _laplacian_3x3(lum_p)
+    lap_t = _laplacian_3x3(lum_t).detach()
+
+    losses: List[torch.Tensor] = []
+    ratios: List[float] = []
+    v_preds: List[float] = []
+    v_tgts: List[float] = []
+    eps_f = max(1e-3, float(eps))
+
+    for bi in range(int(pred_m11.shape[0])):
+        mb = m_core[bi : bi + 1]
+        cnt = float(mb.sum().item())
+        if cnt < 64.0:
+            continue
+        lt = lap_t[bi : bi + 1]
+        mu_t = (lt * mb).sum() / cnt
+        var_t = (((lt - mu_t) ** 2) * mb).sum() / cnt
+        var_t_val = float(var_t.item())
+        if var_t_val < float(min_target_var):
+            continue
+
+        lp = lap_p[bi : bi + 1]
+        mu_p = (lp * mb).sum() / cnt
+        var_p = (((lp - mu_p) ** 2) * mb).sum() / cnt
+        losses.append(torch.abs(torch.log(var_p.clamp_min(0.0) + eps_f) - math.log(var_t_val + eps_f)))
+        vp_val = float(var_p.detach().item())
+        v_preds.append(vp_val)
+        v_tgts.append(var_t_val)
+        ratios.append(vp_val / max(var_t_val, 1e-6))
+
+    if not losses:
+        zero = 0.0 * pred_m11.float().sum()
+        return zero, {"tissue_lap_ratio": 1.0, "tissue_lap_pred": 0.0, "tissue_lap_target": 0.0}
+
+    loss = torch.stack(losses).mean()
+    return loss, {
+        "tissue_lap_ratio": round(float(np.mean(ratios)), 4),
+        "tissue_lap_pred": round(float(np.mean(v_preds)), 3),
+        "tissue_lap_target": round(float(np.mean(v_tgts)), 3),
+    }
+
+
 def sample_random_3x3_homography(
     batch: int,
     height: int,
@@ -1155,6 +1387,12 @@ class RealtimeDistillTrainer:
         if self.lambda_feat > 0.0:
             self.feat_proj = nn.Conv2d(self.student.c2, teacher_ch, kernel_size=1).to(self.dev)
 
+        # Optional warm-start from pre-trained unfused student checkpoint (--resume-student, GATE-CAL-04)
+        self._warm_started = False
+        resume_stu = str(getattr(a, "resume_student", "") or "").strip()
+        if resume_stu:
+            self._warm_start_from_student_ckpt(Path(resume_stu))
+
         params: List[nn.Parameter] = list(self.student.parameters())
         if self.feat_proj is not None:
             params.extend(self.feat_proj.parameters())
@@ -1164,6 +1402,9 @@ class RealtimeDistillTrainer:
             hf_weight=float(getattr(a, "lambda_haar_hf", 3.0)),
             ll_weight=float(getattr(a, "lambda_haar_ll", 0.25)),
         ).to(self.dev)
+        self.od_grad_loss = BeerLambertODGradHaarLoss(mag=a.mag).to(self.dev)
+        self.w_od_grad = max(0.0, float(getattr(a, "w_od_grad", 0.50)))
+        self.w_log_lapvar = max(0.0, float(getattr(a, "w_log_lapvar", 0.25)))
         self.lambda_l1 = float(getattr(a, "lambda_l1", 1.0))
         self.lambda_temp = float(getattr(a, "lambda_temp", 0.5))
         self.dust_lock_area = resolve_dust_lock_area(
@@ -1182,6 +1423,47 @@ class RealtimeDistillTrainer:
         (self.run / "panels").mkdir(exist_ok=True)
         self.drive = Path(a.drive_dir) if getattr(a, "drive_dir", "") else None
         self._dust_pool = ThreadPoolExecutor(max_workers=min(8, max(1, os.cpu_count() or 2)))
+
+    def _warm_start_from_student_ckpt(self, ckpt_path: Path) -> None:
+        """Warm-start ``student`` & ``student_ema`` from an unfused student checkpoint (it=0, fresh opt)."""
+        if not ckpt_path.is_file():
+            raise FileNotFoundError(f"--resume-student checkpoint not found: {ckpt_path}")
+        payload = torch.load(str(ckpt_path), map_location=self.dev, weights_only=False)
+        if not isinstance(payload, dict):
+            raise ValueError(f"Unsupported --resume-student checkpoint format at {ckpt_path}")
+        if bool(payload.get("is_fused", False)):
+            raise ValueError(
+                f"Cannot warm-start training from deploy_fuse() checkpoint {ckpt_path}; "
+                "pass an unfused student_best.pth or student_last.pth instead."
+            )
+        ckpt_arch = str(payload.get("arch", self.student.arch_name)).strip().lower()
+        if ckpt_arch != self.student.arch_name:
+            raise RuntimeError(
+                f"--resume-student arch mismatch: checkpoint has arch={ckpt_arch!r}, "
+                f"trainer configured with arch={self.student.arch_name!r}"
+            )
+        ckpt_gate = str(payload.get("gate_mode", "simple")).strip().lower()
+        if ckpt_gate != self.student.gate_mode:
+            raise RuntimeError(
+                f"--resume-student gate_mode mismatch: checkpoint has gate_mode={ckpt_gate!r}, "
+                f"trainer configured with gate_mode={self.student.gate_mode!r}"
+            )
+        sd_init = payload.get("student_ema") or payload.get("student")
+        if not isinstance(sd_init, dict):
+            raise ValueError(f"Checkpoint {ckpt_path} missing 'student_ema'/'student' state_dict")
+        self.student.load_state_dict(sd_init, strict=True)
+        self.student_ema.load_state_dict(sd_init, strict=True)
+        if self.feat_proj is not None and isinstance(payload.get("feat_proj"), dict):
+            try:
+                self.feat_proj.load_state_dict(payload["feat_proj"], strict=True)
+            except Exception:
+                pass
+        self._warm_started = True
+        print(
+            f"[distill] warm-started {self.student.arch_name} (gate={self.student.gate_mode}) "
+            f"from {ckpt_path} (source it={payload.get('it', '?')})",
+            flush=True,
+        )
 
     def lr_at(self, it: int) -> float:
         return lr_cosine_with_floor(
@@ -1238,6 +1520,25 @@ class RealtimeDistillTrainer:
             loss_l1 = F.l1_loss(y_stu.float(), y_tea.float())
             loss_haar, haar_logs = self.haar_loss(y_stu, y_tea)
 
+            m_glass_t: Optional[torch.Tensor] = None
+            m_tis_t: Optional[torch.Tensor] = None
+            if self.w_od_grad > 0.0 or self.w_log_lapvar > 0.0:
+                m_glass_t, m_tis_t = _compute_he_tissue_glass_masks_detached(y_tea)
+
+            loss_od_grad = torch.zeros((), device=self.dev, dtype=torch.float32)
+            od_grad_logs: Dict[str, float] = {"od_grad_scharr": 0.0, "od_grad_haar": 0.0}
+            if self.w_od_grad > 0.0:
+                loss_od_grad, od_grad_logs = self.od_grad_loss(
+                    y_stu, y_tea, m_tissue=m_tis_t, m_glass=m_glass_t
+                )
+
+            loss_log_lap = torch.zeros((), device=self.dev, dtype=torch.float32)
+            lap_logs: Dict[str, float] = {"tissue_lap_ratio": 1.0}
+            if self.w_log_lapvar > 0.0:
+                loss_log_lap, lap_logs = tissue_log_lapvar_loss(
+                    y_stu, y_tea, m_tissue=m_tis_t, mag=self.a.mag
+                )
+
             loss_feat = torch.zeros((), device=self.dev, dtype=torch.float32)
             if self.feat_proj is not None and self.lambda_feat > 0.0:
                 proj_stu = self.feat_proj(feat_stu.float())
@@ -1267,6 +1568,8 @@ class RealtimeDistillTrainer:
             loss = (
                 self.lambda_l1 * loss_l1
                 + loss_haar
+                + self.w_od_grad * loss_od_grad
+                + self.w_log_lapvar * loss_log_lap
                 + self.lambda_feat * loss_feat
                 + self.lambda_temp * loss_temp
             )
@@ -1281,16 +1584,27 @@ class RealtimeDistillTrainer:
         self.scaler.step(self.opt)
         self.scaler.update()
 
-        ema_update(self.student_ema, self.student, float(getattr(self.a, "ema", 0.995)), step=self.it)
+        ema_step = None if self._warm_started else self.it
+        ema_update(
+            self.student_ema,
+            self.student,
+            float(getattr(self.a, "ema", 0.995)),
+            step=ema_step,
+            warm_started=self._warm_started,
+        )
 
         vals: Dict[str, float] = {
             "loss": float(loss.detach().item()),
             "l1": float(loss_l1.detach().item()),
+            "od_grad": float(loss_od_grad.detach().item()),
+            "log_lapvar": float(loss_log_lap.detach().item()),
+            "tissue_lap_ratio": float(lap_logs.get("tissue_lap_ratio", 1.0)),
             "feat": float(loss_feat.detach().item()),
             "temp": float(loss_temp.detach().item()),
             "lr": lr,
         }
         vals.update(haar_logs)
+        vals.update(od_grad_logs)
         self.it += 1
         if not all(math.isfinite(v) for v in vals.values()):
             raise FloatingPointError(f"non-finite distill loss at iter {self.it}: {vals}")
@@ -1304,6 +1618,8 @@ class RealtimeDistillTrainer:
         n = min(int(max_samples), len(val_ds))
         l1_vals: List[float] = []
         hf_vals: List[float] = []
+        tis_lap_s: List[float] = []
+        tis_lap_t: List[float] = []
         rows: List[np.ndarray] = []
         nonfinite_px = 0
 
@@ -1316,8 +1632,17 @@ class RealtimeDistillTrainer:
             l1_vals.append(float(F.l1_loss(y_stu, y_tea).item()))
             _, hlog = self.haar_loss(y_stu, y_tea)
             hf_vals.append(float(hlog["haar_hf"]))
+            _, m_tis = _compute_he_tissue_glass_masks_detached(y_tea)
+            m_tis_np = m_tis[0, 0].cpu().numpy() >= 0.5
+            tea_u8 = _to_u8(y_tea[0])
+            stu_u8 = _to_u8(y_stu[0])
+            if int(m_tis_np.sum()) >= 64:
+                lt_v = float(tissue_masked_laplacian_var(tea_u8, m_tis_np, erode_px=2))
+                if lt_v >= 4.0:
+                    tis_lap_t.append(lt_v)
+                    tis_lap_s.append(float(tissue_masked_laplacian_var(stu_u8, m_tis_np, erode_px=2)))
             if len(rows) < 6:
-                rows.append(np.concatenate([_to_u8(x[0]), _to_u8(y_tea[0]), _to_u8(y_stu[0])], axis=1))
+                rows.append(np.concatenate([_to_u8(x[0]), tea_u8, stu_u8], axis=1))
 
         if rows:
             panel_path = self.run / "panels" / f"iter_{self.it:06d}.png"
@@ -1330,11 +1655,22 @@ class RealtimeDistillTrainer:
 
         val_l1 = float(np.mean(l1_vals))
         val_hf = float(np.mean(hf_vals))
-        score = val_l1 + 3.0 * val_hf
+        val_tis_lap_ratio = (
+            float(np.median(tis_lap_s)) / max(float(np.median(tis_lap_t)), 1e-6)
+            if tis_lap_s and tis_lap_t
+            else 1.0
+        )
+        sharp_pen = (
+            0.08 * abs(math.log(max(val_tis_lap_ratio, 0.05)))
+            if (self.w_log_lapvar > 0.0 and tis_lap_s)
+            else 0.0
+        )
+        score = val_l1 + 3.0 * val_hf + sharp_pen
         res = {
             "it": self.it,
             "val_l1": val_l1,
             "val_haar_hf": val_hf,
+            "val_tissue_lap_ratio": round(val_tis_lap_ratio, 4),
             "val_score": score,
             "val_nonfinite_px": nonfinite_px,
         }
@@ -1354,6 +1690,7 @@ class RealtimeDistillTrainer:
             "bn_eps": self.student.bn_eps,
             "mag": self.a.mag,
             "is_fused": False,
+            "warm_started": bool(self._warm_started),
             "best_val": self.best_val,
             "student": self.student.state_dict(),
             "student_ema": self.student_ema.state_dict(),
@@ -1484,6 +1821,8 @@ class RealtimeDistillTrainer:
                 pass
         self.it = best_it
         self.best_val = float(best_st.get("best_val", float("inf")))
+        if "warm_started" in best_st:
+            self._warm_started = bool(best_st["warm_started"])
         print(f"[distill] resumed at iter {self.it} (best_val={self.best_val:.4f})", flush=True)
 
     def fit(self) -> Dict[str, Any]:
@@ -1583,6 +1922,11 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--bn-eps", type=float, default=1e-3, help="BatchNorm2d eps capping fused FP16 conv weights")
     ap.add_argument("--mag", required=True, choices=["4X", "10X"])
     ap.add_argument("--teacher-ckpt", required=True, help="Frozen HE-CUT ResnetGenerator checkpoint (g_ema_best.pth)")
+    ap.add_argument(
+        "--resume-student",
+        default="",
+        help="Optional unfused pre-trained student checkpoint (student_best.pth/student_last.pth) for warm-start sharpness polish",
+    )
     ap.add_argument("--bank-dir", default="", help="Patch bank dir containing {train,val}_tho.npy")
     ap.add_argument("--slides-dir", default="", help="Alternative raw THÔ slides directory")
     ap.add_argument("--run-dir", required=True)
@@ -1596,6 +1940,18 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--lambda-l1", type=float, default=1.0)
     ap.add_argument("--lambda-haar-hf", type=float, default=3.0)
     ap.add_argument("--lambda-haar-ll", type=float, default=0.25)
+    ap.add_argument(
+        "--w-od-grad",
+        type=float,
+        default=0.50,
+        help="Tissue-masked Beer-Lambert Smooth-Shifted-OD Scharr gradient + Haar HF detail weight (0.0 glass grad)",
+    )
+    ap.add_argument(
+        "--w-log-lapvar",
+        type=float,
+        default=0.25,
+        help="1:1 tissue log-Laplacian-variance sharpness matching weight (cures L1 chromatin over-smoothing)",
+    )
     ap.add_argument("--lambda-feat", type=float, default=0.5)
     ap.add_argument("--lambda-temp", type=float, default=0.5)
     ap.add_argument("--temp-shift-px", type=float, default=6.5)

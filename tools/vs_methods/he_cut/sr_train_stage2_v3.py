@@ -49,6 +49,7 @@ from torch.utils.data import DataLoader
 
 from tools.vs_bench.data import compute_adaptive_tissue_glass_masks
 
+from .distill_realtime import tissue_log_lapvar_loss
 from .losses import lsgan_d_loss, lsgan_g_loss
 from .patch_bank import crop_laplacian_var
 from .sota_plugins import (
@@ -62,6 +63,7 @@ from .sota_plugins import (
     ensure_spectral_norm_initialized,
     lr_cosine_with_floor,
     tail_squirrel_od_loss,
+    tissue_masked_laplacian_var,
 )
 from .sr_eval_metrics import compute_cross_frc, compute_morphometry_parity
 from .sr_net import _build_resnet_from_sd
@@ -246,6 +248,7 @@ class SRStage2V3Trainer(SRTrainer):
         self.eff_lambda_chromatin = float(getattr(a, "lambda_chromatin", 0.18))
         self.eff_lambda_fold_cap = float(getattr(a, "lambda_fold_cap", 0.15))
         self.eff_lambda_gi_cytology = float(getattr(a, "lambda_gi_cytology", 0.15))
+        self.eff_w_tissue_lapvar = max(0.0, float(getattr(a, "w_tissue_lapvar", 0.20)))
 
         self.d_burnin_iters = max(0, int(getattr(a, "d_burnin_iters", 300)))
         self.adv_ramp_start = int(getattr(a, "adv_ramp_start", 300))
@@ -253,9 +256,9 @@ class SRStage2V3Trainer(SRTrainer):
         self.real_mix_ratio = float(min(1.0, max(0.0, float(getattr(a, "real_mix_ratio", 0.70)))))
         self.min_lr_ratio = float(getattr(a, "min_lr_ratio", 0.20))
 
-        # Anti-Hallucination Pareto Selection & Auto-Damp tracking
+        # Anti-Hallucination Pareto Selection & Auto-Damp tracking (GATE-CAL-02: 1.35 >> 1.5px warp 0.91, << RRDB 10.27)
         self.auto_damp_enabled = bool(getattr(a, "auto_damp", 1))
-        self.auto_damp_hf_thresh = float(getattr(a, "auto_damp_hf_thresh", 0.25))
+        self.auto_damp_hf_thresh = float(getattr(a, "auto_damp_hf_thresh", 1.35))
         self.max_pareto_reproj_l1 = float(getattr(a, "max_pareto_reproj_l1", 0.030))
         self.auto_damp_count = 0
         self.baseline_val_nuc_dice: Optional[float] = None
@@ -315,6 +318,7 @@ class SRStage2V3Trainer(SRTrainer):
                     "adv": self.eff_lambda_adv,
                     "swd": self.eff_lambda_swd,
                     "frc_delta_band": self.eff_frc_delta_band,
+                    "w_tissue_lapvar": self.eff_w_tissue_lapvar,
                 },
             }
         )
@@ -407,6 +411,7 @@ class SRStage2V3Trainer(SRTrainer):
             self.eff_lambda_adv = float(ew.get("adv", self.eff_lambda_adv))
             self.eff_lambda_swd = float(ew.get("swd", self.eff_lambda_swd))
             self.eff_frc_delta_band = float(ew.get("frc_delta_band", self.eff_frc_delta_band))
+            self.eff_w_tissue_lapvar = float(ew.get("w_tissue_lapvar", self.eff_w_tissue_lapvar))
         print(
             f"[sr_v3_resume] from {best_src} at iter {self.it} "
             f"(auto_damp={self.auto_damp_count}, warm_started={self._warm_started})",
@@ -422,6 +427,8 @@ class SRStage2V3Trainer(SRTrainer):
         self.eff_lambda_tail_squirrel = min(1.00, round(max(0.15, self.eff_lambda_tail_squirrel) * 1.35, 4))
         self.eff_lambda_l1 = min(1.50, round(self.eff_lambda_l1 * 1.60, 4))
         self.eff_frc_delta_band = min(self.eff_frc_delta_band, 0.06)
+        if self.eff_w_tissue_lapvar > 0.0:
+            self.eff_w_tissue_lapvar = max(0.05, round(self.eff_w_tissue_lapvar * 0.65, 4))
         self.auto_damp_count += 1
         snap = {
             "auto_damp_count": float(self.auto_damp_count),
@@ -431,6 +438,7 @@ class SRStage2V3Trainer(SRTrainer):
             "lambda_tail_squirrel": self.eff_lambda_tail_squirrel,
             "lambda_l1": self.eff_lambda_l1,
             "frc_delta_band": self.eff_frc_delta_band,
+            "w_tissue_lapvar": self.eff_w_tissue_lapvar,
         }
         print(f"[sr_v3_auto_damp] iter={self.it} reason={reason} -> {json.dumps(snap)}", flush=True)
         return snap
@@ -572,11 +580,13 @@ class SRStage2V3Trainer(SRTrainer):
         l_chrom = torch.zeros((), device=self.dev)
         l_fold = torch.zeros((), device=self.dev)
         l_gi = torch.zeros((), device=self.dev)
+        l_tis_lap = torch.zeros((), device=self.dev)
         loss_g = torch.zeros((), device=self.dev)
         chrom_logs: Dict[str, float] = {}
         fold_logs: Dict[str, float] = {}
         gi_logs: Dict[str, float] = {}
         sq_logs: Dict[str, float] = {}
+        tis_lap_logs: Dict[str, float] = {}
         adv_mult = self._adv_ramp_mult(self.it)
 
         if in_burnin:
@@ -703,6 +713,10 @@ class SRStage2V3Trainer(SRTrainer):
                     l_gi, gi_logs = self.gi_cytology_loss(
                         x4, pred_10x, swd_target, m_tissue, m_glass, m_tis_real, m_glass_real
                     )
+                if self.eff_w_tissue_lapvar > 0.0:
+                    l_tis_lap, tis_lap_logs = tissue_log_lapvar_loss(
+                        pred_10x, y10_sup, m_tissue=m_tis_sup, mag="10X"
+                    )
 
                 loss_g = (
                     self.eff_lambda_l1 * l_l1.float()
@@ -717,6 +731,7 @@ class SRStage2V3Trainer(SRTrainer):
                     + self.eff_lambda_chromatin * l_chrom.float()
                     + self.eff_lambda_fold_cap * l_fold.float()
                     + self.eff_lambda_gi_cytology * l_gi.float()
+                    + self.eff_w_tissue_lapvar * l_tis_lap.float()
                 )
 
             self.opt_g.zero_grad(set_to_none=True)
@@ -744,6 +759,7 @@ class SRStage2V3Trainer(SRTrainer):
             "chrom": float(l_chrom.detach().item()),
             "fold_cap": float(l_fold.detach().item()),
             "gi_cyto": float(l_gi.detach().item()),
+            "tis_lapvar": float(l_tis_lap.detach().item()),
             "burnin": 1.0 if in_burnin else 0.0,
             "lr": lr,
         }
@@ -752,6 +768,7 @@ class SRStage2V3Trainer(SRTrainer):
         vals.update(chrom_logs)
         vals.update(fold_logs)
         vals.update(gi_logs)
+        vals.update(tis_lap_logs)
         self.it += 1
         if not all(math.isfinite(v) for v in vals.values()):
             raise FloatingPointError(f"non-finite Stage-2 SR loss at iter {self.it}: {vals}")
@@ -770,6 +787,8 @@ class SRStage2V3Trainer(SRTrainer):
         opt_l1s: List[float] = []
         lap_pred: List[float] = []
         lap_teach: List[float] = []
+        tis_lap_pred: List[float] = []
+        tis_lap_teach: List[float] = []
         frc_aucs: List[float] = []
         hf_hallucs: List[float] = []
         nuc_dices: List[float] = []
@@ -804,9 +823,16 @@ class SRStage2V3Trainer(SRTrainer):
                 t_u8 = _to_u8(y10_f[b_i])
                 lap_pred.append(crop_laplacian_var(p_u8))
                 lap_teach.append(crop_laplacian_var(t_u8))
+                mt_np_all = mt[b_i, 0].numpy()
+                mt_bin = mt_np_all >= 0.5
+                if int(mt_bin.sum()) >= 64:
+                    lt_tis = float(tissue_masked_laplacian_var(t_u8, mt_bin, erode_px=2))
+                    if lt_tis >= 4.0:
+                        tis_lap_teach.append(lt_tis)
+                        tis_lap_pred.append(float(tissue_masked_laplacian_var(p_u8, mt_bin, erode_px=2)))
                 if seen < max_frc_samples:
                     mg_np = mg[b_i, 0].numpy()
-                    mt_np = mt[b_i, 0].numpy()
+                    mt_np = mt_np_all
                     frc = compute_cross_frc(p_u8, t_u8, m_glass=mg_np)
                     morph = compute_morphometry_parity(p_u8, t_u8, m_tissue=mt_np, m_glass=mg_np)
                     if math.isfinite(frc["frc_sr_band_auc"]):
@@ -821,6 +847,12 @@ class SRStage2V3Trainer(SRTrainer):
 
         med_pred = float(np.median(lap_pred)) if lap_pred else 0.0
         med_teach = float(np.median(lap_teach)) if lap_teach else 1.0
+        val_lap_ratio = med_pred / max(1e-6, med_teach)
+        val_tis_lap_ratio = (
+            float(np.median(tis_lap_pred)) / max(1e-6, float(np.median(tis_lap_teach)))
+            if tis_lap_pred and tis_lap_teach
+            else val_lap_ratio
+        )
         val_l1 = float(np.mean(l1s))
         val_opt = float(np.mean(opt_l1s))
         val_frc_auc = float(np.mean(frc_aucs)) if frc_aucs else 0.0
@@ -832,7 +864,12 @@ class SRStage2V3Trainer(SRTrainer):
             self.baseline_val_nuc_dice = val_nuc_dice
 
         pareto_safe = (val_hf_halluc <= self.auto_damp_hf_thresh) and (val_opt <= self.max_pareto_reproj_l1)
-        pareto_score = val_frc_auc - 2.0 * val_l1
+        sharp_pen = (
+            0.05 * abs(math.log(max(val_tis_lap_ratio, 0.10)))
+            if (self.eff_w_tissue_lapvar > 0.0 and tis_lap_pred)
+            else 0.0
+        )
+        pareto_score = val_frc_auc - 2.0 * val_l1 - sharp_pen
 
         auto_damped = False
         if self.auto_damp_enabled and self.it >= self.adv_ramp_end:
@@ -854,7 +891,8 @@ class SRStage2V3Trainer(SRTrainer):
             "val_opt4x_l1": round(val_opt, 5),
             "val_lap_pred": round(med_pred, 3),
             "val_lap_teacher": round(med_teach, 3),
-            "val_lap_ratio": round(med_pred / max(1e-6, med_teach), 4),
+            "val_lap_ratio": round(val_lap_ratio, 4),
+            "val_tissue_lap_ratio": round(val_tis_lap_ratio, 4),
             "val_frc_sr_band_auc": round(val_frc_auc, 4),
             "val_frc_hf_halluc_excess": round(val_hf_halluc, 4),
             "val_nuclear_dice_tol2": round(val_nuc_dice, 4),
@@ -1066,7 +1104,18 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--focus-gate-abs-min", type=float, default=30.0)
     ap.add_argument("--eval-frc-n", type=int, default=32)
     ap.add_argument("--auto-damp", type=int, default=1, help="Enable automatic anti-hallucination Auto-Damp (1/0)")
-    ap.add_argument("--auto-damp-hf-thresh", type=float, default=0.25)
+    ap.add_argument(
+        "--auto-damp-hf-thresh",
+        type=float,
+        default=1.35,
+        help="Cross-FRC HF hallucination threshold (GATE-CAL-02: 1.35 >> 1.5px warp 0.91, << RRDB 10.27)",
+    )
+    ap.add_argument(
+        "--w-tissue-lapvar",
+        type=float,
+        default=0.20,
+        help="1:1 shift-invariant tissue log-LapVar loss anchored to 10X Teacher chromatin sharpness",
+    )
     ap.add_argument("--max-pareto-reproj-l1", type=float, default=0.030)
     return ap
 
