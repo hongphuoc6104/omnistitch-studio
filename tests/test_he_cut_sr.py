@@ -1138,6 +1138,167 @@ class TestNeonXHighCriticalPatches(unittest.TestCase):
         tissue_max_diff = float(np.abs(locked[168:292, 168:292].astype(np.float32) - rgb_out[168:292, 168:292].astype(np.float32)).max())
         self.assertEqual(tissue_max_diff, 0.0)
 
+        # HIGH-W2-04: Detached translucent epithelial micro-cluster (lum ~ 0.50 on 0.70 bg -> 0.71 > 0.62)
+        # MUST NOT be wiped back to gray THÔ, while native 10X wide scratch (width=10px, max_dust_area=900) MUST lock!
+        rgb_in_ep = rgb_in.copy()
+        rgb_out_ep = rgb_out.copy()
+        cv2.circle(rgb_in_ep, (125, 65), 7, (128, 124, 130), thickness=-1)  # translucent epithelium (~150 px^2)
+        cv2.circle(rgb_out_ep, (125, 65), 7, (195, 110, 175), thickness=-1)  # pink/purple H&E
+        locked_ep = apply_isolated_micro_dust_lock(rgb_in_ep, rgb_out_ep, max_dust_area=400)
+        ep_diff_vs_out = float(np.abs(locked_ep[62:68, 122:128].astype(np.float32) - rgb_out_ep[62:68, 122:128].astype(np.float32)).max())
+        self.assertEqual(ep_diff_vs_out, 0.0)
+
+        # Native 10X wide achromatic scratch (width=10px -> hw=5px > 4.5, caught by mag_scale=1.5 for dust_lock=900)
+        rgb_in_10 = np.clip(180 + rng.integers(-2, 3, size=(320, 320, 3)), 0, 255).astype(np.uint8)
+        rgb_out_10 = np.full((320, 320, 3), 180, dtype=np.uint8)
+        cv2.line(rgb_in_10, (70, 150), (240, 154), (72, 72, 72), thickness=10)
+        cv2.line(rgb_out_10, (70, 150), (240, 154), (150, 35, 180), thickness=10)
+        locked_10 = apply_isolated_micro_dust_lock(rgb_in_10, rgb_out_10, max_dust_area=900)
+        sc10_diff = float(np.abs(locked_10[150:155, 100:210].astype(np.float32) - rgb_in_10[150:155, 100:210].astype(np.float32)).mean())
+        self.assertLess(sc10_diff, 15.0)
+
+    def test_wave2_crit01_trunk_unfrozen_for_convnext_rrdb_and_logratio_calibrator(self) -> None:
+        from tools.vs_methods.he_cut.sr_train import SRAdaptiveGradCalibrator
+        from tools.vs_methods.he_cut.tournament import kid_bootstrap_ci
+
+        # 1) CRIT-W2-01: convnext_liif_25x & rrdb_25x must NOT freeze sr_trunk at it=0 (< freeze_trunk_iters=300),
+        #    whereas resnet_ps MUST freeze sr_trunk at it=0.
+        with tempfile.TemporaryDirectory(prefix="test_w2_crit01_") as td:
+            root = Path(td)
+            bank = root / "sr_bank"
+            bank.mkdir()
+            for arch, expect_trunk_lr_positive in (
+                ("convnext_liif_25x", True),
+                ("rrdb_25x", True),
+                ("resnet_ps", False),
+            ):
+                tr = SRTrainer(
+                    build_sr_train_argparser().parse_args(
+                        [
+                            "--bank-dir", str(bank),
+                            "--run-dir", str(root / f"run_{arch}"),
+                            "--sr-arch", arch,
+                            "--ngf", "8",
+                            "--n-blocks", "2",
+                            "--ndf", "8",
+                            "--d-type", "patch",
+                            "--lambda-dists", "0.0",
+                            "--freeze-trunk-iters", "300",
+                            "--amp", "0",
+                        ]
+                    )
+                )
+                tr._apply_lrs(2e-4)
+                trunk_lrs = [pg["lr"] for pg in tr.opt_g.param_groups if pg.get("group_name") == "sr_trunk"]
+                self.assertEqual(len(trunk_lrs), 1)
+                if expect_trunk_lr_positive:
+                    self.assertGreater(trunk_lrs[0], 0.0)
+                else:
+                    self.assertEqual(trunk_lrs[0], 0.0)
+
+        # 2) HIGH-W2-01: Log-ratio calibrator cancels shared scale drift ||h(t)|| identically (0% EMA lag)
+        cal = SRAdaptiveGradCalibrator(
+            anchor_lambda=1.80,
+            d_prewarm_start=0,
+            adv_ramp_start=0,
+            adv_ramp_end=1,
+            update_every=1,
+            damping=1.0,
+            base_lambdas={"l1": 1.80, "adv": 0.50},
+        )
+        # Simulate 20 steps with small scale, then sudden 10x feature-norm jump when adv enters at it=20
+        for it in range(20):
+            y = torch.randn(1, 3, 8, 8, requires_grad=True)
+            cal.update_and_combine(it, {"l1": (0.1 * y).abs().mean()}, y)
+        y20 = torch.randn(1, 3, 8, 8, requires_grad=True)
+        # Same gradient scale for l1 and adv at it=20 (both multiplied by 10x scale factor)
+        cal.update_and_combine(20, {"l1": (1.0 * y20).abs().mean(), "adv": (1.0 * y20).abs().mean()}, y20)
+        # Log ratio of equal-norm losses at step 20 must be ~0.0 -> ideal_lam = (0.12/0.24)*1.80 = 0.90 (zero lag!)
+        self.assertAlmostEqual(cal.ema_log_ratios["adv"], 0.0, places=4)
+        self.assertAlmostEqual(cal.eff_lambdas["adv"], 0.90, places=3)
+
+        # 3) HIGH-W2-05: kid_bootstrap_ci defaults to full-set m=min(n1,n2) & n_boot=1000
+        g = torch.Generator().manual_seed(55)
+        f1 = torch.randn(240, 32, generator=g, dtype=torch.float64)
+        f2 = torch.randn(240, 32, generator=g, dtype=torch.float64) + 0.15
+        res = kid_bootstrap_ci(f1, f2, seed=7)
+        self.assertEqual(res["n"], 240)
+        self.assertEqual(res["n_boot"], 1000)
+
+    def test_opus_high01_real10x_dataset_and_opus_crit04_cluster_kid(self) -> None:
+        from tools.vs_methods.he_cut.sr_net import LIIFCoord25xHead
+        from tools.vs_methods.he_cut.sr_train import Real10xHEBankDataset
+        from tools.vs_methods.he_cut.tournament import (
+            FrozenValBank,
+            paired_kid_delta_ci,
+            patient_cluster_kid_ci,
+        )
+
+        # 1) OPUS-HIGH-01: Real10xHEBankDataset eliminates deterministic bottom/right mirror-edge
+        #    shortcut, handles non-square (420, 400), and respects train_he_is_native.npy
+        with tempfile.TemporaryDirectory(prefix="opus_real10_") as td:
+            root = Path(td)
+            rng = np.random.default_rng(77)
+            # 384x384 bank padded to 400x400: bottom/right must NOT always be mirrored across samples
+            arr_384 = rng.integers(40, 220, size=(4, 384, 384, 3), dtype=np.uint8)
+            np.save(str(root / "train_he.npy"), arr_384)
+            np.save(str(root / "train_he_is_native.npy"), np.array([True, False, True, False], dtype=bool))
+            ds = Real10xHEBankDataset(root, split="train", target_hw=400, he_native_only=True)
+            self.assertEqual(len(ds), 2)
+            # Sample 12 items: every output must be (3, 400, 400) and NOT have constant bottom-16px mirror
+            bot_mirror_hits = 0
+            for i in range(12):
+                item = ds[i]
+                self.assertEqual(tuple(item.shape), (3, 400, 400))
+                if float((item[:, -1, :] - item[:, -3, :]).abs().max().item()) < 1e-6:
+                    bot_mirror_hits += 1
+            self.assertLess(bot_mirror_hits, 12)
+
+            # Mixed non-square (420, 400) bank must always return exact (3, 400, 400)
+            root_rect = root / "rect"
+            root_rect.mkdir()
+            np.save(str(root_rect / "train_he.npy"), rng.integers(40, 220, size=(2, 420, 400, 3), dtype=np.uint8))
+            ds_rect = Real10xHEBankDataset(root_rect, split="train", target_hw=400, he_native_only=False)
+            self.assertEqual(tuple(ds_rect[0].shape), (3, 400, 400))
+
+            # 2) OPUS-CRIT-04: FrozenValBank strided sampling spans all patients when max_n < total
+            vdir = root / "val_bank"
+            vdir.mkdir()
+            # 50 crops ordered by 5 patients (10 each) with distinct mean intensities
+            vals = np.concatenate([np.full((10, 32, 32, 3), 60 + 30 * p, dtype=np.uint8) for p in range(5)], axis=0)
+            np.save(str(vdir / "val_tho.npy"), vals)
+            np.save(str(vdir / "val_he.npy"), vals)
+            vb = FrozenValBank(vdir, eval_crop=32, max_n=10)
+            # Must span from patient 0 (index 0) to patient 4 (index 49), not [:10]
+            self.assertEqual(vb._tho_indices[0], 0)
+            self.assertEqual(vb._tho_indices[-1], 49)
+
+        # 3) OPUS-CRIT-04: patient_cluster_kid_ci & paired_kid_delta_ci
+        g = torch.Generator().manual_seed(123)
+        pids = np.repeat(np.arange(5), 20)
+        pat_shift = torch.randn(5, 32, generator=g, dtype=torch.float64)[pids] * 0.4
+        f_real = pat_shift + torch.randn(100, 32, generator=g, dtype=torch.float64) * 0.6
+        f_good = pat_shift + torch.randn(100, 32, generator=g, dtype=torch.float64) * 0.6
+        f_bad = pat_shift + torch.randn(100, 32, generator=g, dtype=torch.float64) * 0.6 + 0.55
+        cl = patient_cluster_kid_ci(f_good, f_real, pids, pids, n_boot=200, seed=11, paired_domains=True)
+        self.assertEqual(cl["c_eff"], 5)
+        self.assertEqual(cl["df"], 4)
+        self.assertLess(cl["ci_low"], cl["ci_high"])
+        self.assertLessEqual(cl["ci_low"], cl["kid"])
+        self.assertGreaterEqual(cl["ci_high"], cl["kid"])
+
+        pd = paired_kid_delta_ci(f_good, f_bad, f_real, n_boot=200, seed=11)
+        self.assertLess(pd["delta"], 0.0)
+        self.assertTrue(pd["significant_better"])
+
+        # 4) MED-W2-02: LIIFCoord25xHead 12-channel 2nd-harmonic coordinate map is D4 90°-symmetric
+        z = torch.zeros(1, 4, 16, 16)
+        _, _, _, cmap = LIIFCoord25xHead._quadrant_2x2_and_coords(z, (40, 40))
+        self.assertEqual(int(cmap.shape[1]), 12)
+        # ch6=sin(2pi*dy) vs ch8=sin(2pi*dx)^T, ch7=cos(2pi*dy) vs ch9=cos(2pi*dx)^T
+        self.assertLess(float((cmap[0, 6] - cmap[0, 8].T).abs().max().item()), 1e-6)
+        self.assertLess(float((cmap[0, 7] - cmap[0, 9].T).abs().max().item()), 1e-6)
+
 
 if __name__ == "__main__":
     unittest.main()

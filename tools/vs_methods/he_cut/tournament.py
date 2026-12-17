@@ -1153,10 +1153,23 @@ class FrozenValBank:
                 f"Expected 4D (N, H, W, 3) banks, got tho={self._tho_mm.shape} he={self._he_mm.shape}"
             )
 
-        self.n_tho = min(int(max_n), int(self._tho_mm.shape[0]))
-        self.n_he = min(int(max_n), int(self._he_mm.shape[0]))
+        total_tho = int(self._tho_mm.shape[0])
+        total_he = int(self._he_mm.shape[0])
+        self.n_tho = min(int(max_n), total_tho)
+        self.n_he = min(int(max_n), total_he)
         if self.n_tho < 2 or self.n_he < 2:
             raise ValueError(f"Val bank too small for KID: n_tho={self.n_tho}, n_he={self.n_he}")
+        # Evenly strided deterministic indices across the entire bank (avoids patient bias of [:max_n])
+        self._tho_indices: List[int] = (
+            list(range(total_tho))
+            if self.n_tho == total_tho
+            else np.linspace(0, total_tho - 1, num=self.n_tho, dtype=int).tolist()
+        )
+        self._he_indices: List[int] = (
+            list(range(total_he))
+            if self.n_he == total_he
+            else np.linspace(0, total_he - 1, num=self.n_he, dtype=int).tolist()
+        )
 
         min_h = min(int(self._tho_mm.shape[1]), int(self._he_mm.shape[1]))
         min_w = min(int(self._tho_mm.shape[2]), int(self._he_mm.shape[2]))
@@ -1176,14 +1189,14 @@ class FrozenValBank:
 
     def iter_tho_batches(self, batch_size: int = 16) -> Iterable[Tuple[np.ndarray, torch.Tensor]]:
         for s in range(0, self.n_tho, batch_size):
-            idx = list(range(s, min(self.n_tho, s + batch_size)))
+            idx = self._tho_indices[s : min(self.n_tho, s + batch_size)]
             u8 = self._center_slice(self._tho_mm, idx)
             t_m11 = torch.from_numpy(u8).permute(0, 3, 1, 2).float() / 127.5 - 1.0
             yield u8, t_m11
 
     def iter_he_batches(self, batch_size: int = 16) -> Iterable[Tuple[np.ndarray, torch.Tensor]]:
         for s in range(0, self.n_he, batch_size):
-            idx = list(range(s, min(self.n_he, s + batch_size)))
+            idx = self._he_indices[s : min(self.n_he, s + batch_size)]
             u8 = self._center_slice(self._he_mm, idx)
             t_m11 = torch.from_numpy(u8).permute(0, 3, 1, 2).float() / 127.5 - 1.0
             yield u8, t_m11
@@ -1192,8 +1205,8 @@ class FrozenValBank:
         """Return deterministic 1:1 native ``(tho_u8, he_u8)`` arrays for visual comparison."""
         k_tho = min(int(n_panels), self.n_tho)
         k_he = min(int(n_panels), self.n_he)
-        ia = np.linspace(0, self.n_tho - 1, num=k_tho).astype(int).tolist()
-        ib = np.linspace(0, self.n_he - 1, num=k_he).astype(int).tolist()
+        ia = [self._tho_indices[i] for i in np.linspace(0, self.n_tho - 1, num=k_tho).astype(int).tolist()]
+        ib = [self._he_indices[i] for i in np.linspace(0, self.n_he - 1, num=k_he).astype(int).tolist()]
         return self._center_slice(self._tho_mm, ia), self._center_slice(self._he_mm, ib)
 
 
@@ -1201,14 +1214,15 @@ class FrozenValBank:
 def kid_bootstrap_ci(
     f1: torch.Tensor,
     f2: torch.Tensor,
-    n_boot: int = 100,
-    sub_size: int = 200,
+    n_boot: int = 1000,
+    sub_size: Optional[int] = None,
     seed: int = DEFAULT_SEED,
 ) -> Dict[str, float]:
     """Unbiased polynomial-kernel KID (Binkowski et al. 2018) with 95% bootstrap CI.
 
-    Uses sampling with replacement (bootstrap) over feature vectors for the 95% CI
-    ``[ci_low, ci_high]`` (2.5th and 97.5th percentiles).
+    Uses full-set sampling with replacement (``m = min(n1, n2)`` when ``sub_size is None``)
+    and self-collision masking so bootstrap variance matches the full-set U-statistic
+    estimator (no m-out-of-N variance inflation).
     """
     f1_d = f1.double().cpu()
     f2_d = f2.double().cpu()
@@ -1217,7 +1231,7 @@ def kid_bootstrap_ci(
 
     n1, d = int(f1_d.shape[0]), int(f1_d.shape[1])
     n2 = int(f2_d.shape[0])
-    m = min(int(sub_size), n1, n2)
+    m = min(n1, n2) if (sub_size is None or int(sub_size) <= 0) else min(int(sub_size), n1, n2)
     if m < 2 or d < 1:
         return {
             "kid": float("nan"),
@@ -1264,6 +1278,187 @@ def kid_bootstrap_ci(
         "ci_high": float(ci_high),
         "n": int(m),
         "n_boot": int(n_boot),
+    }
+
+
+_STUDENT_T_975_TABLE: Dict[int, float] = {
+    1: 12.7062, 2: 4.3027, 3: 3.1824, 4: 2.7764, 5: 2.5706,
+    6: 2.4469, 7: 2.3646, 8: 2.3060, 9: 2.2622, 10: 2.2281,
+    12: 2.1788, 15: 2.1314, 20: 2.0860, 30: 2.0423, 60: 2.0003,
+}
+
+
+def _student_t_crit_975(df: int) -> float:
+    df_i = max(1, int(df))
+    try:
+        from scipy.stats import t as _student_t  # type: ignore
+
+        return float(_student_t.ppf(0.975, df=df_i))
+    except Exception:
+        if df_i in _STUDENT_T_975_TABLE:
+            return _STUDENT_T_975_TABLE[df_i]
+        keys = sorted(_STUDENT_T_975_TABLE.keys())
+        if df_i > keys[-1]:
+            return 1.9600
+        for lo_k, hi_k in zip(keys[:-1], keys[1:]):
+            if lo_k < df_i < hi_k:
+                frac = float(df_i - lo_k) / float(hi_k - lo_k)
+                return _STUDENT_T_975_TABLE[lo_k] * (1.0 - frac) + _STUDENT_T_975_TABLE[hi_k] * frac
+        return 1.9600
+
+
+def patient_cluster_kid_ci(
+    f1: torch.Tensor,
+    f2: torch.Tensor,
+    pids1: Sequence[Any],
+    pids2: Sequence[Any],
+    n_boot: int = 2000,
+    seed: int = DEFAULT_SEED,
+    paired_domains: bool = False,
+) -> Dict[str, float]:
+    """Publication-grade unbiased inter-patient U-statistic KID with small-C ``t_{C-1}`` CI.
+
+    Eliminates both (1) the within-patient upward bias of patch-level KID and (2) the
+    3.3x-5.3x Kish design-effect CI underestimation of patch-level i.i.d. bootstrap
+    (OPUS-CRIT-04). Uses Leave-One-Patient-Out (LOPO) Jackknife + patient-cluster bootstrap.
+    """
+    x = f1.double().cpu().numpy()
+    y = f2.double().cpu().numpy()
+    if x.ndim != 2 or y.ndim != 2 or x.shape[1] != y.shape[1]:
+        raise ValueError(f"Feature shape mismatch: {x.shape} vs {y.shape}")
+    d = float(x.shape[1])
+    p1 = np.asarray(pids1)
+    p2 = np.asarray(pids2)
+    if len(p1) != x.shape[0] or len(p2) != y.shape[0]:
+        raise ValueError("Patient ID arrays must match feature lengths")
+    u1, u2 = np.unique(p1), np.unique(p2)
+    c1, c2 = len(u1), len(u2)
+    if c1 < 2 or c2 < 2:
+        raise ValueError(f"Need >= 2 distinct patients per domain, got C1={c1}, C2={c2}")
+
+    kxx = (x @ x.T / d + 1.0) ** 3
+    kyy = (y @ y.T / d + 1.0) ** 3
+    kxy = (x @ y.T / d + 1.0) ** 3
+    idx1 = [np.flatnonzero(p1 == c) for c in u1]
+    idx2 = [np.flatnonzero(p2 == c) for c in u2]
+
+    bxx = np.array([[kxx[np.ix_(a, b)].mean() for b in idx1] for a in idx1], dtype=np.float64)
+    byy = np.array([[kyy[np.ix_(a, b)].mean() for b in idx2] for a in idx2], dtype=np.float64)
+    bxy = np.array([[kxy[np.ix_(a, b)].mean() for b in idx2] for a in idx1], dtype=np.float64)
+
+    def _u_eval(ca: np.ndarray, cb: np.ndarray) -> Optional[float]:
+        ma = ca[:, None] != ca[None, :]
+        mb = cb[:, None] != cb[None, :]
+        if not bool(ma.any()) or not bool(mb.any()):
+            return None
+        t_xx = float(bxx[np.ix_(ca, ca)][ma].mean())
+        t_yy = float(byy[np.ix_(cb, cb)][mb].mean())
+        if paired_domains:
+            mab = ca[:, None] != cb[None, :]
+            if not bool(mab.any()):
+                return None
+            t_xy = float(bxy[np.ix_(ca, cb)][mab].mean())
+        else:
+            t_xy = float(bxy[np.ix_(ca, cb)].mean())
+        return float(t_xx + t_yy - 2.0 * t_xy)
+
+    full_a, full_b = np.arange(c1), np.arange(c2)
+    pt_val = _u_eval(full_a, full_b)
+    pt = float(pt_val) if pt_val is not None else float("nan")
+
+    # Exact Leave-One-Patient-Out (LOPO) Jackknife SE (zero Monte Carlo jitter)
+    if paired_domains and c1 == c2:
+        jack_vals = [v for drop in range(c1) if (v := _u_eval(np.delete(full_a, drop), np.delete(full_a, drop))) is not None]
+        c_eff = c1
+        se_jack = (
+            math.sqrt((c_eff - 1.0) / float(c_eff) * float(np.sum((np.asarray(jack_vals) - np.mean(jack_vals)) ** 2)))
+            if len(jack_vals) >= 2
+            else 0.0
+        )
+    else:
+        j1 = [v for d1 in range(c1) if (v := _u_eval(np.delete(full_a, d1), full_b)) is not None]
+        j2 = [v for d2 in range(c2) if (v := _u_eval(full_a, np.delete(full_b, d2))) is not None]
+        v1 = (c1 - 1.0) / float(c1) * float(np.sum((np.asarray(j1) - np.mean(j1)) ** 2)) if len(j1) >= 2 else 0.0
+        v2 = (c2 - 1.0) / float(c2) * float(np.sum((np.asarray(j2) - np.mean(j2)) ** 2)) if len(j2) >= 2 else 0.0
+        se_jack = math.sqrt(max(0.0, v1 + v2))
+        c_eff = min(c1, c2)
+
+    rng = np.random.default_rng(seed)
+    boots: List[float] = []
+    for _ in range(int(n_boot)):
+        if paired_domains and c1 == c2:
+            ca = rng.integers(0, c1, size=c1)
+            cb = ca
+        else:
+            ca = rng.integers(0, c1, size=c1)
+            cb = rng.integers(0, c2, size=c2)
+        v = _u_eval(ca, cb)
+        if v is not None:
+            boots.append(v)
+    arr = np.asarray(boots, dtype=np.float64) if boots else np.asarray([pt], dtype=np.float64)
+    se_boot = float(arr.std(ddof=1)) * math.sqrt(c_eff / float(max(1, c_eff - 1))) if len(arr) > 1 else 0.0
+    se_use = max(se_jack, se_boot)
+    t_crit = _student_t_crit_975(max(1, c_eff - 1))
+    lo_pct, hi_pct = np.percentile(arr, [2.5, 97.5])
+    return {
+        "kid": pt,
+        "se_jack": se_jack,
+        "se_boot": se_boot,
+        "ci_low": float(pt - t_crit * se_use),
+        "ci_high": float(pt + t_crit * se_use),
+        "ci_low_pct": float(lo_pct),
+        "ci_high_pct": float(hi_pct),
+        "c_eff": int(c_eff),
+        "df": int(max(1, c_eff - 1)),
+    }
+
+
+def paired_kid_delta_ci(
+    f_cand: torch.Tensor,
+    f_base: torch.Tensor,
+    f_real: torch.Tensor,
+    n_boot: int = 1000,
+    seed: int = DEFAULT_SEED,
+) -> Dict[str, float]:
+    """Paired bootstrap CI on ``Delta = KID(cand, real) - KID(base, real)`` using shared indices."""
+    fc = f_cand.double().cpu()
+    fb = f_base.double().cpu()
+    fr = f_real.double().cpu()
+    if fc.shape != fb.shape or fc.ndim != 2 or fr.ndim != 2 or fc.shape[1] != fr.shape[1]:
+        raise ValueError(f"Feature shape mismatch: cand={fc.shape}, base={fb.shape}, real={fr.shape}")
+    n_f, d = int(fc.shape[0]), int(fc.shape[1])
+    n_r = int(fr.shape[0])
+    if n_f < 2 or n_r < 2:
+        return {"delta": float("nan"), "ci_low": float("nan"), "ci_high": float("nan"), "significant_better": False}
+
+    kcc = (fc @ fc.T / float(d) + 1.0) ** 3
+    kbb = (fb @ fb.T / float(d) + 1.0) ** 3
+    kcr = (fc @ fr.T / float(d) + 1.0) ** 3
+    kbr = (fb @ fr.T / float(d) + 1.0) ** 3
+    # Note: K_rr cancels identically in KID(cand, real) - KID(base, real)!
+    point_delta = float(
+        ((kcc.sum() - kcc.diag().sum()) - (kbb.sum() - kbb.diag().sum())) / float(n_f * (n_f - 1))
+        - 2.0 * (kcr.mean() - kbr.mean())
+    )
+    rng = np.random.default_rng(seed)
+    deltas: List[float] = []
+    for _ in range(int(n_boot)):
+        idx_f = rng.integers(0, n_f, size=n_f)
+        idx_r = rng.integers(0, n_r, size=n_r)
+        mf = torch.from_numpy(idx_f[:, None] != idx_f[None, :])
+        if not bool(mf.any()):
+            continue
+        dc = kcc[idx_f][:, idx_f][mf].mean() - kbb[idx_f][:, idx_f][mf].mean()
+        dr = kcr[idx_f][:, idx_r].mean() - kbr[idx_f][:, idx_r].mean()
+        deltas.append(float(dc - 2.0 * dr))
+    arr = np.asarray(deltas, dtype=np.float64) if deltas else np.asarray([point_delta], dtype=np.float64)
+    lo, hi = np.percentile(arr, [2.5, 97.5])
+    return {
+        "delta": point_delta,
+        "std": float(arr.std(ddof=1)) if len(arr) > 1 else 0.0,
+        "ci_low": float(lo),
+        "ci_high": float(hi),
+        "significant_better": bool(hi < 0.0),
     }
 
 
@@ -1599,8 +1794,8 @@ class TournamentScorer:
         device: Optional[Union[str, torch.device]] = None,
         phikon_extractor: Optional[Any] = None,
         inception_extractor: Optional[Any] = None,
-        n_boot: int = 100,
-        sub_size: int = 200,
+        n_boot: int = 1000,
+        sub_size: Optional[int] = None,
         seed: int = DEFAULT_SEED,
         batch_size: int = 16,
         lap_var_ratio_range: Tuple[float, float] = DEFAULT_LAP_VAR_RATIO_RANGE,
@@ -1613,7 +1808,7 @@ class TournamentScorer:
             self.device = torch.device(device)
 
         self.n_boot = int(n_boot)
-        self.sub_size = int(sub_size)
+        self.sub_size: Optional[int] = None if (sub_size is None or int(sub_size) <= 0) else int(sub_size)
         self.seed = int(seed)
         self.batch_size = int(batch_size)
         self.lap_var_ratio_range = (float(lap_var_ratio_range[0]), float(lap_var_ratio_range[1]))
@@ -2089,8 +2284,8 @@ def build_argparser() -> argparse.ArgumentParser:
     p_score.add_argument("--local-run-root", default="", help="Optional local SSD root to check before Drive")
     p_score.add_argument("--eval-crop", type=int, default=None, help="Eval crop px (default: 384 for 4X, 256 for 10X)")
     p_score.add_argument("--eval-n", type=int, default=500)
-    p_score.add_argument("--n-boot", type=int, default=100)
-    p_score.add_argument("--sub-size", type=int, default=200)
+    p_score.add_argument("--n-boot", type=int, default=1000)
+    p_score.add_argument("--sub-size", type=int, default=0, help="Bootstrap sample size (0 = full min(n1, n2), recommended)")
     p_score.add_argument("--batch-size", type=int, default=16)
     p_score.add_argument("--seed", type=int, default=DEFAULT_SEED)
     p_score.add_argument("--device", default="auto")

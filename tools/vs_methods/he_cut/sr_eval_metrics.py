@@ -212,11 +212,14 @@ def compute_cross_frc(
     else:
         hf_halluc = 0.0
 
+    max_res_um = float(pixel_size_um) * float(L)
+    res_1_7_um = min(max_res_um, float(pixel_size_um) / max(f_1_7, 1e-4)) if f_1_7 > 0.0 else max_res_um
+    res_hb_um = min(max_res_um, float(pixel_size_um) / max(f_hb, 1e-4)) if f_hb > 0.0 else max_res_um
     return {
         "frc_f_1_7_cyc_px": round(f_1_7, 4),
-        "frc_res_1_7_um": round(float(pixel_size_um) / max(f_1_7, 1e-4), 3),
+        "frc_res_1_7_um": round(res_1_7_um, 3),
         "frc_f_half_bit_cyc_px": round(f_hb, 4),
-        "frc_res_half_bit_um": round(float(pixel_size_um) / max(f_hb, 1e-4), 3),
+        "frc_res_half_bit_um": round(res_hb_um, 3),
         "frc_sr_band_auc": round(sr_auc, 4),
         "frc_hf_halluc_excess": round(hf_halluc, 4),
     }

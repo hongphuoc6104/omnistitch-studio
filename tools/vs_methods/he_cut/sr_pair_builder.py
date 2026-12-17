@@ -82,6 +82,23 @@ class SRPairRegistrationResult:
     reason: str = "ok"
 
 
+def _tissue_masked_lap_var_u8(rgb_u8: np.ndarray) -> float:
+    """Native 1:1 sensor Laplacian variance strictly over tissue pixels (protects sharp border crops)."""
+    rgb_01 = rgb_u8.astype(np.float32) / 255.0
+    lum = 0.299 * rgb_01[..., 0] + 0.587 * rgb_01[..., 1] + 0.114 * rgb_01[..., 2]
+    chroma = rgb_01.max(axis=2) - rgb_01.min(axis=2)
+    k3 = np.ones((3, 3), np.uint8)
+    l_range3 = cv2.dilate(lum, k3) - cv2.erode(lum, k3)
+    bg = float(np.percentile(lum, 92))
+    is_tis = ((bg - lum) > 0.05) | (l_range3 > 0.05) | (chroma > 0.05)
+    tis_core = cv2.erode(is_tis.astype(np.uint8), k3, iterations=1) > 0
+    if int(tis_core.sum()) < 64:
+        return crop_laplacian_var(rgb_u8)
+    gray = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2GRAY)
+    lap = cv2.Laplacian(gray, cv2.CV_64F)
+    return float(lap[tis_core].var())
+
+
 def _to_gray_f32(rgb_01: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(
         0.299 * rgb_01[..., 0] + 0.587 * rgb_01[..., 1] + 0.114 * rgb_01[..., 2],
@@ -826,7 +843,7 @@ def extract_isotopic_sr_crops(
 
             c4_u8 = np.clip(crop4_01 * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
             c10_u8 = np.clip(crop10_01 * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
-            lap_v = crop_laplacian_var(c10_u8)
+            lap_v = _tissue_masked_lap_var_u8(c10_u8)
             out.append((c4_u8, c10_u8, float(local_ncc), float(lap_v)))
             chosen_centers.append((y10, x10))
             got += 1

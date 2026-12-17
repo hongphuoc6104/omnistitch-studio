@@ -214,9 +214,9 @@ class LIIFCoord25xHead(nn.Module):
             SimpleGate(),
             nn.Conv2d(in_ch, in_ch, kernel_size=1),
         )
-        # Input: [z_bi (C), gx (C), gy (C), periodic_cell_coords (10)] -> 3*C + 10
+        # Input: [z_bi (C), gx (C), gy (C), D4-symmetric periodic_cell_coords (12)] -> 3*C + 12
         self.mlp = nn.Sequential(
-            nn.Conv2d(in_ch * 3 + 10, hc * 2, kernel_size=1),
+            nn.Conv2d(in_ch * 3 + 12, hc * 2, kernel_size=1),
             SimpleGate(),
             nn.Conv2d(hc, hc, kernel_size=1),
             nn.LeakyReLU(0.2, inplace=True),
@@ -286,6 +286,8 @@ class LIIFCoord25xHead(nn.Module):
                 torch.sin(math.pi * dx),
                 torch.cos(math.pi * dx),
                 torch.sin(2.0 * math.pi * dy),
+                torch.cos(2.0 * math.pi * dy),
+                torch.sin(2.0 * math.pi * dx),
                 torch.cos(2.0 * math.pi * dx),
                 cell_y,
                 cell_x,

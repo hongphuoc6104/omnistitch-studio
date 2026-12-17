@@ -156,13 +156,28 @@ class SRPairedBankDataset(Dataset):
 class Real10xHEBankDataset(Dataset):
     """Unpaired native Real 10X H&E memmap sampler (reads ``{split}_he.npy`` from patch_bank)."""
 
-    def __init__(self, bank_dir: Union[str, Path], split: str = "train", target_hw: int = 400) -> None:
-        self.path = Path(bank_dir) / f"{split}_he.npy"
+    def __init__(
+        self,
+        bank_dir: Union[str, Path],
+        split: str = "train",
+        target_hw: int = 400,
+        he_native_only: bool = True,
+    ) -> None:
+        self.bank_dir = Path(bank_dir)
+        self.path = self.bank_dir / f"{split}_he.npy"
         if not self.path.is_file():
             raise FileNotFoundError(f"Real 10X H&E bank not found: {self.path}")
-        self.n = int(_npy_shape(self.path)[0])
-        if self.n <= 0:
+        n_total = int(_npy_shape(self.path)[0])
+        if n_total <= 0:
             raise ValueError(f"Real 10X H&E bank is empty: {self.path}")
+        self.indices: Optional[np.ndarray] = None
+        if he_native_only:
+            flag_path = self.bank_dir / f"{split}_he_is_native.npy"
+            if flag_path.is_file():
+                flags = np.load(str(flag_path)).astype(bool)
+                if flags.shape[0] == n_total and bool(flags.any()):
+                    self.indices = np.flatnonzero(flags)
+        self.n = int(len(self.indices)) if self.indices is not None else n_total
         self.target_hw = int(target_hw)
         self._arr: Optional[np.ndarray] = None
 
@@ -176,26 +191,38 @@ class Real10xHEBankDataset(Dataset):
     def __getitem__(self, idx: int) -> torch.Tensor:
         self._open()
         assert self._arr is not None
-        img = np.array(self._arr[int(idx) % self.n], dtype=np.uint8, copy=True)
+        raw_idx = int(self.indices[int(idx) % self.n]) if self.indices is not None else (int(idx) % self.n)
+        img = np.array(self._arr[raw_idx], dtype=np.uint8, copy=True)
+        t = torch.from_numpy(np.ascontiguousarray(img)).permute(2, 0, 1).float() / 127.5 - 1.0
+        s = self.target_hw
+        # Crop or randomly split-pad each spatial axis independently (fixes OPUS-HIGH-01:
+        # eliminates deterministic bottom/right mirror-edge shortcut & handles mixed (H, W) shapes).
+        h, w = int(t.shape[-2]), int(t.shape[-1])
+        if h > s:
+            y0 = random.randint(0, h - s)
+            t = t[:, y0 : y0 + s, :]
+        elif h < s:
+            pad_h = s - h
+            pt = random.randint(0, pad_h)
+            pb = pad_h - pt
+            mode_h = "reflect" if max(pt, pb) < h else "replicate"
+            t = F.pad(t.unsqueeze(0), (0, 0, pt, pb), mode=mode_h).squeeze(0)
+        if w > s:
+            x0 = random.randint(0, w - s)
+            t = t[:, :, x0 : x0 + s]
+        elif w < s:
+            pad_w = s - w
+            pl = random.randint(0, pad_w)
+            pr = pad_w - pl
+            mode_w = "reflect" if max(pl, pr) < w else "replicate"
+            t = F.pad(t.unsqueeze(0), (pl, pr, 0, 0), mode=mode_w).squeeze(0)
+        # Apply D4 rotation/flip AFTER crop/pad so pad boundaries are uniformly distributed across all 4 sides
         k = random.randrange(4)
         if k:
-            img = np.rot90(img, k)
+            t = torch.rot90(t, k, dims=(1, 2))
         if random.random() < 0.5:
-            img = np.ascontiguousarray(img[:, ::-1])
-        t = torch.from_numpy(np.ascontiguousarray(img)).permute(2, 0, 1).float() / 127.5 - 1.0
-        h, w = int(t.shape[-2]), int(t.shape[-1])
-        s = self.target_hw
-        if h > s and w > s:
-            y0 = random.randint(0, h - s)
-            x0 = random.randint(0, w - s)
-            t = t[:, y0 : y0 + s, x0 : x0 + s]
-        elif h < s or w < s:
-            pad_h = max(0, s - h)
-            pad_w = max(0, s - w)
-            mode = "reflect" if (pad_h < h and pad_w < w) else "replicate"
-            t = F.pad(t.unsqueeze(0), (0, pad_w, 0, pad_h), mode=mode).squeeze(0)
-            t = t[:, :s, :s]
-        return t
+            t = torch.flip(t, dims=(2,))
+        return t.contiguous()
 
 
 # ----------------------------------------------------------------------------- SR losses
@@ -323,6 +350,8 @@ def kaiko_patch_token_cobi_loss(
         if m_tissue is not None
         else torch.ones_like(pred_m11[:, :1, y0 : y0 + s, x0 : x0 + s])
     )
+    if m_tissue is not None and float(mc.mean().item()) < 0.02:
+        return torch.zeros((), device=pred_m11.device, dtype=torch.float32)
     terms: List[torch.Tensor] = []
     for fp, ft in zip(fp_all[-2:], ft_all[-2:]):
         fp_n = F.normalize(fp.float(), dim=1)
@@ -595,7 +624,9 @@ class SRAdaptiveGradCalibrator:
         fft_ramp_end: int = 400,
         update_every: int = 25,
         ema_decay: float = 0.95,
+        damping: float = 0.50,
         budget: Optional[Dict[str, float]] = None,
+        base_lambdas: Optional[Dict[str, float]] = None,
     ) -> None:
         self.anchor_key = anchor_key
         self.anchor_lambda = float(anchor_lambda)
@@ -605,9 +636,11 @@ class SRAdaptiveGradCalibrator:
         self.fft_ramp_end = int(fft_ramp_end)
         self.update_every = max(1, int(update_every))
         self.ema_decay = float(ema_decay)
+        self.damping = float(max(0.0, min(1.0, damping)))
         self.budget = dict(budget or self.DEFAULT_BUDGET)
         self.ema_norms: Dict[str, float] = {}
-        self.eff_lambdas: Dict[str, float] = {
+        self.ema_log_ratios: Dict[str, float] = {}
+        defaults: Dict[str, float] = {
             "l1": self.anchor_lambda,
             "opt4x": 1.20,
             "glass": 0.60,
@@ -617,6 +650,15 @@ class SRAdaptiveGradCalibrator:
             "adv": 0.50,
             "grad": 0.25,
         }
+        if base_lambdas:
+            for k, v in base_lambdas.items():
+                if k == self.anchor_key:
+                    defaults[k] = self.anchor_lambda
+                elif float(v) > 0.0:
+                    lo, hi = self.DEFAULT_CLAMPS.get(k, (0.01, 5.0))
+                    defaults[k] = float(min(hi, max(lo, float(v))))
+        self.base_lambdas: Dict[str, float] = dict(defaults)
+        self.eff_lambdas: Dict[str, float] = dict(defaults)
 
     def should_train_d(self, it: int) -> bool:
         return int(it) >= self.d_prewarm_start
@@ -639,41 +681,62 @@ class SRAdaptiveGradCalibrator:
         self,
         it: int,
         losses: Dict[str, torch.Tensor],
-        last_layer_param: torch.nn.Parameter,
+        ref_tensor: torch.Tensor,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
-        """Update EMA last-layer gradient norms every ``update_every`` steps & return total loss."""
-        do_measure = (int(it) % self.update_every == 0) and last_layer_param.requires_grad
+        """Update same-step EMA log-ratio gradient norms & return combined FP32 loss.
+
+        Measuring ``log(g_k(t) / g_anc(t))`` on the exact same step ``t`` (ideally w.r.t.
+        ``pred_10x``) cancels any shared feature-norm drift ``||h(t)||`` identically (zero
+        EMA-lag on delayed losses like ``adv``), while geometric damping (``damping=0.5``)
+        and symmetric CLI-anchored clamps prevent long-horizon ceiling pinning.
+        """
+        do_measure = (int(it) % self.update_every == 0) and bool(ref_tensor.requires_grad)
         if do_measure:
+            step_norms: Dict[str, float] = {}
             for k, lv in losses.items():
                 if not lv.requires_grad or float(lv.detach().item()) <= 1e-12:
                     continue
                 if self.schedule_mult(k, it) <= 0.0:
                     continue
-                g = torch.autograd.grad(lv.float(), last_layer_param, retain_graph=True, allow_unused=True)[0]
+                g = torch.autograd.grad(lv.float(), ref_tensor, retain_graph=True, allow_unused=True)[0]
                 if g is None:
                     continue
                 gn = float(g.detach().float().norm().item())
                 if math.isfinite(gn) and gn > 1e-12:
+                    step_norms[k] = gn
                     if k not in self.ema_norms:
                         self.ema_norms[k] = gn
                     else:
                         self.ema_norms[k] = self.ema_decay * self.ema_norms[k] + (1.0 - self.ema_decay) * gn
 
-            g_anc = self.ema_norms.get(self.anchor_key, 0.0)
-            p_anc = self.budget.get(self.anchor_key, 0.24)
-            if g_anc > 1e-12:
-                target_total_g = self.anchor_lambda * g_anc / max(1e-6, p_anc)
+            g_anc_now = step_norms.get(self.anchor_key, 0.0)
+            p_anc = max(1e-6, self.budget.get(self.anchor_key, 0.24))
+            if g_anc_now > 1e-12:
                 for k, p_k in self.budget.items():
                     if k == self.anchor_key:
                         self.eff_lambdas[k] = self.anchor_lambda
                         continue
-                    gk = self.ema_norms.get(k, 0.0)
-                    if gk > 1e-12:
-                        raw_lam = (p_k * target_total_g) / gk
-                        lo, hi = self.DEFAULT_CLAMPS.get(k, (0.01, 5.0))
-                        self.eff_lambdas[k] = float(min(hi, max(lo, raw_lam)))
+                    gk_now = step_norms.get(k, 0.0)
+                    if gk_now > 1e-12:
+                        log_r = math.log(gk_now / g_anc_now)
+                        if k not in self.ema_log_ratios:
+                            self.ema_log_ratios[k] = log_r
+                        else:
+                            self.ema_log_ratios[k] = (
+                                self.ema_decay * self.ema_log_ratios[k] + (1.0 - self.ema_decay) * log_r
+                            )
+                    if k in self.ema_log_ratios:
+                        ideal_lam = (p_k / p_anc) * self.anchor_lambda * math.exp(-self.ema_log_ratios[k])
+                        base_k = max(1e-6, self.base_lambdas.get(k, ideal_lam))
+                        damped_lam = (base_k ** (1.0 - self.damping)) * (max(1e-6, ideal_lam) ** self.damping)
+                        lo_abs, hi_abs = self.DEFAULT_CLAMPS.get(k, (0.01, 5.0))
+                        lo = max(lo_abs, 0.25 * base_k)
+                        hi = min(hi_abs, 2.50 * base_k)
+                        if lo > hi:
+                            lo, hi = lo_abs, hi_abs
+                        self.eff_lambdas[k] = float(min(hi, max(lo, damped_lam)))
 
-        total = torch.zeros((), device=last_layer_param.device, dtype=torch.float32)
+        total = torch.zeros((), device=ref_tensor.device, dtype=torch.float32)
         lam_logs: Dict[str, float] = {}
         for k, lv in losses.items():
             w = self.eff_lambdas.get(k, 0.0) * self.schedule_mult(k, it)
@@ -683,11 +746,19 @@ class SRAdaptiveGradCalibrator:
         return total, lam_logs
 
     def state_dict(self) -> Dict[str, Any]:
-        return {"ema_norms": dict(self.ema_norms), "eff_lambdas": dict(self.eff_lambdas)}
+        return {
+            "ema_norms": dict(self.ema_norms),
+            "ema_log_ratios": dict(self.ema_log_ratios),
+            "eff_lambdas": dict(self.eff_lambdas),
+            "base_lambdas": dict(self.base_lambdas),
+        }
 
     def load_state_dict(self, st: Dict[str, Any]) -> None:
         self.ema_norms = {str(k): float(v) for k, v in dict(st.get("ema_norms", {})).items()}
+        self.ema_log_ratios = {str(k): float(v) for k, v in dict(st.get("ema_log_ratios", {})).items()}
         self.eff_lambdas.update({str(k): float(v) for k, v in dict(st.get("eff_lambdas", {})).items()})
+        if "base_lambdas" in st:
+            self.base_lambdas.update({str(k): float(v) for k, v in dict(st.get("base_lambdas", {})).items()})
 
 
 # ----------------------------------------------------------------------------- trainer
@@ -760,6 +831,18 @@ class SRTrainer:
             adv_ramp_end=int(getattr(a, "adv_ramp_end", 1000)),
             fft_ramp_end=int(getattr(a, "fft_ramp_end", 400)),
             update_every=int(getattr(a, "grad_cal_every", 25)),
+            base_lambdas={
+                "l1": float(a.lambda_l1),
+                "opt4x": float(a.lambda_opt),
+                "glass": float(a.lambda_glass),
+                "dists": min(0.08, float(a.lambda_dists)) if float(a.lambda_dists) > 0.0 else 0.0,
+                "fft": float(getattr(a, "lambda_fft", 0.35)),
+                "kaiko_feat": min(0.12, float(getattr(a, "lambda_kaiko_feat", 0.25)))
+                if float(getattr(a, "lambda_kaiko_feat", 0.25)) > 0.0
+                else 0.0,
+                "adv": float(a.lambda_adv),
+                "grad": float(a.lambda_grad),
+            },
         )
 
         self.amp = self.dev.type == "cuda" and bool(a.amp)
@@ -787,7 +870,10 @@ class SRTrainer:
 
     def _apply_lrs(self, lr: float) -> None:
         a = self.a
-        trunk_frozen = self.it < int(a.freeze_trunk_iters)
+        sr_arch = str(getattr(a, "sr_arch", "resnet_ps") or "resnet_ps").strip().lower()
+        # Only resnet_ps warm-starts its trunk from a 4X champion; convnext_liif_25x & rrdb_25x
+        # initialize their trunks from scratch and must train from iter 0 (CRIT-W2-01).
+        trunk_frozen = (sr_arch == "resnet_ps") and (self.it < int(a.freeze_trunk_iters))
         self.G.set_trunk_frozen(trunk_frozen)
         for pg in self.opt_g.param_groups:
             if pg.get("group_name") == "sr_trunk":
@@ -809,9 +895,10 @@ class SRTrainer:
         return trainable[-1]
 
     def _checkpoint_payload(self) -> Dict[str, Any]:
-        return {
+        payload: Dict[str, Any] = {
             "it": self.it,
             "best_val_l1": self.best_val_l1,
+            "warm_started": bool(self._warm_started),
             "G": self.G.state_dict(),
             "G_ema": self.G_ema.state_dict(),
             "D": self.D.state_dict(),
@@ -821,8 +908,17 @@ class SRTrainer:
             "grad_cal": self.grad_cal.state_dict(),
             "scaler_g": self.scaler_g.state_dict(),
             "scaler_d": self.scaler_d.state_dict(),
+            "rng_python": random.getstate(),
+            "rng_numpy": np.random.get_state(),
+            "rng_torch": torch.get_rng_state(),
             "args": vars(self.a),
         }
+        if self.dev.type == "cuda":
+            try:
+                payload["rng_cuda"] = torch.cuda.get_rng_state_all()
+            except Exception:
+                pass
+        return payload
 
     def save(self, tag: Optional[str] = None) -> None:
         payload = self._checkpoint_payload()
@@ -862,8 +958,23 @@ class SRTrainer:
         cands = [p for p in cands if p.is_file()]
         if not cands:
             return False
-        newest = max(cands, key=lambda p: p.stat().st_mtime)
-        ck = torch.load(str(newest), map_location=self.dev, weights_only=False)
+        best_path: Optional[Path] = None
+        best_ck: Optional[Dict[str, Any]] = None
+        best_it = -1
+        for p in cands:
+            try:
+                loaded = torch.load(str(p), map_location=self.dev, weights_only=False)
+                it_val = int(loaded.get("it", -1))
+                if it_val > best_it:
+                    best_it = it_val
+                    best_path = p
+                    best_ck = loaded
+            except Exception as exc:
+                print(f"[sr_resume] skipping unreadable checkpoint {p}: {exc}", flush=True)
+        if best_ck is None or best_path is None:
+            return False
+        newest = best_path
+        ck = best_ck
         frozen_prefix = "frozen_4x_base."
         if (
             hasattr(self.G, "attach_frozen_4x_base")
@@ -883,6 +994,7 @@ class SRTrainer:
                 lr=float(self.a.lr),
                 betas=(0.5, 0.999),
             )
+            self._warm_started = True
         self.G.load_state_dict(ck["G"])
         self.G_ema.load_state_dict(ck["G_ema"])
         self.D.load_state_dict(ck["D"])
@@ -902,9 +1014,22 @@ class SRTrainer:
                 self.scaler_d.load_state_dict(ck["scaler_d"])
             except Exception:
                 pass
+        if "warm_started" in ck:
+            self._warm_started = bool(ck["warm_started"])
+        try:
+            if "rng_python" in ck:
+                random.setstate(ck["rng_python"])
+            if "rng_numpy" in ck:
+                np.random.set_state(ck["rng_numpy"])
+            if "rng_torch" in ck:
+                torch.set_rng_state(ck["rng_torch"].cpu())
+            if self.dev.type == "cuda" and "rng_cuda" in ck:
+                torch.cuda.set_rng_state_all([t.cpu() for t in ck["rng_cuda"]])
+        except Exception:
+            pass
         self.it = int(ck["it"])
         self.best_val_l1 = float(ck.get("best_val_l1", float("inf")))
-        print(f"[sr_resume] from {newest} at iter {self.it} (best_val_l1={self.best_val_l1:.4f})", flush=True)
+        print(f"[sr_resume] from {newest} at iter {self.it} (best_val_l1={self.best_val_l1:.4f}, warm_started={self._warm_started})", flush=True)
         return True
 
     def step(
@@ -1030,7 +1155,7 @@ class SRTrainer:
             if float(a.lambda_grad) > 0.0:
                 active_losses["grad"] = l_grad
             loss_g, lam_logs = self.grad_cal.update_and_combine(
-                self.it, active_losses, self._get_last_layer_param()
+                self.it, active_losses, pred_10x
             )
         else:
             loss_g = (
