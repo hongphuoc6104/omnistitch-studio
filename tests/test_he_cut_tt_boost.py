@@ -661,6 +661,17 @@ class TestOpticalTTBoost(unittest.TestCase):
         self.assertFalse(rect_info["is_eyepiece_circle"])
         self.assertEqual(int(rect_mask.sum()), 0)
 
+        # BUG-BLIND-02 regression: dense biopsy (lum ~ 0.20) filling center 30..70% with elevated ISP pedestal 0.065
+        dense_eye = img_01.copy()
+        center_tis = dist < 82.0
+        dense_eye[center_tis] = np.clip(
+            0.20 + 0.03 * np.sin(xx * 0.5) * np.cos(yy * 0.5), 0.14, 0.28
+        ).astype(np.float32)[..., None].repeat(3, axis=2)[center_tis]
+        d_mask, d_info = detect_eyepiece_field_stop_mask(dense_eye, obj_mag=10.0, eyepiece_fn_mm=20.0)
+        self.assertTrue(d_info["is_eyepiece_circle"])
+        self.assertGreaterEqual(float(d_info["circle_iou"]), 0.85)
+        self.assertTrue(bool(d_mask[dist >= r_t + 4.0].all()))
+
         # E2E boosted_infer_fov: generator tries to stain EVERY pixel vivid purple -> border stays unstained!
         class _AllPurpleStainer(nn.Module):
             def __init__(self) -> None:
@@ -725,6 +736,21 @@ class TestOpticalTTBoost(unittest.TestCase):
         self.assertGreater(dct_stats["dct_blockiness_ratio"], 2.0)
         self.assertGreater(dct_stats["lap_inflation_ratio"], 10.0)
         self.assertLess(dct_stats["dct_clean_lap_var_1to1"], dct_stats["raw_lap_var_1to1"] * 0.15)
+
+        # BUG-BLIND-01 regression: non-mod-8 shifted crops (e.g. 4px shift of 384x384 center crop of 1080p)
+        for shift in (1, 3, 4, 6):
+            shifted_crop = jpg_rgb[shift : h - (8 - shift), shift : w - (8 - shift)]
+            sh_stats = compute_dct_clean_laplacian_1to1(shifted_crop)
+            self.assertTrue(sh_stats["dct_compression_artifact_detected"])
+            self.assertGreater(sh_stats["dct_blockiness_ratio"], 2.0)
+            self.assertEqual(sh_stats["dct_grid_phase_yx"], [(7 - shift) % 8, (7 - shift) % 8])
+            self.assertLess(sh_stats["dct_clean_lap_var_1to1"], sh_stats["raw_lap_var_1to1"] * 0.15)
+        # Verify compute_optical_trust_map also suppresses 8x8 seams cleanly on a 4px-shifted crop
+        shifted4 = jpg_rgb[4 : h - 4, 4 : w - 4]
+        he_sh4 = np.full(shifted4.shape, [190, 130, 170], dtype=np.uint8)
+        _, sum_sh4 = compute_optical_trust_map(shifted4, he_sh4, mag="10X")
+        self.assertTrue(sum_sh4["focus_quality"]["dct_compression_artifact_detected"])
+        self.assertLess(sum_sh4["focus_quality"]["score"], 0.30)
 
         # Negative control: genuinely sharp uncompressed tissue has blockiness ~ 1.0 & high dct_clean_lap_var
         rng = np.random.default_rng(707)

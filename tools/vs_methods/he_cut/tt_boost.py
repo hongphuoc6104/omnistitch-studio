@@ -251,8 +251,13 @@ def detect_eyepiece_field_stop_mask(
 
     cy0, cy1 = int(hs * 0.30), max(int(hs * 0.30) + 1, int(hs * 0.70))
     cx0, cx1 = int(ws * 0.30), max(int(ws * 0.30) + 1, int(ws * 0.70))
-    center_med = float(np.median(lum[cy0:cy1, cx0:cx1]))
-    dark_thr = min(float(pedestal_max_luma), max(0.035, center_med * 0.28))
+    # BUG-BLIND-02: anchor pedestal threshold on brightfield illumination (p85 center / p90 full)
+    # rather than center median, so dense dark biopsy tissue filling the center FOV never suppresses detection.
+    bright_anchor = max(
+        float(np.percentile(lum[cy0:cy1, cx0:cx1], 85.0)),
+        float(np.percentile(lum, 90.0)),
+    )
+    dark_thr = min(float(pedestal_max_luma), max(0.035, bright_anchor * 0.28))
     empty_info["pedestal_dark_thresh"] = round(dark_thr, 4)
 
     cand = ((lum <= dark_thr) & (std5 <= 0.025)).astype(np.uint8)
@@ -402,6 +407,7 @@ def compute_dct_clean_laplacian_1to1(
             "raw_lap_var_1to1": 0.0,
             "dct_blockiness_ratio": 1.0,
             "dct_compression_artifact_detected": False,
+            "dct_grid_phase_yx": [7, 7],
             "lap_inflation_ratio": 1.0,
             "interior_pixel_count": 0,
             "seam_mean_step": 0.0,
@@ -417,25 +423,50 @@ def compute_dct_clean_laplacian_1to1(
     lap = cv2.Laplacian(gray, cv2.CV_64F)
     raw_lap_var = float(np.var(lap[valid])) if int(valid.sum()) >= 16 else 0.0
 
-    y_mod = np.arange(h) % 8
-    x_mod = np.arange(w) % 8
-    interior_8x8 = ((y_mod >= 2) & (y_mod <= 5))[:, None] & ((x_mod >= 2) & (x_mod <= 5))[None, :]
-    interior_valid = valid & interior_8x8
-    n_int = int(interior_valid.sum())
-    dct_clean_lap_var = float(np.var(lap[interior_valid])) if n_int >= 16 else raw_lap_var
-
-    # 8x8 seam vs interior first-order luminance step ratio (B_8x8)
+    # BUG-BLIND-01: auto-detect 8x8 DCT grid phase per axis (crop/ROI phase-invariant,
+    # e.g. 384x384 center crops of 1080p where (1080-384)//2 = 348 -> 348 % 8 == 4).
     dx = np.abs(gray[:, 1:] - gray[:, :-1])
     vx = valid[:, 1:] & valid[:, :-1]
     cx_mod = np.arange(w - 1) % 8
-    sx_mask = vx & (cx_mod == 7)[None, :]
-    ix_mask = vx & ((cx_mod >= 1) & (cx_mod <= 5))[None, :]
+    px = 7
+    best_sx = -1.0
+    for p in range(8):
+        mp = vx & (cx_mod == p)[None, :]
+        if int(mp.sum()) >= 16:
+            mv = float(dx[mp].mean())
+            if mv > best_sx:
+                best_sx = mv
+                px = p
 
     dy = np.abs(gray[1:, :] - gray[:-1, :])
     vy = valid[1:, :] & valid[:-1, :]
     ry_mod = np.arange(h - 1) % 8
-    sy_mask = vy & (ry_mod == 7)[:, None]
-    iy_mask = vy & ((ry_mod >= 1) & (ry_mod <= 5))[:, None]
+    py = 7
+    best_sy = -1.0
+    for p in range(8):
+        mp = vy & (ry_mod == p)[:, None]
+        if int(mp.sum()) >= 16:
+            mv = float(dy[mp].mean())
+            if mv > best_sy:
+                best_sy = mv
+                py = p
+
+    # Interior 8x8 block pixels strictly >= 2 px away from detected seams at px (between px and px+1) and py
+    y_rel = (np.arange(h) - (py + 1)) % 8
+    x_rel = (np.arange(w) - (px + 1)) % 8
+    interior_8x8 = ((y_rel >= 2) & (y_rel <= 5))[:, None] & ((x_rel >= 2) & (x_rel <= 5))[None, :]
+    interior_valid = valid & interior_8x8
+    n_int = int(interior_valid.sum())
+    dct_clean_lap_var = float(np.var(lap[interior_valid])) if n_int >= 16 else raw_lap_var
+
+    # 8x8 seam vs interior first-order luminance step ratio (B_8x8) aligned to (py, px)
+    cx_rel = (cx_mod - px) % 8
+    sx_mask = vx & (cx_rel == 0)[None, :]
+    ix_mask = vx & ((cx_rel >= 2) & (cx_rel <= 6))[None, :]
+
+    ry_rel = (ry_mod - py) % 8
+    sy_mask = vy & (ry_rel == 0)[:, None]
+    iy_mask = vy & ((ry_rel >= 2) & (ry_rel <= 6))[:, None]
 
     seam_sum = float(dx[sx_mask].sum()) + float(dy[sy_mask].sum())
     seam_cnt = int(sx_mask.sum()) + int(sy_mask.sum())
@@ -457,6 +488,7 @@ def compute_dct_clean_laplacian_1to1(
         "raw_lap_var_1to1": round(raw_lap_var, 4),
         "dct_blockiness_ratio": round(blockiness_ratio, 4),
         "dct_compression_artifact_detected": is_blocked,
+        "dct_grid_phase_yx": [int(py), int(px)],
         "lap_inflation_ratio": round(lap_inflation, 4),
         "interior_pixel_count": n_int,
         "seam_mean_step": round(mean_seam, 4),
@@ -1303,10 +1335,11 @@ def compute_optical_trust_bundle(
     lap_1to1 = cv2.Laplacian(tho_gray_f64, cv2.CV_64F)
     lap_sq = (lap_1to1 * lap_1to1).astype(np.float32)
     if dct_focus["dct_compression_artifact_detected"] and h_in >= 8 and w_in >= 8:
-        # Suppress 8x8 DCT boundary steps in spatial focus map via interior-only normalized blur
-        y_m = np.arange(h_in) % 8
-        x_m = np.arange(w_in) % 8
-        int_w = (((y_m >= 2) & (y_m <= 5))[:, None] & ((x_m >= 2) & (x_m <= 5))[None, :]).astype(np.float32)
+        # Suppress 8x8 DCT boundary steps in spatial focus map via phase-aligned interior-only blur
+        py_dct, px_dct = dct_focus.get("dct_grid_phase_yx", [7, 7])
+        y_rel = (np.arange(h_in) - (int(py_dct) + 1)) % 8
+        x_rel = (np.arange(w_in) - (int(px_dct) + 1)) % 8
+        int_w = (((y_rel >= 2) & (y_rel <= 5))[:, None] & ((x_rel >= 2) & (x_rel <= 5))[None, :]).astype(np.float32)
         num_lv = cv2.GaussianBlur(lap_sq * int_w, (0, 0), sigmaX=12.0, borderType=cv2.BORDER_REPLICATE)
         den_lv = np.maximum(
             cv2.GaussianBlur(int_w, (0, 0), sigmaX=12.0, borderType=cv2.BORDER_REPLICATE), 1e-4
