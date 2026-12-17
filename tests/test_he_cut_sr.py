@@ -1437,6 +1437,49 @@ class TestNeonXHighCriticalPatches(unittest.TestCase):
         self.assertEqual(float(m_valid[0, 0, 80, 78].item()), 0.0)
         self.assertEqual(float(m_valid[0, 0, 80, 10].item()), 1.0)
 
+    def test_guard_v21_margin_dehaze_cleans_lavender_haze_preserves_mucin_pool(self) -> None:
+        # Reproduce HC-03 (#474 PAT_11/23/28/40): wide faint dusty/saline margin (>400 px^2, dL=0.03)
+        # far from tissue gets painted faint lavender by CNN, while near-margin extracellular mucin
+        # pool + tissue-connected MUC2 fibrillar strand MUST remain 100% untouched.
+        h, w = 320, 320
+        rng = np.random.default_rng(474)
+        rgb_in = np.clip(182 + rng.integers(-1, 2, size=(h, w, 3)), 0, 255).astype(np.uint8)
+        rgb_out = np.full((h, w, 3), 182, dtype=np.uint8)
+
+        # Core solid tissue mass in bottom-right [180:300, 180:300]
+        rgb_in[180:300, 180:300] = rng.integers(90, 155, size=(120, 120, 3), dtype=np.uint8)
+        rgb_out[180:300, 180:300] = np.array([186, 94, 168], dtype=np.uint8)
+
+        # (1) Far exterior faint dusty/saline film (>2000 px^2, dL ~ 0.03 < 0.055, d_geo > 90 px >> 28 px)
+        rgb_in[30:85, 30:85] = 174  # subtle film on THÔ
+        rgb_out[30:85, 30:85] = np.array([188, 152, 198], dtype=np.uint8)  # hallucinated lavender haze (chroma=46/255)
+
+        # (2) Near-margin extracellular mucin pool at d_geo ~ 8 px (< 28 px) + MUC2 strand connected to tissue
+        rgb_in[168:180, 200:250] = 174  # subtle mucin pool adjacent to tissue edge
+        rgb_out[168:180, 200:250] = np.array([194, 162, 196], dtype=np.uint8)
+        # Tissue-connected MUC2 fibrillar mucin strand extending 55 px upward from tissue edge
+        cv2.line(rgb_in, (270, 182), (270, 125), (140, 140, 140), thickness=2)
+        cv2.line(rgb_out, (270, 182), (270, 125), (178, 130, 188), thickness=2)
+
+        cleaned = apply_isolated_micro_dust_lock(
+            rgb_in, rgb_out, max_dust_area=400, min_glass_surround=0.85, feather_px=2, enable_margin_dehaze=True
+        )
+        # (1) Far lavender haze MUST be neutralized (chroma < 8/255) while preserving luminance
+        haze_patch = cleaned[40:75, 40:75].astype(np.float32)
+        haze_chroma = float((haze_patch.max(axis=2) - haze_patch.min(axis=2)).mean())
+        self.assertLess(haze_chroma, 8.0)
+        l_before = float((0.299 * 188 + 0.587 * 152 + 0.114 * 198))
+        l_after = float((0.299 * haze_patch[..., 0] + 0.587 * haze_patch[..., 1] + 0.114 * haze_patch[..., 2]).mean())
+        self.assertLess(abs(l_after - l_before), 3.0)
+
+        # (2) Near-margin mucin pool & tissue-connected MUC2 strand & core tissue MUST be 100% preserved
+        mucin_diff = float(np.abs(cleaned[170:179, 205:245].astype(np.float32) - rgb_out[170:179, 205:245].astype(np.float32)).max())
+        strand_diff = float(np.abs(cleaned[130:175, 269:272].astype(np.float32) - rgb_out[130:175, 269:272].astype(np.float32)).max())
+        tissue_diff = float(np.abs(cleaned[188:292, 188:292].astype(np.float32) - rgb_out[188:292, 188:292].astype(np.float32)).max())
+        self.assertEqual(mucin_diff, 0.0)
+        self.assertEqual(strand_diff, 0.0)
+        self.assertEqual(tissue_diff, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

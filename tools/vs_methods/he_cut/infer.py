@@ -161,6 +161,73 @@ def _estimate_local_glass_luma(rgb_01: np.ndarray, ds: int = 8) -> np.ndarray:
     return cv2.resize(bg_sm, (w, h), interpolation=cv2.INTER_LINEAR)
 
 
+def _compute_margin_haze_alpha(
+    lum: np.ndarray,
+    chroma: np.ndarray,
+    lum_bg: np.ndarray,
+    fg_exact: np.ndarray,
+    labels: np.ndarray,
+    stats: np.ndarray,
+    num_labels: int,
+    max_dust_area: int,
+    margin_px: Optional[float] = None,
+) -> np.ndarray:
+    """Guard v2.1 Branch (D): Mucin-safe geodesic exterior margin de-haze alpha in ``[0, 1]``.
+
+    Targets faint lavender/pink CNN margin haze over dusty/saline glass (``dL < 0.055``,
+    ``chroma_THO < 0.035``, local Sobel P90 ``< 0.045``) strictly beyond ``R_margin``
+    (``28 px`` at 4X, ``64 px`` at 10X) from solid tissue AND any tissue-connected MUC2
+    fibrillar mucin strand network (0.00% deletion on real extracellular mucin pools).
+    """
+    h_in, w_in = int(lum.shape[0]), int(lum.shape[1])
+    r_margin = float(margin_px) if margin_px is not None else (64.0 if int(max_dust_area) >= 700 else 28.0)
+    min_core_area = max(int(max_dust_area), 400)
+
+    core_tissue = np.zeros((h_in, w_in), dtype=np.uint8)
+    for cid in range(1, num_labels):
+        if int(stats[cid, cv2.CC_STAT_AREA]) > min_core_area:
+            core_tissue[labels == cid] = 1
+
+    # Local 9x9 ~P90 Sobel gradient density (detects fine MUC2 mucin fibrils & cell membranes)
+    gx = cv2.Sobel(lum, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(lum, cv2.CV_32F, 0, 1, ksize=3)
+    grad = cv2.magnitude(gx, gy) * 0.25
+    grad_hi = cv2.dilate(
+        cv2.GaussianBlur(grad, (3, 3), 0.7, borderType=cv2.BORDER_REPLICATE),
+        np.ones((9, 9), np.uint8),
+    )
+
+    delta_l = lum_bg - lum
+    has_structure = (grad_hi >= 0.045) | (delta_l >= 0.055) | (chroma >= 0.035)
+
+    # Protect core tissue PLUS any fibrillar mucin/structure network connected to core tissue
+    protected = core_tissue.copy()
+    if bool(core_tissue.any()):
+        union_struct = ((core_tissue > 0) | has_structure).astype(np.uint8)
+        n_u, lbl_u = cv2.connectedComponents(union_struct, connectivity=8)
+        if n_u > 1:
+            touch_ids = np.unique(lbl_u[core_tissue > 0])
+            touch_ids = touch_ids[touch_ids > 0]
+            if touch_ids.size > 0:
+                protected = np.isin(lbl_u, touch_ids).astype(np.uint8)
+        d_tis = cv2.distanceTransform((protected == 0).astype(np.uint8), cv2.DIST_L2, 3)
+    else:
+        d_tis = np.full((h_in, w_in), r_margin + 30.0, dtype=np.float32)
+
+    dead_zone = (delta_l < 0.055) & (chroma < 0.035) & (grad_hi < 0.045) & (protected == 0)
+    if not bool(dead_zone.any()):
+        return np.zeros((h_in, w_in), dtype=np.float32)
+
+    z = np.clip((d_tis - r_margin) / 6.0, -20.0, 20.0)
+    dist_sig = (1.0 / (1.0 + np.exp(-z))).astype(np.float32)
+    far_enough = d_tis > (r_margin - 12.0)
+    alpha_haze = np.where(dead_zone & far_enough, dist_sig, 0.0).astype(np.float32)
+    if float(alpha_haze.max()) > 1e-6:
+        alpha_haze = cv2.GaussianBlur(alpha_haze, (5, 5), 1.0, borderType=cv2.BORDER_REPLICATE)
+        alpha_haze = np.where(dead_zone & far_enough, alpha_haze, 0.0).astype(np.float32)
+    return np.clip(alpha_haze, 0.0, 1.0)
+
+
 def _compute_isolated_dust_alpha(
     in_01: np.ndarray,
     max_dust_area: int,
@@ -173,7 +240,9 @@ def _compute_isolated_dust_alpha(
     enable_bubble: bool = True,
     max_bubble_area: int = 30000,
     min_bubble_hole_frac: float = 0.22,
-) -> np.ndarray:
+    return_haze: bool = False,
+    margin_dehaze_px: Optional[float] = None,
+) -> Union[np.ndarray, Tuple[np.ndarray, np.ndarray]]:
     """Dual-Scale 3x3 Exact-FG + Outer Macro-Glass Veto artifact detector (Guard v2).
 
     Avoids the ``31x31`` ``local_std31`` halo-bloat bug (which inflated an 81 px^2 dust speck
@@ -204,8 +273,24 @@ def _compute_isolated_dust_alpha(
     glass_exact = ~fg_exact
 
     num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(fg_exact.astype(np.uint8), connectivity=8)
+    alpha_haze = (
+        _compute_margin_haze_alpha(
+            lum=lum,
+            chroma=chroma,
+            lum_bg=lum_bg,
+            fg_exact=fg_exact,
+            labels=labels,
+            stats=stats,
+            num_labels=num_labels,
+            max_dust_area=int(max_dust_area),
+            margin_px=margin_dehaze_px,
+        )
+        if return_haze
+        else np.zeros((h_in, w_in), dtype=np.float32)
+    )
     if num_labels <= 1:
-        return np.zeros((h_in, w_in), dtype=np.float32)
+        z_empty = np.zeros((h_in, w_in), dtype=np.float32)
+        return (z_empty, alpha_haze) if return_haze else z_empty
 
     artifact_core = np.zeros((h_in, w_in), dtype=np.uint8)
     ring_r = 4
@@ -337,7 +422,8 @@ def _compute_isolated_dust_alpha(
                     artifact_core[ry0:ry1, rx0:rx1][comp_roi] = 1
 
     if not bool(artifact_core.any()):
-        return np.zeros((h_in, w_in), dtype=np.float32)
+        z_empty = np.zeros((h_in, w_in), dtype=np.float32)
+        return (z_empty, alpha_haze) if return_haze else z_empty
 
     fp = max(0, int(feather_px))
     if fp > 0:
@@ -350,7 +436,8 @@ def _compute_isolated_dust_alpha(
         alpha = np.maximum(alpha, artifact_core.astype(np.float32))
     else:
         alpha = artifact_core.astype(np.float32)
-    return np.clip(alpha, 0.0, 1.0)
+    alpha = np.clip(alpha, 0.0, 1.0)
+    return (alpha, alpha_haze) if return_haze else alpha
 
 
 def apply_isolated_micro_dust_lock(
@@ -362,13 +449,17 @@ def apply_isolated_micro_dust_lock(
     in_place: bool = False,
     enable_scratch: bool = True,
     enable_bubble: bool = True,
+    enable_margin_dehaze: bool = True,
+    margin_dehaze_px: Optional[float] = None,
 ) -> np.ndarray:
-    """Restore isolated micro-dust, glass scratches, and air bubbles on open glass (Guard v2).
+    """Restore isolated micro-dust, scratches, air bubbles & exterior lavender margin haze (Guard v2.1).
 
     Uses dual-scale 3x3 exact foreground extraction + outer macro-glass annulus veto
     (immune to ``local_std31`` halo bloat on gray CTU_P glass) to lock isolated specks
     (``<= max_dust_area``), thin achromatic scratches, and coverslip air bubbles back to
-    native input pixels while keeping real tissue and intra-tissue clefts 100% untouched.
+    native input pixels, plus Branch (D) geodesic Mucin-Safe Margin De-Haze to neutralize
+    artificial lavender/pink haze on far exterior glass (``d_geo > 28px`` at 4X / ``64px``
+    at 10X) while preserving 100% of real tissue and tissue-connected MUC2 mucin pools.
     Supports both 1x and upscaled (e.g. 2.5x SR) outputs via row-chunked 3x3
     ``cv2.warpPerspective`` blending and optional ``in_place=True`` memmap updates.
     """
@@ -387,15 +478,25 @@ def apply_isolated_micro_dust_lock(
         if in_is_u8
         else np.clip(rgb_in_u8.astype(np.float32), 0.0, 1.0)
     )
-    alpha_in = _compute_isolated_dust_alpha(
+    res_alpha = _compute_isolated_dust_alpha(
         in_01,
         max_dust_area=int(max_dust_area),
         min_glass_surround=float(min_glass_surround),
         feather_px=int(feather_px),
         enable_scratch=bool(enable_scratch),
         enable_bubble=bool(enable_bubble),
+        return_haze=bool(enable_margin_dehaze),
+        margin_dehaze_px=margin_dehaze_px,
     )
-    if float(alpha_in.max()) <= 1e-6:
+    if enable_margin_dehaze:
+        alpha_in, alpha_haze = res_alpha  # type: ignore[misc]
+    else:
+        alpha_in = res_alpha  # type: ignore[assignment]
+        alpha_haze = None
+
+    has_dust = float(alpha_in.max()) > 1e-6
+    has_haze = (alpha_haze is not None) and (float(alpha_haze.max()) > 1e-6)
+    if not has_dust and not has_haze:
         return rgb_out_u8 if in_place else np.array(rgb_out_u8, copy=True)
 
     h_in, w_in = int(rgb_in_u8.shape[0]), int(rgb_in_u8.shape[1])
@@ -411,6 +512,9 @@ def apply_isolated_micro_dust_lock(
     out = rgb_out_u8 if in_place else np.empty((h_out, w_out, 3), dtype=(np.uint8 if out_is_u8 else np.float32))
     sx = float(w_in) / float(max(1, w_out))
     sy = float(h_in) / float(max(1, h_out))
+    # Neutral brightfield glass chromaticity ratio (unit luminance: 0.299*R + 0.587*G + 0.114*B == 1.0)
+    c_glass = np.array([0.996, 1.003, 0.996], dtype=np.float32)
+    c_glass /= float(0.299 * c_glass[0] + 0.587 * c_glass[1] + 0.114 * c_glass[2])
 
     row_step = 512
     for rs in range(0, h_out, row_step):
@@ -419,6 +523,7 @@ def apply_isolated_micro_dust_lock(
         if same_size:
             a_blk = alpha_in[rs:re, :, None]
             in_blk = in_for_blend[rs:re].astype(np.float32)
+            h_blk = alpha_haze[rs:re] if (has_haze and alpha_haze is not None) else None
         else:
             # Exact pixel-center 3x3 homography mapping output strip rows [0, bh) -> input coords
             # u_in = (u_out + 0.5) * sx - 0.5, v_in = (v_out + rs + 0.5) * sy - 0.5
@@ -446,9 +551,28 @@ def apply_isolated_micro_dust_lock(
                 borderMode=cv2.BORDER_REPLICATE,
             )
             in_blk = in_strip.astype(np.float32)
+            if has_haze and alpha_haze is not None:
+                h_strip = cv2.warpPerspective(
+                    alpha_haze,
+                    H_strip,
+                    (w_out, bh),
+                    flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                    borderMode=cv2.BORDER_REPLICATE,
+                )
+                h_blk = np.clip(h_strip, 0.0, 1.0)
+            else:
+                h_blk = None
 
         out_blk = rgb_out_u8[rs:re].astype(np.float32)
-        blended = out_blk * (1.0 - a_blk) + in_blk * a_blk
+        blended = out_blk * (1.0 - a_blk) + in_blk * a_blk if has_dust else out_blk
+        if h_blk is not None:
+            b01 = (blended / 255.0) if out_is_u8 else blended
+            chroma_out = b01.max(axis=2) - b01.min(axis=2)
+            c_gate = np.clip((chroma_out - 0.025) / 0.020, 0.0, 1.0)
+            eff_haze = (h_blk * c_gate)[..., None]
+            l_out = 0.299 * blended[..., 0] + 0.587 * blended[..., 1] + 0.114 * blended[..., 2]
+            neutral_blk = l_out[..., None] * c_glass[None, None, :]
+            blended = blended * (1.0 - eff_haze) + neutral_blk * eff_haze
         if out_is_u8:
             out[rs:re] = np.clip(blended + 0.5, 0.0, 255.0).astype(np.uint8)
         else:
