@@ -339,16 +339,16 @@ def estimate_kohler_flatfield_grid(
     mag_key = _normalize_mag_key(mag)
     fallback = np.asarray(CTUP_MAG_ANCHORS[mag_key]["i0_srgb"], dtype=np.float64)
 
-    arr = _to_float01(rgb_01)
-    # Streaming-safe thumbnail downscale for very large WSI inputs without copying full array
-    h, w = int(arr.shape[0]), int(arr.shape[1])
+    # Streaming-safe thumbnail downscale BEFORE float conversion (Invariant #3, BUG-CMCC-01: O(1) RAM on WSI/memmap)
+    h, w = int(rgb_01.shape[0]), int(rgb_01.shape[1])
     if h > g * 8 or w > g * 8:
         step_y = max(1, h // (g * 4))
         step_x = max(1, w // (g * 4))
-        sub = np.ascontiguousarray(arr[::step_y, ::step_x].astype(np.float32))
+        sub = np.ascontiguousarray(_to_float01(rgb_01[::step_y, ::step_x]).astype(np.float32))
         small = cv2.resize(sub, (g, g), interpolation=cv2.INTER_AREA).astype(np.float64)
     else:
-        small = cv2.resize(arr.astype(np.float32), (g, g), interpolation=cv2.INTER_AREA).astype(np.float64)
+        sub = np.ascontiguousarray(_to_float01(rgb_01).astype(np.float32))
+        small = cv2.resize(sub, (g, g), interpolation=cv2.INTER_AREA).astype(np.float64)
 
     lum = 0.299 * small[..., 0] + 0.587 * small[..., 1] + 0.114 * small[..., 2]
     chroma = small.max(axis=-1) - small.min(axis=-1)
@@ -357,12 +357,13 @@ def estimate_kohler_flatfield_grid(
     grad = np.hypot(gx, gy)
 
     # Preserve full vignetted glass corners (do NOT clip bottom 30% of neutral clean glass!)
+    # Guard against 0%-glass pale-pink Eosin stroma being mistaken for neutral glass (BUG-CMCC-02)
     neutral = (chroma < 0.045) & (lum > 0.45) & (grad < 0.035)
     if int(neutral.sum()) >= 20:
         mask = neutral
     else:
         q90 = float(np.percentile(lum, 90.0))
-        mask = (lum >= q90) & (chroma < 0.12)
+        mask = (lum >= max(q90, 0.50)) & (chroma < 0.065) & (grad < 0.05)
 
     if int(mask.sum()) < 12:
         return np.broadcast_to(fallback[None, None, :], (g, g, 3)).astype(np.float32).copy()
@@ -390,6 +391,10 @@ def estimate_kohler_flatfield_grid(
             yw = y_c * sw
             coef = np.linalg.solve(Aw.T @ Aw + P_reg, Aw.T @ yw + P_reg @ prior_b)
         out[..., c] = np.clip(A_full @ coef, 0.35, 1.0).astype(np.float32)
+
+    # Final chromaticity safety gate: reject chromatically stained flat-field estimates (BUG-CMCC-02)
+    if float(np.median(out.max(axis=-1) - out.min(axis=-1))) > 0.065:
+        return np.broadcast_to(fallback[None, None, :], (g, g, 3)).astype(np.float32).copy()
     return out
 
 
@@ -602,7 +607,7 @@ def fit_cmcc_w_delta(
     max_samples: int = 4096,
     lm_iters: int = 25,
     ridge: float = 1e-3,
-    lm_l2: float = 1e-4,
+    lm_l2: float = 0.05,
     seed: int = 2026,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Fit the ``(18, 3)`` CMCC-v3 residual harmonization matrix minimizing exact Sharma 2005 CIEDE2000.
@@ -670,29 +675,39 @@ def fit_cmcc_w_delta(
     X = phi_in[sel]           # (N, 18)
     od_s = od_s_in[sel]       # (N, 3)
     od_r = od_r_in[sel]       # (N, 3)
-    sw = np.sqrt(wt)          # (N,)
+    # Sample-count-invariant normalized weights (BUG-CMCC-03: ridge & lm_l2 independent of max_samples)
+    w_norm = wt / max(float(np.sum(wt)), 1e-12)
+    sw = np.sqrt(w_norm)      # (N,)
+
+    # Block-tiered Tikhonov prior: 1x on linear 3x3 rotation [0:3], 8x on nonlinear/spatial [3:18]
+    # preventing ||W||_F / poly_cross blowup on shifted real slides & missing-compartment fits (BUG-CMCC-03)
+    tier_18 = np.ones(18, dtype=np.float64)
+    tier_18[3:] = 8.0
+    reg_p1 = np.diag(max(float(ridge), 1e-8) * tier_18)
 
     # Phase 1: Closed-form compartment-balanced Ridge-LS initialization
     Xw = X * sw[:, None]
     Yw = (od_r - od_s) * sw[:, None]
-    W = np.linalg.solve(Xw.T @ Xw + float(ridge) * np.eye(18, dtype=np.float64), Xw.T @ Yw)
+    W = np.linalg.solve(Xw.T @ Xw + reg_p1, Xw.T @ Yw)
 
     # Phase 2: Chain-rule Levenberg-Marquardt directly on exact Sharma 2005 CIEDE2000
     i0_disp_lin = srgb_to_linear(np.asarray(i0_display_srgb, dtype=np.float64))
     lab_ref = _od_to_clinical_lab(od_r, i0_disp_lin)
     eps_fd = 1e-4
     damp = 1e-2
-    reg_sqrt = math.sqrt(max(float(lm_l2), 0.0))
+    lm_reg_18 = max(float(lm_l2), 0.0) * tier_18  # in ΔE00^2 units matching mean-weighted E[ΔE00^2]
+    lm_reg_54 = np.tile(lm_reg_18, 3)             # matches channel-major W.T.reshape(54)
 
     def _eval_res(W_cur: np.ndarray) -> Tuple[np.ndarray, float]:
         od_pred = np.maximum(od_s + X @ W_cur, -0.15)
         de = ciede2000_lab(_od_to_clinical_lab(od_pred, i0_disp_lin), lab_ref)
         r_vec = sw * de
-        cost = 0.5 * float(np.dot(r_vec, r_vec) + float(lm_l2) * np.sum(W_cur * W_cur))
+        reg_term = float(np.sum(lm_reg_18[:, None] * (W_cur * W_cur)))
+        cost = 0.5 * (float(np.dot(r_vec, r_vec)) + reg_term)
         return r_vec, cost
 
     r_cur, cost_cur = _eval_res(W)
-    eye54 = np.eye(54, dtype=np.float64)
+    reg_mat_54 = np.diag(lm_reg_54)
 
     for _ in range(max(0, int(lm_iters))):
         od_base = np.maximum(od_s + X @ W, -0.15)
@@ -710,10 +725,11 @@ def fit_cmcc_w_delta(
         # J[:, 18*c : 18*(c+1)] = dr_dod[:, c:c+1] * X  (matches W.T.ravel() ordering: channel-major)
         J = np.concatenate([dr_dod[:, c : c + 1] * X for c in range(3)], axis=1)  # (N, 54)
         w_vec = W.T.reshape(54)
-        JTJ = J.T @ J + (reg_sqrt * reg_sqrt) * eye54
-        g_vec = J.T @ r_cur + (reg_sqrt * reg_sqrt) * w_vec
+        JTJ = J.T @ J + reg_mat_54
+        g_vec = J.T @ r_cur + lm_reg_54 * w_vec
 
         accepted = False
+        converged = False
         for _try in range(6):
             diag_scale = np.maximum(np.diag(JTJ), 1e-6)
             A_lm = JTJ + damp * np.diag(diag_scale)
@@ -730,10 +746,10 @@ def fit_cmcc_w_delta(
                 damp = max(damp * 0.35, 1e-6)
                 accepted = True
                 if rel_imp < 1e-5:
-                    break
+                    converged = True
                 break
             damp = min(damp * 5.0, 1e6)
-        if not accepted or float(np.max(np.abs(g_vec))) < 1e-5:
+        if not accepted or converged or float(np.max(np.abs(g_vec))) < 1e-5:
             break
 
     # Full-frame before/after ΔE00 audit
@@ -1000,7 +1016,7 @@ def blend_continuous_zoom_streaming(
     flat_4x: Optional[np.ndarray] = None,
     flat_sr: Optional[np.ndarray] = None,
     flat_10x: Optional[np.ndarray] = None,
-    step_px_4x: float = 3.0,
+    step_px_4x: Optional[float] = None,
     step_px_sr: float = 1.0,
     lp_sigma_10x: float = 1.35,
     z_sr_window: Tuple[float, float] = (1.35, 2.15),
@@ -1066,8 +1082,12 @@ def blend_continuous_zoom_streaming(
         a2, a2_hf = compute_cross_mag_zoom_weights(z, z_sr_window[0], z_10x_window[1])
 
     i0_disp_lin = srgb_to_linear(np.asarray(i0_display_srgb, dtype=np.float64))
-    feat_halo = int(math.ceil(2.0 * max(float(step_px_4x), float(step_px_sr)))) + 2
-    lp_halo = int(math.ceil(3.0 * max(float(lp_sigma_10x), 0.0))) + 2
+    needs_4x_warp = img_4x_01.shape[:2] != (out_h, out_w)
+    # Honor explicit caller step_px_4x on both native and pre-upsampled 4X inputs (BUG-CMCC-04)
+    eff_step_4x = float((3.0 if needs_4x_warp else 1.2) if step_px_4x is None else step_px_4x)
+    feat_halo = int(math.ceil(2.0 * max(eff_step_4x, float(step_px_sr)))) + 2
+    # 4-sigma halo matches OpenCV CV_32F GaussianBlur kernel radius strictly (BUG-CMCC-05)
+    lp_halo = int(math.ceil(4.0 * max(float(lp_sigma_10x), 0.0))) + 2
     halo = feat_halo + lp_halo
     rstep = max(16, int(row_step))
 
@@ -1090,14 +1110,12 @@ def blend_continuous_zoom_streaming(
         c0, c1 = y0 - ys, y1 - ys
 
         # Layer 4X -> 10X grid via streaming 3x3 phase-locked cv2.warpPerspective
-        if img_4x_01.shape[:2] != (out_h, out_w):
+        if needs_4x_warp:
             strip_4x = _warp_4x_strip_to_10x_phase_locked(img_4x_01, (out_h, out_w), ys, ye)
-            s4_step = float(step_px_4x)
         else:
             strip_4x = _to_float01(img_4x_01[ys:ye])
-            s4_step = 1.2
         od_4x = _harmonize_od_strip(
-            strip_4x, fg_4x, out_h, out_w, ys, ye, W_delta_4x, step_px=s4_step, w_harm=1.0
+            strip_4x, fg_4x, out_h, out_w, ys, ye, W_delta_4x, step_px=eff_step_4x, w_harm=1.0
         )
 
         # Stage 1: 4X -> 2.5x SR OD-Laplacian cross-fade

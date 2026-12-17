@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 import sys
 import tempfile
+import tracemalloc
 import unittest
 
 import cv2
@@ -459,6 +460,73 @@ class TestCrossMagColorContinuity(unittest.TestCase):
             finally:
                 if getattr(mm, "_mmap", None) is not None:
                     mm._mmap.close()
+
+    def test_audit_regressions_cmcc_01_to_05_memory_pink_stroma_reg_and_step_px(self) -> None:
+        # BUG-CMCC-01: O(1) peak memory on 2048x2048x3 uint8 WSI (must NOT allocate 98 MiB full float64 copy!)
+        big_u8 = np.full((2048, 2048, 3), 160, dtype=np.uint8)
+        tracemalloc.start()
+        try:
+            _ = estimate_kohler_flatfield_grid(big_u8, mag="4X", grid_size=64)
+            _, peak_bytes = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        peak_mib = peak_bytes / (1024.0 * 1024.0)
+        self.assertLess(peak_mib, 8.0, msg=f"BUG-CMCC-01 OOM regression: peak_mib={peak_mib:.2f} MiB")
+
+        # BUG-CMCC-02: 0%-glass pale-pink Eosin stroma must NOT be mistaken for glass I_0
+        rng = np.random.default_rng(77)
+        pink_stroma = np.empty((128, 128, 3), dtype=np.float32)
+        pink_stroma[..., 0] = 0.72 + rng.normal(0.0, 0.01, (128, 128))
+        pink_stroma[..., 1] = 0.63 + rng.normal(0.0, 0.01, (128, 128))
+        pink_stroma[..., 2] = 0.68 + rng.normal(0.0, 0.01, (128, 128))
+        pink_stroma = np.clip(pink_stroma, 0.0, 1.0)
+        est_pink = estimate_kohler_flatfield_grid(pink_stroma, mag="4X", grid_size=32)
+        med_chroma = float(np.median(est_pink.max(axis=-1) - est_pink.min(axis=-1)))
+        self.assertLess(med_chroma, 0.02, msg=f"BUG-CMCC-02 pink stroma bleached as glass: chroma={med_chroma:.4f}")
+        self.assertAlmostEqual(float(est_pink[..., 0].mean()), CTUP_MAG_ANCHORS["4X"]["i0_srgb"][0], places=4)
+
+        # BUG-CMCC-03: Shifted-slide & pure-stroma fits stay well-conditioned (no ||W||_F=33.5 blowup!)
+        pair = _synthesize_gi_biopsy_pair(size_10x=150, seed=505)
+        shifted_10x = np.roll(np.roll(pair["img_10x"], 2, axis=0), 2, axis=1)
+        W_shift, _ = fit_cmcc_w_delta(
+            pair["img_4x"], shifted_10x, src_mag="4X", passband_sigma=1.35, max_samples=1536, lm_iters=15
+        )
+        w_frob = float(np.linalg.norm(W_shift))
+        self.assertLess(w_frob, 5.0, msg=f"BUG-CMCC-03 shifted-slide ||W||_F blew up: {w_frob:.3f}")
+        self.assertLess(float(np.linalg.norm(W_shift[3:])), 4.0)
+
+        W_stroma, _ = fit_cmcc_w_delta(pink_stroma, pink_stroma, src_mag="4X", max_samples=1024, lm_iters=10)
+        self.assertLess(float(np.linalg.norm(W_stroma)), 2.0)
+
+        # BUG-CMCC-04: Explicit step_px_4x=3.0 honored identically for pre-upsampled vs native img_4x
+        W_4x, _ = fit_cmcc_w_delta(
+            pair["img_4x"], pair["img_10x"], src_mag="4X", passband_sigma=1.35, max_samples=1024, lm_iters=10
+        )
+        f4 = estimate_kohler_flatfield_grid(pair["img_4x"], mag="4X")
+        f10 = estimate_kohler_flatfield_grid(pair["img_10x"], mag="10X")
+        img_4x_preup = warp_4x_to_10x_phase_locked(pair["img_4x"], pair["img_10x"].shape[:2])
+        out_native = blend_continuous_zoom_streaming(
+            pair["img_4x"], None, pair["img_10x"], 1.0, W_delta_4x=W_4x, flat_4x=f4, flat_10x=f10, step_px_4x=3.0, row_step=64
+        )
+        out_preup = blend_continuous_zoom_streaming(
+            img_4x_preup, None, pair["img_10x"], 1.0, W_delta_4x=W_4x, flat_4x=f4, flat_10x=f10, step_px_4x=3.0, row_step=64
+        )
+        self.assertLess(
+            float(np.max(np.abs(out_native[6:-6, 6:-6] - out_preup[6:-6, 6:-6]))),
+            5e-4,
+            msg="BUG-CMCC-04 explicit step_px_4x not honored for pre-upsampled 4X input",
+        )
+
+        # BUG-CMCC-05: 4-sigma LP halo eliminates strip seam even at large lp_sigma_10x=4.5
+        z_full = blend_continuous_zoom_streaming(
+            pair["img_4x"], pair["img_sr"], pair["img_10x"], 1.75,
+            W_delta_4x=W_4x, flat_4x=f4, flat_10x=f10, lp_sigma_10x=4.5, row_step=512
+        )
+        z_strip = blend_continuous_zoom_streaming(
+            pair["img_4x"], pair["img_sr"], pair["img_10x"], 1.75,
+            W_delta_4x=W_4x, flat_4x=f4, flat_10x=f10, lp_sigma_10x=4.5, row_step=48
+        )
+        self.assertLess(float(np.max(np.abs(z_full - z_strip))), 1e-4)
 
 
 if __name__ == "__main__":
