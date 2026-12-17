@@ -34,7 +34,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
+import tempfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 import cv2
@@ -779,6 +781,8 @@ def pack_w_delta_for_webgl2_mat3_uniforms(W_delta_18x3: np.ndarray) -> List[List
     W = np.asarray(W_delta_18x3, dtype=np.float64)
     if W.shape != (18, 3):
         raise ValueError(f"Expected W_delta shape (18, 3), got {W.shape}")
+    if not bool(np.isfinite(W).all()):
+        raise ValueError("W_delta_18x3 must contain only finite numbers")
     blocks: List[List[float]] = []
     for k in range(6):
         mk_row_major = W[3 * k : 3 * k + 3, :].T.astype(np.float32).ravel().tolist()
@@ -898,27 +902,56 @@ def export_cmcc_webgl2_profile_json(
 ) -> Dict[str, Any]:
     """Export CMCC-v3 calibration profile as WebGL2-ready JSON (`6 x uniform mat3`, `transpose=true`)."""
     W_sr = np.zeros((18, 3), dtype=np.float64) if W_delta_sr is None else np.asarray(W_delta_sr, dtype=np.float64)
+    i0_arr = np.asarray(i0_display_srgb, dtype=np.float64).reshape(-1)
+    if i0_arr.size != 3 or not bool(np.isfinite(i0_arr).all()) or bool(np.any((i0_arr <= 0.0) | (i0_arr > 1.0))):
+        raise ValueError(f"i0_display_srgb must be 3 finite floats in (0, 1], got {i0_display_srgb!r}")
+    for w_name, z_win in (("z_sr_window", z_sr_window), ("z_10x_window", z_10x_window)):
+        z0, z1 = float(z_win[0]), float(z_win[1])
+        if not (math.isfinite(z0) and math.isfinite(z1) and z1 > z0 > 0.0):
+            raise ValueError(f"{w_name} must satisfy 0 < z_start < z_end with finite floats, got {z_win!r}")
+
     basis_10x = build_linear_od_stain_basis("10X")
+    s_pc = pixel_center_scale_matrix_3x3(2.5)
+    v_h_ph_acid = _unit_vec(_VH_PH_ACID_SRGB).astype(np.float32)
+    v_h_ph_alk = _unit_vec(_VH_PH_ALK_SRGB).astype(np.float32)
+
     profile: Dict[str, Any] = {
         "schema": "cmcc_v3_webgl2",
         "transpose_required": True,
-        "u_I0_display_srgb": [float(v) for v in i0_display_srgb],
+        "u_I0_display_srgb": [float(v) for v in i0_arr.tolist()],
         "u_W_4x_mat3": pack_w_delta_for_webgl2_mat3_uniforms(W_delta_4x),
         "u_W_sr_mat3": pack_w_delta_for_webgl2_mat3_uniforms(W_sr),
         "u_M10_lin_inv": [float(v) for v in basis_10x["M_lin_inv"].astype(np.float32).ravel().tolist()],
         "u_vH_base_lin": [float(v) for v in basis_10x["v_h"].astype(np.float32).tolist()],
         "u_vE_base_lin": [float(v) for v in basis_10x["v_e"].astype(np.float32).tolist()],
-        "S_pc_25x": [[float(x) for x in row] for row in pixel_center_scale_matrix_3x3(2.5).tolist()],
+        "u_vH_ph_acid_lin": [float(v) for v in v_h_ph_acid.tolist()],
+        "u_vH_ph_alk_lin": [float(v) for v in v_h_ph_alk.tolist()],
+        "S_pc_25x": [[float(x) for x in row] for row in s_pc.tolist()],
+        "S_pc_25x_flat9": [float(v) for v in s_pc.ravel().tolist()],
         "zoom_windows": {
             "4x_to_sr": [float(z_sr_window[0]), float(z_sr_window[1])],
             "sr_to_10x": [float(z_10x_window[0]), float(z_10x_window[1])],
             "hf_lead_exponent": 0.85,
         },
     }
+    payload = json.dumps(profile, indent=2, allow_nan=False)
     if out_path is not None:
         dst = Path(out_path)
         dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_text(json.dumps(profile, indent=2), encoding="utf-8")
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
+        tmp_p = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_p, dst)
+        except Exception:
+            try:
+                tmp_p.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
     return profile
 
 
@@ -1117,6 +1150,7 @@ def blend_continuous_zoom_streaming(
 
     i0_disp_lin = srgb_to_linear(np.asarray(i0_display_srgb, dtype=np.float64))
     needs_4x_warp = img_4x_01.shape[:2] != (out_h, out_w)
+    needs_sr_warp = (img_sr_01 is not None) and (img_sr_01.shape[:2] != (out_h, out_w))
     # Honor explicit caller step_px_4x on both native and pre-upsampled 4X inputs (BUG-CMCC-04)
     eff_step_4x = float((3.0 if needs_4x_warp else 1.2) if step_px_4x is None else step_px_4x)
     feat_halo = int(math.ceil(2.0 * max(eff_step_4x, float(step_px_sr)))) + 2
@@ -1138,7 +1172,7 @@ def blend_continuous_zoom_streaming(
         return lp, od_hi - lp
 
     reader_4x = None if needs_4x_warp else _RollingRowStripReader(img_4x_01, dst)
-    reader_sr = None if img_sr_01 is None else _RollingRowStripReader(img_sr_01, dst)
+    reader_sr = None if (img_sr_01 is None or needs_sr_warp) else _RollingRowStripReader(img_sr_01, dst)
     reader_10x = None if img_10x_01 is None else _RollingRowStripReader(img_10x_01, dst)
 
     for y0 in range(0, out_h, rstep):
@@ -1157,11 +1191,15 @@ def blend_continuous_zoom_streaming(
             strip_4x, fg_4x, out_h, out_w, ys, ye, W_delta_4x, step_px=eff_step_4x, w_harm=1.0
         )
 
-        # Stage 1: 4X -> 2.5x SR OD-Laplacian cross-fade
+        # Stage 1: 4X -> 2.5x SR OD-Laplacian cross-fade (CM-01: phase-locked strip align on odd-dim SR mismatch)
         if img_sr_01 is not None and fg_sr is not None and a1 > 1e-9:
-            assert reader_sr is not None
+            if needs_sr_warp:
+                strip_sr = _warp_4x_strip_to_10x_phase_locked(img_sr_01, (out_h, out_w), ys, ye)
+            else:
+                assert reader_sr is not None
+                strip_sr = _to_float01(reader_sr.read_strip(y0, y1, ys, ye, halo))
             od_sr = _harmonize_od_strip(
-                _to_float01(reader_sr.read_strip(y0, y1, ys, ye, halo)),
+                strip_sr,
                 fg_sr,
                 out_h,
                 out_w,

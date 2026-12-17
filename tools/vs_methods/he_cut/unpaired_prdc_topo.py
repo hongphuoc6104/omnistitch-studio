@@ -45,9 +45,12 @@ def _l2_normalize_rows(x: np.ndarray, eps: float = 1e-12) -> np.ndarray:
     arr = np.asarray(x, dtype=np.float64)
     if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] == 0:
         raise ValueError(f"Expected non-empty 2D feature matrix (N, D), got shape {arr.shape}")
-    arr = np.nan_to_num(arr, nan=0.0, posinf=0.0, neginf=0.0)
+    if not bool(np.isfinite(arr).all()):
+        raise ValueError("Feature matrix contains non-finite (NaN/Inf) entries")
     norms = np.linalg.norm(arr, axis=1, keepdims=True)
-    return arr / np.maximum(norms, eps)
+    if bool(np.any(norms <= float(eps))):
+        raise ValueError("Feature matrix contains near-zero-norm row(s); cannot L2-normalize onto unit sphere")
+    return arr / norms
 
 
 def _patient_equalized_weights(patient_ids: Sequence[str]) -> np.ndarray:
@@ -58,9 +61,12 @@ def _patient_equalized_weights(patient_ids: Sequence[str]) -> np.ndarray:
     return 1.0 / (float(max(1, len(uniq))) * counts[inv].astype(np.float64))
 
 
-def _pairwise_unit_l2(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+def _pairwise_unit_l2(a: np.ndarray, b: np.ndarray, *, zero_diag: bool = False) -> np.ndarray:
     dots = np.clip(a @ b.T, -1.0, 1.0)
-    return np.sqrt(np.maximum(0.0, 2.0 - 2.0 * dots))
+    dist = np.sqrt(np.maximum(0.0, 2.0 - 2.0 * dots))
+    if zero_diag or (a is b and dist.shape[0] == dist.shape[1]):
+        np.fill_diagonal(dist, 0.0)
+    return dist
 
 
 def _cross_patient_knn_radii(dist_mat: np.ndarray, patient_ids: np.ndarray, k_nn: int) -> np.ndarray:
@@ -267,19 +273,33 @@ def debiased_unbalanced_sinkhorn(
 
     def _uot_cost(u_feat: np.ndarray, v_feat: np.ndarray, wu: np.ndarray, wv: np.ndarray, symmetric: bool) -> float:
         cost = np.maximum(0.0, 1.0 - np.clip(u_feat @ v_feat.T, -1.0, 1.0))
+        if symmetric and u_feat is v_feat:
+            np.fill_diagonal(cost, 0.0)
         log_wu = np.log(np.maximum(wu, 1e-15))
         log_wv = np.log(np.maximum(wv, 1e-15))
         f = np.zeros(len(u_feat), dtype=np.float64)
         g = np.zeros(len(v_feat), dtype=np.float64)
 
-        for _ in range(max(1, int(n_iters))):
+        # PRDC-03: Scale iteration budget & Banach a-posteriori tolerance for stiff tau_kl / eps
+        stiff_ratio = tau_f / eps_f
+        eff_iters = max(1, int(n_iters))
+        if stiff_ratio > 20.0:
+            eff_iters = max(eff_iters, min(3000, int(math.ceil(24.0 * stiff_ratio))))
+        # Banach bound: ||f^(k) - f*|| <= (c / (1 - c)) * ||f^(k) - f^(k-1)||
+        banach_mult = ((1.0 + rho) / max(1.0 - rho, 1e-9)) if symmetric else (rho / max(1.0 - rho, 1e-9))
+        eff_tol = min(float(tol), 1e-9) if stiff_ratio > 20.0 else float(tol)
+        step_tol = max(1e-14, eff_tol / max(banach_mult, 1.0))
+
+        for _ in range(eff_iters):
             f_prev = f
+            g_prev = g
             if symmetric:
                 m_f = (f[None, :] - cost) / eps_f + log_wu[None, :]
                 mx_f = np.max(m_f, axis=1, keepdims=True)
                 f_upd = -rho * eps_f * (mx_f[:, 0] + np.log(np.sum(np.exp(m_f - mx_f), axis=1)))
                 f = 0.5 * (f + f_upd)
                 g = f
+                max_step = float(np.max(np.abs(f - f_prev)))
             else:
                 m_f = (g[None, :] - cost) / eps_f + log_wv[None, :]
                 mx_f = np.max(m_f, axis=1, keepdims=True)
@@ -287,7 +307,8 @@ def debiased_unbalanced_sinkhorn(
                 m_g = (f[:, None] - cost) / eps_f + log_wu[:, None]
                 mx_g = np.max(m_g, axis=0, keepdims=True)
                 g = -rho * eps_f * (mx_g[0, :] + np.log(np.sum(np.exp(m_g - mx_g), axis=0)))
-            if float(np.max(np.abs(f - f_prev))) < tol:
+                max_step = max(float(np.max(np.abs(f - f_prev))), float(np.max(np.abs(g - g_prev))))
+            if max_step < step_tol:
                 break
 
         log_pi = (f[:, None] + g[None, :] - cost) / eps_f + log_wu[:, None] + log_wv[None, :]
@@ -433,8 +454,15 @@ def _planar_betti1_levelset_tree(
     if f_max - f_min < float(min_persistence):
         return np.zeros((0, 3), dtype=np.float32), np.zeros((0, 2), dtype=np.int32)
 
-    # Dense uniform levels spanning the full dynamic range
-    levels = np.linspace(f_min, f_max, max(16, int(n_levels)) + 1, dtype=np.float32)[1:]
+    # PRDC-01: Percentile-capped uniform grid prevents a single outlier pixel (e.g. OD=50)
+    # from stretching bin spacing past crypt wall persistence; append f_max as final closing level.
+    n_lv = max(16, int(n_levels))
+    f_cap = min(f_max, max(float(np.percentile(field, 99.8)), f_min + 2.5))
+    if f_cap < f_max - 1e-6:
+        base_lv = np.linspace(f_min, f_cap, n_lv + 1, dtype=np.float32)[1:]
+        levels = np.concatenate([base_lv, np.asarray([f_max], dtype=np.float32)])
+    else:
+        levels = np.linspace(f_min, f_max, n_lv + 1, dtype=np.float32)[1:]
     # Track currently alive interior basins: list of (birth_val, rep_y, rep_x)
     alive: List[Tuple[float, int, int]] = []
     pairs: List[Tuple[float, float, float]] = []
@@ -528,6 +556,7 @@ def compute_planar_cubical_betti1_loops(
     exact_pixel: bool = False,
     n_levels: int = 64,
     smooth_sigma: float = 0.8,
+    max_glass_artifact_area: int = 550,
 ) -> Tuple[np.ndarray, Dict[str, float]]:
     """Exact 2D planar dual H1 persistent homology for closed crypt rings & glass artifacts.
 
@@ -593,13 +622,15 @@ def compute_planar_cubical_betti1_loops(
                 ext_glass = is_border_lut[g_lbls]
 
         # Connected foreground islands of (~ext_glass): a hollow purple dust ring floating in open
-        # slide glass forms a small isolated island (< 2800 px at 1:1) enclosing clear glass (birth < 0.12)
-        # with a strong artificial stain wall (persistence >= 0.18), unlike genuine intra-tissue crypts.
+        # slide glass forms a compact isolated island (< max_glass_artifact_area, default 550 px at 10X)
+        # enclosing clear glass (birth < 0.12) with a strong artificial stain wall (persistence >= 0.18),
+        # preserving genuine detached colonic crypts (~800+ px, PRDC-03).
         if bool(ext_glass.any()):
             _, fg_lbls, fg_stats, _ = cv2.connectedComponentsWithStats(
                 (~ext_glass).astype(np.uint8), connectivity=8
             )
             min_glass_ring_pers = max(float(min_persistence), 0.18)
+            area_cap = max(32, int(max_glass_artifact_area))
             crypt_count = 0
             glass_artifact_count = 0
             for idx in range(len(dgm)):
@@ -611,7 +642,7 @@ def compute_planar_cubical_betti1_loops(
                 is_glass_ring = (
                     (b_val < 0.12)
                     and (p_val >= min_glass_ring_pers)
-                    and (bool(ext_glass[ry, rx]) or (0 < fg_area < 2800))
+                    and (bool(ext_glass[ry, rx]) or (0 < fg_area < area_cap))
                 )
                 if is_glass_ring:
                     glass_artifact_count += 1
@@ -665,14 +696,18 @@ def detect_rbc_mask_from_tho(
     m_glass: Optional[np.ndarray] = None,
     *,
     mag: str = "10X",
-    heme_delta_thr: float = 0.10,
+    heme_delta_thr: float = 0.16,
 ) -> np.ndarray:
     """Detect physical extravasated RBCs on unstained ``THÔ`` via joint Q-band + Soret absorption.
 
     Formalin-fixed DNA/histone nuclei are achromatic in dry brightfield ``THÔ``, and Rayleigh/Mie
     collagen scattering attenuates only Blue (``R_wb ~= G_wb > B_wb``). By contrast, hemoglobin
     retains both Soret (415 nm, B) and Q-band (540-575 nm, G) absorption while transmitting
-    Red (>600 nm), creating ``Delta_heme = (R_wb - max(G_wb, B_wb)) / (L_wb + eps) > 0.10``.
+    Red (>600 nm), creating ``Delta_heme = (R_wb - max(G_wb, B_wb)) / (L_wb + eps) > 0.16``.
+
+    GATE-CAL-05: On dense 0%-glass crops (``m_glass < 32``), estimates ``i0_tho`` as an
+    achromatic scalar ``p95(lum_raw)`` (never per-channel tissue median RGB) to avoid
+    amplifying warm mucosa into false-positive RBC detections.
     """
     raw = np.asarray(tho_rgb_01)
     is_u8 = raw.dtype == np.uint8
@@ -682,25 +717,26 @@ def detect_rbc_mask_from_tho(
     arr = np.clip(arr, 0.0, 1.0)
     h, w = arr.shape[:2]
 
-    # Estimate THÔ neutral glass white point for balanced transmittance ratio
+    # Estimate THÔ neutral glass white point for balanced transmittance ratio (GATE-CAL-05)
     if m_glass is not None and int(np.asarray(m_glass, dtype=bool).sum()) >= 32:
         i0_tho = np.median(arr[np.asarray(m_glass, dtype=bool)], axis=0)
     else:
         lum_raw = 0.299 * arr[..., 0] + 0.587 * arr[..., 1] + 0.114 * arr[..., 2]
-        sel = lum_raw >= np.percentile(lum_raw, 92.0)
-        i0_tho = np.median(arr[sel], axis=0) if bool(sel.any()) else np.array([0.70, 0.70, 0.70], dtype=np.float32)
+        i0_scalar = float(np.percentile(lum_raw, 95.0)) if lum_raw.size > 0 else 0.70
+        i0_tho = np.full(3, i0_scalar, dtype=np.float32)
     i0_tho = np.clip(i0_tho.astype(np.float32), 0.35, 1.0)
 
     wb = np.clip(arr / i0_tho[None, None, :], 0.0, 1.25)
     r_wb, g_wb, b_wb = wb[..., 0], wb[..., 1], wb[..., 2]
     l_wb = 0.299 * r_wb + 0.587 * g_wb + 0.114 * b_wb
 
-    # Joint Green Q-band + Blue Soret contrast rejects both achromatic nuclei and yellow Rayleigh collagen
+    # Joint Green Q-band + Blue Soret contrast rejects achromatic nuclei, yellow collagen & warm stroma
     delta_heme = (r_wb - np.maximum(g_wb, b_wb)) / (l_wb + 0.05)
     cand = (
         (delta_heme > float(heme_delta_thr))
-        & (r_wb > 1.08 * g_wb)
-        & (r_wb > 1.08 * b_wb)
+        & (r_wb > 1.15 * g_wb)
+        & (r_wb > 1.15 * b_wb)
+        & ((r_wb - b_wb) > 0.18)
         & (l_wb > 0.18)
         & (l_wb < 0.92)
     )
@@ -781,8 +817,8 @@ def extract_rbc_eosin_fidelity(
             "false_purple_rbc_frac": None,
         }
 
-    ch_r = ch_f[mask]
-    ce_r = ce_f[mask]
+    ch_r = np.maximum(ch_f[mask], 0.0)
+    ce_r = np.maximum(ce_f[mask], 0.0)
     dom = float(np.median(ce_r / (ch_r + 0.05)))
     false_purple = float(np.mean(ch_r > ce_r))
     return {

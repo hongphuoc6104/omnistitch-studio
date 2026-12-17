@@ -98,7 +98,13 @@ class TestProductionReleaseBundle(unittest.TestCase):
                     {
                         "schema_version": "he_cut_master_clinical_gate_verdict_v1",
                         "verdict": VERDICT_PASS,
+                        "unlock_clinical_studio": True,
+                        "required_tracks": ["10X", "4X", "SR_25X", "LIVE_VIEW_STUDENT"],
+                        "tracks_passed": 4,
+                        "tracks_total": 4,
+                        "blocking_reasons": [],
                         "blocking_checks": [],
+                        "cross_mag_continuity": {"passed": True},
                     },
                     indent=2,
                 ),
@@ -217,7 +223,22 @@ class TestProductionReleaseBundle(unittest.TestCase):
             gate_fail = root / "gate_fail.json"
             gate_fail.write_text(json.dumps({"verdict": VERDICT_REFINE, "blocking_checks": ["4X_KID"]}), encoding="utf-8")
             gate_pass = root / "gate_pass.json"
-            gate_pass.write_text(json.dumps({"verdict": VERDICT_PASS, "blocking_checks": []}), encoding="utf-8")
+            gate_pass.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "he_cut_master_clinical_gate_verdict_v1",
+                        "verdict": VERDICT_PASS,
+                        "unlock_clinical_studio": True,
+                        "required_tracks": ["10X", "4X", "SR_25X", "LIVE_VIEW_STUDENT"],
+                        "tracks_passed": 4,
+                        "tracks_total": 4,
+                        "blocking_reasons": [],
+                        "blocking_checks": [],
+                        "cross_mag_continuity": {"passed": True},
+                    }
+                ),
+                encoding="utf-8",
+            )
 
             sources = {"10X": g_10x, "4X": g_4x, "SR_25X": g_sr, "LIVE_VIEW_STUDENT": stu}
 

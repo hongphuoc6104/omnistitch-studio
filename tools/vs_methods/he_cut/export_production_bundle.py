@@ -46,6 +46,7 @@ import hmac
 import importlib.util
 import io
 import json
+import math
 import os
 from pathlib import Path
 import sys
@@ -67,16 +68,17 @@ from .model_profiler import (
     default_manifest_path,
     export_safe_state_dict,
     load_safe_model,
-    verify_safe_weights_manifest,
 )
 from .networks import ResnetGenerator
 from .sr_net import ConvNeXtLIIFSR25xGenerator, RRDBSR25xGenerator, ResnetSR25xGenerator
 from .wsi_stain_cli import _resolve_contained_path
 
 RELEASE_MANIFEST_SCHEMA = "ctup_clinical_release_bundle_v1"
+MASTER_CLINICAL_GATE_SCHEMA = "he_cut_master_clinical_gate_verdict_v1"
 REQUIRED_TRACKS: Tuple[str, ...] = ("10X", "4X", "SR_25X", "LIVE_VIEW_STUDENT")
 PARITY_MAX_ABS_ERR_FP32 = 1e-7
 PARITY_MAX_ABS_ERR_FP16 = 5e-3
+FP16_IEEE754_MAX = float(torch.finfo(torch.float16).max)  # 65504.0
 MAX_JSON_BYTES = 16 * 1024 * 1024
 MAX_ONNX_BYTES = 256 * 1024 * 1024
 
@@ -136,6 +138,31 @@ def build_extreme_optical_stress_batch(side: int = 64) -> Tuple[np.ndarray, List
     return batch_m11, names
 
 
+def _model_primary_dtype(model: nn.Module) -> torch.dtype:
+    """Return floating-point dtype of first parameter/buffer (default float32)."""
+    for p in model.parameters():
+        if p.is_floating_point():
+            return p.dtype
+    for b in model.buffers():
+        if b.is_floating_point():
+            return b.dtype
+    return torch.float32
+
+
+def _iter_output_tensors(obj: Any) -> List[torch.Tensor]:
+    """Recursively collect floating-point tensors from a module's forward output."""
+    if isinstance(obj, torch.Tensor):
+        return [obj] if obj.is_floating_point() else []
+    out: List[torch.Tensor] = []
+    if isinstance(obj, (tuple, list)):
+        for item in obj:
+            out.extend(_iter_output_tensors(item))
+    elif isinstance(obj, Mapping):
+        for item in obj.values():
+            out.extend(_iter_output_tensors(item))
+    return out
+
+
 @torch.no_grad()
 def stress_test_torch_model_extreme_optical(
     model: nn.Module,
@@ -143,12 +170,15 @@ def stress_test_torch_model_extreme_optical(
     side: int = 64,
     check_fp16: bool = False,
 ) -> Dict[str, Any]:
-    """Verify ``0`` NaN/Inf outputs under extreme ``OD=3.5`` folds & ``I=1.0`` Mie glare."""
+    """Verify ``0`` NaN/Inf outputs and IEEE-754 FP16 range (``<= 65504``) under ``OD=3.5`` & ``I=1.0``."""
     batch_np, case_names = build_extreme_optical_stress_batch(side=side)
     x_fp32 = torch.from_numpy(batch_np)
     net = model.eval().cpu()
+    is_half_mod = _model_primary_dtype(net) == torch.float16
 
-    y32 = net(x_fp32)
+    # PB-01: Run FP32 stress on a float32 view when model is already quantized to FP16
+    net_fp32 = copy.deepcopy(net).cpu().eval().float() if is_half_mod else net
+    y32 = net_fp32(x_fp32)
     nonfinite_fp32 = int((~torch.isfinite(y32)).sum().item())
     if nonfinite_fp32 > 0:
         raise ValueError(
@@ -162,29 +192,83 @@ def stress_test_torch_model_extreme_optical(
         "fp32_min": round(float(y32.min().item()), 6),
         "fp32_max": round(float(y32.max().item()), 6),
         "fp16_checked": False,
+        "fp16_check_mode": None,
         "fp16_nonfinite_px": 0,
         "passed": True,
     }
 
-    if check_fp16:
-        # Pure FP16 tensor check (same numerical envelope as WebGPU FP16 shaders / TensorRT FP16)
-        net_fp16 = copy.deepcopy(net).cpu().eval().half()
+    if check_fp16 or is_half_mod:
+        # PB-03: Strictly check native IEEE-754 FP16 OR FP32 intermediate range hooks (<= 65504.0).
+        # NEVER fall back to bfloat16 autocast (exponent 3.4e38 hides FP16 overflow > 65504!).
+        net_fp16 = net if is_half_mod else copy.deepcopy(net_fp32).cpu().eval().half()
         x_fp16 = x_fp32.half()
+
+        overflow_layers: List[str] = []
+        max_inter_abs = 0.0
+
+        def _run_with_ieee754_hooks(target_net: nn.Module, x_in: torch.Tensor) -> torch.Tensor:
+            nonlocal max_inter_abs
+            handles = []
+
+            def _make_hook(mod_name: str):
+                def _hook(_mod: nn.Module, _inp: Any, out: Any) -> None:
+                    nonlocal max_inter_abs
+                    for t in _iter_output_tensors(out):
+                        if t.numel() == 0:
+                            continue
+                        t_f = t.detach().float()
+                        nf = int((~torch.isfinite(t_f)).sum().item())
+                        peak = float(t_f.abs().max().item()) if nf == 0 else float("inf")
+                        if peak > max_inter_abs:
+                            max_inter_abs = peak
+                        if nf > 0 or peak > FP16_IEEE754_MAX:
+                            overflow_layers.append(f"{mod_name}(nf={nf},max={peak:.3g})")
+
+                return _hook
+
+            for m_name, sub_m in target_net.named_modules():
+                if not m_name:
+                    continue
+                handles.append(sub_m.register_forward_hook(_make_hook(m_name)))
+            try:
+                return target_net(x_in)
+            finally:
+                for h in handles:
+                    h.remove()
+
+        fp16_mode = "native_fp16"
         try:
-            y16 = net_fp16(x_fp16)
+            y16 = _run_with_ieee754_hooks(net_fp16, x_fp16)
+            nf16 = int((~torch.isfinite(y16)).sum().item())
+            y16_f = y16.float()
         except RuntimeError:
-            # Fallback to CPU bf16/fp16 autocast if an op lacks CPU float16 kernel
-            with torch.autocast("cpu", dtype=torch.bfloat16):
-                y16 = net(x_fp32).to(dtype=torch.float16)
-        nf16 = int((~torch.isfinite(y16)).sum().item())
+            # Missing CPU half kernel (e.g., ReflectionPad2d/InstanceNorm2d): audit FP32 forward
+            # with strict IEEE-754 FP16 range hooks (abs <= 65504.0) on EVERY intermediate layer!
+            fp16_mode = "fp32_ieee754_range_hooks"
+            overflow_layers.clear()
+            max_inter_abs = 0.0
+            y32_chk = _run_with_ieee754_hooks(net_fp32, x_fp32)
+            y16 = y32_chk.to(dtype=torch.float16)
+            nf16 = int((~torch.isfinite(y16)).sum().item())
+            y16_f = y16.float()
+
+        y_peak = float(y16_f.abs().max().item()) if (y16_f.numel() > 0 and nf16 == 0) else float("inf")
+        if y_peak > max_inter_abs:
+            max_inter_abs = y_peak
+
         res["fp16_checked"] = True
+        res["fp16_check_mode"] = fp16_mode
         res["fp16_nonfinite_px"] = nf16
-        if nf16 > 0:
+        res["fp16_overflow_layers"] = overflow_layers[:8]
+        if nf16 > 0 or overflow_layers or (not math.isfinite(max_inter_abs)) or max_inter_abs > FP16_IEEE754_MAX:
             raise ValueError(
-                f"Extreme optical FP16 stress test FAILED for {type(model).__name__}: {nf16} non-finite pixels!"
+                f"Extreme optical FP16 stress test FAILED for {type(model).__name__} "
+                f"(mode={fp16_mode}, nonfinite_px={nf16}, max_abs={max_inter_abs:.3g}, "
+                f"overflow_layers={overflow_layers[:4]})!"
             )
-        res["fp16_min"] = round(float(y16.float().min().item()), 6)
-        res["fp16_max"] = round(float(y16.float().max().item()), 6)
+        res["fp16_max_intermediate_abs"] = round(float(max_inter_abs), 6)
+        res["fp16_min"] = round(float(y16_f.min().item()), 6)
+        res["fp16_max"] = round(float(y16_f.max().item()), 6)
     return res
 
 
@@ -266,7 +350,16 @@ def stress_test_onnx_extreme_optical(
 
     if reference_model is not None:
         with torch.no_grad():
-            y_ref = reference_model.eval().cpu()(torch.from_numpy(batch_np)).float().numpy()
+            ref_net = reference_model.eval().cpu()
+            ref_dtype = _model_primary_dtype(ref_net)
+            x_ref = torch.from_numpy(batch_np).to(dtype=ref_dtype)
+            if ref_dtype == torch.float16:
+                try:
+                    y_ref = ref_net(x_ref).float().numpy()
+                except RuntimeError:
+                    y_ref = copy.deepcopy(ref_net).float()(torch.from_numpy(batch_np)).float().numpy()
+            else:
+                y_ref = ref_net(x_ref).float().numpy()
         parity_err = float(np.max(np.abs(y_onnx.astype(np.float32) - y_ref)))
         out_report["torch_onnx_max_abs_err"] = float(parity_err)
         if parity_err > float(max_parity_err):
@@ -283,6 +376,8 @@ def _infer_model_factory_from_state_dict(
     sd: Mapping[str, torch.Tensor],
     meta: Mapping[str, Any],
     track: str,
+    *,
+    require_explicit_student_gate_mode: bool = False,
 ) -> Tuple[Callable[[], nn.Module], Dict[str, Any]]:
     """Infer exact model constructor & primitive metadata from tensor keys/shapes."""
     keys = set(sd.keys())
@@ -294,7 +389,22 @@ def _infer_model_factory_from_state_dict(
         stem_w = sd.get("stem1.fused_conv.weight", sd.get("stem1.conv.weight"))
         c1 = int(stem_w.shape[0]) if stem_w is not None else (16 if arch in ("MicroHEWebGPU", "micro_webgpu") else 32)
         is_micro = (arch in ("MicroHEWebGPU", "micro_webgpu")) or (arch not in ("RepAttoHE", "repatto_he") and c1 <= 16)
-        gate_mode = str(meta.get("gate_mode", "glu"))
+        raw_gm = meta.get("gate_mode")
+        if raw_gm is None or not str(raw_gm).strip():
+            if require_explicit_student_gate_mode:
+                raise ValueError(
+                    f"PB-05 FAIL-CLOSED: Student checkpoint for track={track!r} is missing explicit "
+                    "'gate_mode' metadata ('glu' or 'simple'). SimpleGate and BoundedGLU share identical "
+                    "state_dict keys; refusing to silently guess activation!"
+                )
+            gate_mode = "glu"
+        else:
+            gm_norm = str(raw_gm).strip().lower()
+            if gm_norm == "bounded_glu":
+                gm_norm = "glu"
+            if gm_norm not in ("glu", "simple"):
+                raise ValueError(f"Unsupported student gate_mode={raw_gm!r}; expected 'glu' or 'simple'")
+            gate_mode = gm_norm
         act_clamp = float(meta.get("act_clamp", 32.0))
         bn_eps = float(meta.get("bn_eps", 1e-3))
         is_fused = bool(meta.get("is_fused", False)) or ("stem1.fused_conv.weight" in keys)
@@ -456,7 +566,7 @@ def _load_source_track_model(
         if isinstance(mod, _BaseEdgeStudent):
             extra_meta.update(
                 {
-                    "gate_mode": str(getattr(mod, "gate_mode", "bounded_glu")),
+                    "gate_mode": str(getattr(mod, "gate_mode", "glu")),
                     "act_clamp": float(getattr(mod, "act_clamp", 32.0)),
                     "bn_eps": float(getattr(mod, "bn_eps", 1e-3)),
                     "is_fused": bool(getattr(mod, "is_fused", False)),
@@ -494,11 +604,24 @@ def _load_source_track_model(
     for k in ("arch", "sr_arch", "mag", "is_fused", "gate_mode", "act_clamp", "bn_eps", "it", "scale", "ngf", "n_blocks"):
         if k in payload and isinstance(payload[k], (bool, int, float, str)):
             meta_in[k] = payload[k]
-    args_d = payload.get("args")
-    if isinstance(args_d, dict):
-        for k in ("arch", "sr_arch", "mag", "gate_mode", "act_clamp", "bn_eps", "scale", "ngf", "n_blocks", "base_ch"):
-            if k in args_d and k not in meta_in and isinstance(args_d[k], (bool, int, float, str)):
-                meta_in[k] = args_d[k]
+    for sub_key in ("metadata", "args"):
+        sub_d = payload.get(sub_key)
+        if isinstance(sub_d, dict):
+            for k in (
+                "arch",
+                "sr_arch",
+                "mag",
+                "is_fused",
+                "gate_mode",
+                "act_clamp",
+                "bn_eps",
+                "scale",
+                "ngf",
+                "n_blocks",
+                "base_ch",
+            ):
+                if k in sub_d and k not in meta_in and isinstance(sub_d[k], (bool, int, float, str)):
+                    meta_in[k] = sub_d[k]
 
     sd_raw: Any = payload
     for ck in ("G_ema", "student_ema", "G", "student", "state_dict"):
@@ -507,13 +630,17 @@ def _load_source_track_model(
             break
     sd = {k: v for k, v in sd_raw.items() if isinstance(v, torch.Tensor)}
 
-    factory, meta = _infer_model_factory_from_state_dict(sd, meta_in, track)
+    factory, meta = _infer_model_factory_from_state_dict(
+        sd, meta_in, track, require_explicit_student_gate_mode=True
+    )
     mod = factory()
     mod.load_state_dict(sd, strict=True)
     mod = mod.cpu().eval()
     if isinstance(mod, _BaseEdgeStudent) and not bool(getattr(mod, "is_fused", False)):
         mod.deploy_fuse()
-        factory, meta = _infer_model_factory_from_state_dict(mod.state_dict(), {**meta, "is_fused": True}, track)
+        factory, meta = _infer_model_factory_from_state_dict(
+            mod.state_dict(), {**meta, "is_fused": True}, track, require_explicit_student_gate_mode=True
+        )
     return mod, factory, meta
 
 
@@ -570,11 +697,19 @@ def export_and_verify_safe_track(
         device="cpu",
     )
 
-    # Forward-pass bit-parity check (< 1e-7 for native FP32!)
+    # Forward-pass bit-parity check (< 1e-7 for native FP32; PB-01 dtype-aligned for FP16!)
     batch_np, _ = build_extreme_optical_stress_batch(side=stress_side)
     x_probe = torch.from_numpy(batch_np[:2])
-    y_orig = src_model.eval()(x_probe).float()
-    y_safe = reloaded.eval()(x_probe).float()
+    src_dtype = _model_primary_dtype(src_model)
+    safe_dtype = _model_primary_dtype(reloaded)
+    y_orig = src_model.eval()(x_probe.to(dtype=src_dtype)).float()
+    if safe_dtype == torch.float16:
+        try:
+            y_safe = reloaded.eval()(x_probe.to(dtype=torch.float16)).float()
+        except RuntimeError:
+            y_safe = copy.deepcopy(reloaded).float().eval()(x_probe).float()
+    else:
+        y_safe = reloaded.eval()(x_probe.to(dtype=safe_dtype)).float()
     max_abs_err = float((y_orig - y_safe).abs().max().item())
     parity_limit = PARITY_MAX_ABS_ERR_FP16 if bool(fp16) else PARITY_MAX_ABS_ERR_FP32
     if not np.isfinite(max_abs_err) or max_abs_err > parity_limit:
@@ -582,12 +717,12 @@ def export_and_verify_safe_track(
             f"Bit-parity check FAILED for {tkey}: max_abs_err={max_abs_err:.3e} > {parity_limit:.3e}"
         )
 
-    # Extreme optical stress test (OD=3.5 folds + I=1.0 Mie glare; FP16 checked for edge students!)
+    # Extreme optical stress test (OD=3.5 folds + I=1.0 Mie glare; FP16 checked for edge students & FP16 exports!)
     is_edge = isinstance(reloaded, _BaseEdgeStudent) or tkey == "LIVE_VIEW_STUDENT"
     stress_report = stress_test_torch_model_extreme_optical(
         reloaded,
         side=stress_side,
-        check_fp16=is_edge,
+        check_fp16=(is_edge or bool(fp16)),
     )
 
     entry: Dict[str, Any] = {
@@ -627,6 +762,7 @@ def export_and_verify_safe_track(
             expected_sha256=onnx_sha,
             side=stress_side,
             reference_model=reloaded,
+            max_parity_err=(PARITY_MAX_ABS_ERR_FP16 if bool(fp16) else 1e-3),
             require_onnxruntime=require_onnxruntime,
         )
         entry["onnx"] = {
@@ -637,6 +773,126 @@ def export_and_verify_safe_track(
         }
 
     return entry
+
+
+def _check_finite_float_list(val: Any, expected_len: int, field_name: str, label: str) -> np.ndarray:
+    if not isinstance(val, list) or len(val) != expected_len:
+        raise ValueError(f"CMCC-v3 {label} missing or malformed {field_name!r} (expected list of length {expected_len})")
+    for item in val:
+        if isinstance(item, bool) or not isinstance(item, (int, float)):
+            raise ValueError(f"CMCC-v3 {label} non-numeric entry in {field_name!r}: {item!r}")
+    arr = np.asarray(val, dtype=np.float64)
+    if not bool(np.isfinite(arr).all()):
+        raise ValueError(f"CMCC-v3 {label} contains non-finite values in {field_name!r}")
+    return arr
+
+
+def _validate_cmcc_profile_doc(doc: Any, label: str) -> None:
+    """Validate complete CMCC-v3 WebGL2 PKG-5 uniform contract (PB-04)."""
+    if not isinstance(doc, dict) or doc.get("schema") != "cmcc_v3_webgl2":
+        raise ValueError(f"Invalid CMCC-v3 schema in {label}: expected 'cmcc_v3_webgl2'")
+    if doc.get("transpose_required") is not True:
+        raise ValueError(f"CMCC-v3 profile {label} must declare transpose_required=True")
+    for key in ("u_W_4x_mat3", "u_W_sr_mat3"):
+        mats = doc.get(key)
+        if not isinstance(mats, list) or len(mats) != 6:
+            raise ValueError(f"CMCC-v3 profile {label} missing 6 mat3 uniforms at {key!r}")
+        for m_i, blk in enumerate(mats):
+            _check_finite_float_list(blk, 9, f"{key}[{m_i}]", label)
+        w_mat = unpack_webgl2_mat3_uniforms_to_w_delta(mats)
+        if w_mat.shape != (18, 3) or not bool(np.isfinite(w_mat).all()):
+            raise ValueError(f"CMCC-v3 {key!r} unpacked to non-finite or wrong-shape matrix")
+
+    # Validate PKG-5 WebGL2 display, Beer-Lambert inverse, stain & pH-SLERP uniforms
+    i0_arr = _check_finite_float_list(doc.get("u_I0_display_srgb"), 3, "u_I0_display_srgb", label)
+    if bool(np.any((i0_arr <= 0.0) | (i0_arr > 1.0))):
+        raise ValueError(f"CMCC-v3 {label} u_I0_display_srgb out of (0, 1] range: {i0_arr.tolist()}")
+
+    m10_inv = _check_finite_float_list(doc.get("u_M10_lin_inv"), 9, "u_M10_lin_inv", label).reshape(3, 3)
+    if abs(float(np.linalg.det(m10_inv))) <= 1e-8:
+        raise ValueError(f"CMCC-v3 {label} u_M10_lin_inv is singular")
+
+    for vec_key in ("u_vH_base_lin", "u_vE_base_lin", "u_vH_ph_acid_lin", "u_vH_ph_alk_lin"):
+        v = _check_finite_float_list(doc.get(vec_key), 3, vec_key, label)
+        if float(np.linalg.norm(v)) <= 0.1:
+            raise ValueError(f"CMCC-v3 {label} {vec_key!r} has near-zero norm")
+
+    # Validate 3x3 homogeneous phase-lock matrix (Invariant #1 + PKG-3/5 flat-9)
+    spc_raw = doc.get("S_pc_25x")
+    spc_flat9_raw = doc.get("S_pc_25x_flat9")
+    if spc_raw is None and spc_flat9_raw is None:
+        raise ValueError(f"CMCC-v3 {label} missing required 'S_pc_25x' / 'S_pc_25x_flat9' 3x3 matrix")
+
+    spc_mat: Optional[np.ndarray] = None
+    if spc_raw is not None:
+        if isinstance(spc_raw, list) and len(spc_raw) == 9 and all(not isinstance(r, list) for r in spc_raw):
+            spc_mat = _check_finite_float_list(spc_raw, 9, "S_pc_25x", label).reshape(3, 3)
+        elif isinstance(spc_raw, list) and len(spc_raw) == 3 and all(isinstance(r, list) and len(r) == 3 for r in spc_raw):
+            flat_rows = [x for row in spc_raw for x in row]
+            spc_mat = _check_finite_float_list(flat_rows, 9, "S_pc_25x", label).reshape(3, 3)
+        else:
+            raise ValueError(f"CMCC-v3 {label} 'S_pc_25x' must be a 3x3 nested list or flat 9-float list")
+
+    spc_flat_mat: Optional[np.ndarray] = None
+    if spc_flat9_raw is not None:
+        spc_flat_mat = _check_finite_float_list(spc_flat9_raw, 9, "S_pc_25x_flat9", label).reshape(3, 3)
+
+    if spc_mat is not None and spc_flat_mat is not None:
+        if float(np.max(np.abs(spc_mat - spc_flat_mat))) > 1e-5:
+            raise ValueError(f"CMCC-v3 {label} S_pc_25x and S_pc_25x_flat9 disagree")
+
+    mat_chk = spc_flat_mat if spc_flat_mat is not None else spc_mat
+    assert mat_chk is not None
+    if float(np.max(np.abs(mat_chk[2, :] - np.array([0.0, 0.0, 1.0])))) > 1e-5:
+        raise ValueError(f"CMCC-v3 {label} S_pc_25x bottom homogeneous row must be [0, 0, 1]")
+
+
+def _validate_master_clinical_gate_pass(doc: Mapping[str, Any]) -> Tuple[bool, List[str]]:
+    """Strictly validate a full 4-track + CMCC-v3 master clinical gate verdict (PB-02)."""
+    reasons: List[str] = []
+    if doc.get("schema_version") != MASTER_CLINICAL_GATE_SCHEMA:
+        reasons.append(f"schema_version={doc.get('schema_version')!r} != {MASTER_CLINICAL_GATE_SCHEMA!r}")
+    if str(doc.get("verdict", "")).strip() != VERDICT_PASS:
+        reasons.append(f"verdict={doc.get('verdict')!r} != {VERDICT_PASS!r}")
+    if doc.get("unlock_clinical_studio") is not True:
+        reasons.append(f"unlock_clinical_studio={doc.get('unlock_clinical_studio')!r} is not True")
+
+    req_raw = doc.get("required_tracks")
+    if not isinstance(req_raw, list):
+        reasons.append("required_tracks missing or not a list")
+    else:
+        req_set = {str(t).strip().upper() for t in req_raw}
+        missing_req = [t for t in REQUIRED_TRACKS if t not in req_set]
+        if missing_req:
+            reasons.append(f"required_tracks missing {missing_req}")
+
+    tp = doc.get("tracks_passed")
+    tt = doc.get("tracks_total")
+    if (
+        isinstance(tp, bool)
+        or isinstance(tt, bool)
+        or not isinstance(tp, int)
+        or not isinstance(tt, int)
+        or tp < len(REQUIRED_TRACKS)
+        or tt < len(REQUIRED_TRACKS)
+        or tp < tt
+    ):
+        reasons.append(
+            f"tracks_passed/tracks_total={tp!r}/{tt!r} invalid (need >= {len(REQUIRED_TRACKS)} and tracks_passed >= tracks_total)"
+        )
+
+    blocking_reasons = doc.get("blocking_reasons")
+    if not isinstance(blocking_reasons, list) or len(blocking_reasons) > 0:
+        reasons.append(f"blocking_reasons must be an empty list, got {blocking_reasons!r}")
+    blocking_checks = doc.get("blocking_checks")
+    if isinstance(blocking_checks, list) and len(blocking_checks) > 0:
+        reasons.append(f"blocking_checks non-empty: {blocking_checks!r}")
+
+    cm = doc.get("cross_mag_continuity")
+    if not isinstance(cm, Mapping) or cm.get("passed") is not True:
+        reasons.append("cross_mag_continuity missing or passed is not True")
+
+    return (len(reasons) == 0), reasons
 
 
 def _bundle_validated_cmcc_profile(
@@ -656,17 +912,7 @@ def _bundle_validated_cmcc_profile(
         src, allowed_root=workspace_root, reject_symlinks=True, max_bytes=MAX_JSON_BYTES
     )
     doc = json.loads(raw_bytes.decode("utf-8"))
-    if not isinstance(doc, dict) or doc.get("schema") != "cmcc_v3_webgl2":
-        raise ValueError(f"Invalid CMCC-v3 schema in {src.name}: expected 'cmcc_v3_webgl2'")
-    if doc.get("transpose_required") is not True:
-        raise ValueError(f"CMCC-v3 profile {src.name} must declare transpose_required=True")
-    for key in ("u_W_4x_mat3", "u_W_sr_mat3"):
-        mats = doc.get(key)
-        if not isinstance(mats, list) or len(mats) != 6:
-            raise ValueError(f"CMCC-v3 profile {src.name} missing 6 mat3 uniforms at {key!r}")
-        w_mat = unpack_webgl2_mat3_uniforms_to_w_delta(mats)
-        if w_mat.shape != (18, 3) or not bool(np.isfinite(w_mat).all()):
-            raise ValueError(f"CMCC-v3 {key!r} unpacked to non-finite or wrong-shape matrix")
+    _validate_cmcc_profile_doc(doc, src.name)
 
     dst = bundle_dir / "calibration" / "cmcc_webgl2_profile.json"
     _atomic_write_bytes(dst, lambda p: p.write_bytes(raw_bytes))
@@ -701,10 +947,10 @@ def _bundle_validated_clinical_gate_verdict(
         raise ValueError(f"Invalid CLINICAL_GATE_VERDICT.json in {src.name}: missing string 'verdict'")
 
     verdict = str(doc["verdict"]).strip()
-    is_pass = verdict == VERDICT_PASS
+    is_pass, gate_failures = _validate_master_clinical_gate_pass(doc)
     if not is_pass and not allow_staging_bundle:
         raise ValueError(
-            f"Clinical Gate FAIL-CLOSED: verdict={verdict!r} != {VERDICT_PASS!r}. "
+            f"Clinical Gate FAIL-CLOSED: {'; '.join(gate_failures)}. "
             "Production Clinical Studio bundle blocked (use allow_staging_bundle=True for non-production staging)."
         )
 
@@ -714,7 +960,9 @@ def _bundle_validated_clinical_gate_verdict(
         "relpath": str(dst.relative_to(bundle_dir)),
         "schema_version": str(doc.get("schema_version", "unknown")),
         "verdict": verdict,
+        "unlock_clinical_studio": bool(doc.get("unlock_clinical_studio") is True),
         "passed_clinical_studio_gate": bool(is_pass),
+        "validation_failures": gate_failures,
         "sha256": sha,
         "size_bytes": int(size),
     }
@@ -744,6 +992,24 @@ def build_production_release_bundle(
     bdir.mkdir(parents=True, exist_ok=True)
 
     norm_sources = {str(k).upper(): v for k, v in track_sources.items()}
+    unknown_tracks = sorted(set(norm_sources) - set(REQUIRED_TRACKS))
+    if unknown_tracks:
+        raise ValueError(
+            f"Unknown track keys in track_sources: {unknown_tracks}; allowed tracks={list(REQUIRED_TRACKS)}"
+        )
+    onnx_map = {str(k).upper(): v for k, v in (track_onnx_paths or {}).items()}
+    unknown_onnx = sorted(set(onnx_map) - set(REQUIRED_TRACKS))
+    if unknown_onnx:
+        raise ValueError(
+            f"Unknown track keys in track_onnx_paths: {unknown_onnx}; allowed tracks={list(REQUIRED_TRACKS)}"
+        )
+    fp16_set = {str(t).upper() for t in fp16_tracks}
+    unknown_fp16 = sorted(fp16_set - set(REQUIRED_TRACKS))
+    if unknown_fp16:
+        raise ValueError(
+            f"Unknown track keys in fp16_tracks: {unknown_fp16}; allowed tracks={list(REQUIRED_TRACKS)}"
+        )
+
     missing_tracks = [t for t in REQUIRED_TRACKS if t not in norm_sources]
     if missing_tracks and not allow_staging_bundle:
         raise ValueError(f"Missing required production tracks: {missing_tracks}")
@@ -764,8 +1030,6 @@ def build_production_release_bundle(
     )
 
     # 3) Convert, verify <1e-7 parity & extreme-optical stress-test every track
-    onnx_map = {str(k).upper(): v for k, v in (track_onnx_paths or {}).items()}
-    fp16_set = {str(t).upper() for t in fp16_tracks}
     tracks_manifest: Dict[str, Any] = {}
     for tkey in REQUIRED_TRACKS:
         if tkey not in norm_sources:
@@ -803,7 +1067,7 @@ def build_production_release_bundle(
     }
 
     manifest_path = bdir / "RELEASE_MANIFEST.json"
-    manifest_text = json.dumps(manifest, indent=2, sort_keys=True)
+    manifest_text = json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False)
     _atomic_write_bytes(manifest_path, lambda p: p.write_text(manifest_text, encoding="utf-8"))
     return manifest
 
@@ -846,13 +1110,24 @@ def verify_production_bundle(
     if not hmac.compare_digest(gate_sha.lower(), str(gate_info["sha256"]).lower()):
         raise ValueError("SHA-256 mismatch on bundled CLINICAL_GATE_VERDICT.json")
     gate_doc = json.loads(gate_bytes.decode("utf-8"))
+    if not isinstance(gate_doc, dict):
+        raise ValueError("Bundled CLINICAL_GATE_VERDICT.json must be a JSON object")
     if require_production_gate:
-        if gate_doc.get("verdict") != VERDICT_PASS or manifest.get("clinical_studio_deploy_allowed") is not True:
-            raise ValueError(
-                f"Bundle is NOT approved for Clinical Studio production deployment (verdict={gate_doc.get('verdict')!r})"
+        is_gate_pass, gate_failures = _validate_master_clinical_gate_pass(gate_doc)
+        if (
+            not is_gate_pass
+            or manifest.get("clinical_studio_deploy_allowed") is not True
+            or gate_info.get("passed_clinical_studio_gate") is not True
+            or manifest.get("release_tier") != "PRODUCTION_CLINICAL_STUDIO"
+        ):
+            detail = "; ".join(gate_failures) if gate_failures else (
+                f"release_tier={manifest.get('release_tier')!r}, "
+                f"deploy_allowed={manifest.get('clinical_studio_deploy_allowed')!r}, "
+                f"passed_clinical_studio_gate={gate_info.get('passed_clinical_studio_gate')!r}"
             )
+            raise ValueError(f"Bundle is NOT approved for Clinical Studio production deployment: {detail}")
 
-    # 2) Verify CMCC-v3 profile digest & mat3 integrity
+    # 2) Verify CMCC-v3 profile digest & full PKG-5 WebGL2 uniform contract (PB-04)
     cmcc_info = manifest.get("cmcc_v3")
     if not isinstance(cmcc_info, dict):
         raise ValueError("Missing cmcc_v3 section in RELEASE_MANIFEST.json")
@@ -861,10 +1136,9 @@ def verify_production_bundle(
     if not hmac.compare_digest(cmcc_sha.lower(), str(cmcc_info["sha256"]).lower()):
         raise ValueError("SHA-256 mismatch on bundled cmcc_webgl2_profile.json")
     cmcc_doc = json.loads(cmcc_bytes.decode("utf-8"))
-    if cmcc_doc.get("schema") != "cmcc_v3_webgl2" or cmcc_doc.get("transpose_required") is not True:
-        raise ValueError("Bundled CMCC-v3 profile failed schema/transpose verification")
+    _validate_cmcc_profile_doc(cmcc_doc, cmcc_p.name)
 
-    # 3) Verify every track's Zero-RCE safe weights, manifest, tensors & optional ONNX stress safety
+    # 3) Verify every track's Zero-RCE safe weights, manifest, architecture load & optional ONNX stress
     tracks = manifest.get("tracks")
     if not isinstance(tracks, dict):
         raise ValueError("Missing tracks section in RELEASE_MANIFEST.json")
@@ -877,23 +1151,15 @@ def verify_production_bundle(
     for tkey, tinfo in tracks.items():
         wp = _safe_bundle_member(bdir, tinfo.get("weights_relpath"), allowed_exts=(".pth",))
         mp = _safe_bundle_member(bdir, tinfo.get("manifest_relpath"), allowed_exts=(".json",))
-        verify_safe_weights_manifest(
+        # PB-04: Single-open Zero-TOCTOU SHA-256 + weights_only=True + strict arch instantiation + finiteness
+        _reloaded_mod, _verified_manifest = load_safe_model(
             wp,
-            mp,
+            manifest_path=mp,
             expected_sha256=str(tinfo["sha256"]),
             allowed_root=bdir,
             reject_symlinks=True,
+            device="cpu",
         )
-        # Strict Zero-RCE weights_only=True tensor check
-        w_bytes, _, _ = _read_regular_file_bytes(wp, allowed_root=bdir, reject_symlinks=True, max_bytes=DEFAULT_MAX_WEIGHT_BYTES)
-        sd = torch.load(io.BytesIO(w_bytes), map_location="cpu", weights_only=True)
-        if not isinstance(sd, dict) or not sd:
-            raise ValueError(f"Empty or invalid safe state_dict for track {tkey}")
-        for k, v in sd.items():
-            if type(v) is not torch.Tensor or v.layout != torch.strided:
-                raise ValueError(f"Unsafe tensor entry {k!r} in track {tkey}")
-            if v.is_floating_point() and not bool(torch.isfinite(v).all().item()):
-                raise ValueError(f"Non-finite tensor {k!r} in track {tkey}")
 
         onnx_info = tinfo.get("onnx")
         if isinstance(onnx_info, dict):
@@ -944,7 +1210,7 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
             stress_side=int(args.stress_side),
             require_onnxruntime=bool(args.require_onnxruntime),
         )
-        print(json.dumps(res, indent=2))
+        print(json.dumps(res, indent=2, allow_nan=False))
         return res
 
     if not args.cmcc_profile or not args.clinical_gate_verdict:
@@ -979,7 +1245,7 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
         stress_side=int(args.stress_side),
         require_onnxruntime=bool(args.require_onnxruntime),
     )
-    print(json.dumps(manifest, indent=2))
+    print(json.dumps(manifest, indent=2, allow_nan=False))
     return manifest
 
 

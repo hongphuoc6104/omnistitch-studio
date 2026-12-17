@@ -76,6 +76,15 @@ def _require_finite_1d(vals: Sequence[float], name: str) -> np.ndarray:
         raise ValueError(f"{name} must be non-empty and contain only finite numbers")
     return arr
 
+
+def _require_finite_float(val: Any, name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float, np.number)):
+        raise ValueError(f"{name} must be a finite number, got {val!r}")
+    fv = float(val)
+    if not math.isfinite(fv):
+        raise ValueError(f"{name} must be finite, got {val!r}")
+    return fv
+
 # Okabe-Ito colorblind-safe publication palette (Nature BME / Nature Methods standard)
 OKABE_ITO_PALETTE: Tuple[str, ...] = (
     "#0072B2",  # Blue (Primary / Champion)
@@ -219,6 +228,8 @@ def compute_selective_risk_coverage_curve(
         raise ValueError(f"scores and errors must have equal length >= 2, got ({s.size}, {e.size})")
     if not (bool(np.isfinite(s).all()) and bool(np.isfinite(e).all())):
         raise ValueError("scores and errors must contain only finite numbers")
+    if float(np.min(e)) < 0.0:
+        raise ValueError(f"errors must be non-negative in Selective Risk-Coverage, got min={float(np.min(e))}")
 
     n = int(s.size)
     order = np.argsort(s, kind="mergesort")
@@ -354,8 +365,13 @@ def evaluate_conformal_risk_coverage(
         and bool(np.isfinite(te).all())
     ):
         raise ValueError("Non-finite values detected in val/test Conformal scores or errors")
-    if float(loss_bound) <= 0.0:
-        raise ValueError(f"loss_bound must be > 0, got {loss_bound}")
+    if float(loss_bound) <= 0.0 or not math.isfinite(float(loss_bound)):
+        raise ValueError(f"loss_bound must be finite and > 0, got {loss_bound}")
+    if float(np.min(ve)) < 0.0 or float(np.min(te)) < 0.0:
+        raise ValueError(
+            f"val_errors and test_errors must be non-negative "
+            f"(val_min={float(np.min(ve))}, test_min={float(np.min(te))})"
+        )
 
     val_uids, val_p_scores, val_p_errors = _group_by_patient(vs, ve, [str(p) for p in val_patients])
     test_uids, test_p_scores, test_p_errors = _group_by_patient(ts, te, [str(p) for p in test_patients])
@@ -376,8 +392,9 @@ def evaluate_conformal_risk_coverage(
     )
     tau_hat = float(cal["tau_hat"])
 
-    # 2. Apply fixed val-calibrated tau_hat to unseen test cohort
-    acc_mask = ts <= tau_hat
+    # 2. Apply fixed val-calibrated tau_hat to unseen test cohort (Q1-HO-02: infeasible CRC defers 100%)
+    cal_feasible = bool(cal.get("feasible", False))
+    acc_mask = (ts <= tau_hat) if cal_feasible else np.zeros(ts.size, dtype=bool)
     n_test = int(ts.size)
     n_acc = int(np.sum(acc_mask))
     n_def = n_test - n_acc
@@ -386,19 +403,20 @@ def evaluate_conformal_risk_coverage(
 
     te_clipped = np.clip(te, 0.0, float(loss_bound))
     test_baseline_err = float(np.mean(te))
-    test_acc_cond_err = float(np.mean(te[acc_mask])) if n_acc > 0 else 0.0
-    test_def_cond_err = float(np.mean(te[~acc_mask])) if n_def > 0 else None
-    test_err_red_pct = (
-        (test_baseline_err - test_acc_cond_err) / max(abs(test_baseline_err), 1e-12) * 100.0
-        if (n_acc > 0 and test_baseline_err > 1e-12)
-        else 0.0
-    )
+    test_acc_cond_err: Optional[float] = float(np.mean(te[acc_mask])) if n_acc > 0 else None
+    test_def_cond_err: Optional[float] = float(np.mean(te[~acc_mask])) if n_def > 0 else None
+    if test_acc_cond_err is None:
+        test_err_red_pct: Optional[float] = None
+    elif test_baseline_err > 1e-12:
+        test_err_red_pct = (test_baseline_err - test_acc_cond_err) / max(abs(test_baseline_err), 1e-12) * 100.0
+    else:
+        test_err_red_pct = 0.0
 
     # Patient-equalized test accepted risk matching Angelopoulos CRC objective
     per_pat_test_risk: List[float] = []
     per_pat_test_def: List[float] = []
     for ps_arr, pe_arr in zip(test_p_scores, test_p_errors):
-        p_acc = ps_arr <= tau_hat
+        p_acc = (ps_arr <= tau_hat) if cal_feasible else np.zeros(ps_arr.size, dtype=bool)
         pe_c = np.clip(pe_arr, 0.0, float(loss_bound))
         per_pat_test_risk.append(float(np.mean(np.where(p_acc, pe_c, 0.0))))
         per_pat_test_def.append(float(np.mean(~p_acc)))
@@ -427,17 +445,18 @@ def evaluate_conformal_risk_coverage(
         "calibration_val": cal,
         "test_at_tau_hat": {
             "tau_hat": round(tau_hat, 6),
+            "feasible": cal_feasible,
             "coverage": round(test_cov, 5),
             "deferral_rate": round(test_def_rate, 5),
             "patient_cluster_deferral_rate": round(test_cluster_def, 5),
             "n_accepted": n_acc,
             "n_deferred": n_def,
             "baseline_mean_error": round(test_baseline_err, 6),
-            "accepted_mean_error": round(test_acc_cond_err, 6),
+            "accepted_mean_error": round(test_acc_cond_err, 6) if test_acc_cond_err is not None else None,
             "deferred_mean_error": round(test_def_cond_err, 6) if test_def_cond_err is not None else None,
-            "error_reduction_pct": round(test_err_red_pct, 3),
+            "error_reduction_pct": round(test_err_red_pct, 3) if test_err_red_pct is not None else None,
             "empirical_cluster_risk": round(test_cluster_risk, 6),
-            "empirical_cluster_risk_within_alpha": bool(test_cluster_risk <= float(alpha_cluster) + 1e-9),
+            "empirical_cluster_risk_within_alpha": bool(cal_feasible and (test_cluster_risk <= float(alpha_cluster) + 1e-9)),
             "mean_clipped_loss": round(float(np.mean(np.where(acc_mask, te_clipped, 0.0))), 6),
         },
         "risk_coverage_test": rc_test,
@@ -519,6 +538,131 @@ def _md_cell_escape(text: Any) -> str:
     return s.replace("|", r"\|").replace("`", "'")
 
 
+_NESTED_GATE_REPORT_KEYS = (
+    "tournament_kid",
+    "stain_safety",
+    "unpaired_manifold_parity",
+    "topology_parity",
+    "rbc_eosin_parity",
+    "sr_metrics",
+    "external_metrics",
+)
+
+_NUMERIC_AUX_KEYS: Tuple[str, ...] = (
+    "tissue_lap_var_ratio",
+    "cp_precision",
+    "cp_coverage",
+    "auth_pct",
+    "uot_sinkhorn_divergence",
+    "betti1_glass_artifact",
+    "false_purple_rbc_frac",
+    "frc_sr_band_auc",
+    "frc_hf_halluc_excess",
+    "squirrel_rsp_4x",
+    "psnr_db",
+    "gmacs_384",
+    "fp16_size_kb",
+    "fps",
+)
+
+
+def flatten_clinical_gate_track_report(
+    rep: Mapping[str, Any],
+    *,
+    name: Optional[str] = None,
+    description: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Adapt a nested ``CLINICAL_GATE_VERDICT.json['track_reports'][T]`` report into flat ablation fields (Q1-HO-01)."""
+    flat: Dict[str, Any] = {}
+
+    # 1. Nested Tournament KID (prefer Phikon-v2 primary backbone)
+    t_kid = rep.get("tournament_kid")
+    if isinstance(t_kid, Mapping):
+        pk = t_kid.get("phikon_v2")
+        if not isinstance(pk, Mapping):
+            pk = next((v for v in t_kid.values() if isinstance(v, Mapping) and "kid" in v), None)
+        if isinstance(pk, Mapping):
+            for k in ("kid", "ci_low", "ci_high", "c_eff", "df", "ci_method"):
+                if pk.get(k) is not None:
+                    flat[k] = pk[k]
+            p_delta = pk.get("paired_delta_vs_baseline")
+            if isinstance(p_delta, Mapping) and p_delta.get("delta") is not None:
+                flat["delta_vs_base"] = dict(p_delta)
+
+    # 2. Nested Stain Safety
+    ss = rep.get("stain_safety")
+    if isinstance(ss, Mapping) and ss.get("tissue_lap_var_ratio") is not None:
+        flat["tissue_lap_var_ratio"] = ss["tissue_lap_var_ratio"]
+
+    # 3. Nested Unpaired Manifold Parity (Horvitz-Thompson CP-PRDC + Auth + Debiased UOT)
+    ump = rep.get("unpaired_manifold_parity")
+    if isinstance(ump, Mapping):
+        for k in ("cp_precision", "cp_coverage", "auth_pct", "uot_sinkhorn_divergence"):
+            if ump.get(k) is not None:
+                flat[k] = ump[k]
+
+    # 4. Nested Planar Betti-1 Topology
+    topo = rep.get("topology_parity")
+    if isinstance(topo, Mapping) and topo.get("betti1_glass_artifact_mean_pred") is not None:
+        flat["betti1_glass_artifact"] = topo["betti1_glass_artifact_mean_pred"]
+
+    # 5. Nested HC-04 RBC Eosin Fidelity
+    rbc = rep.get("rbc_eosin_parity")
+    if isinstance(rbc, Mapping) and rbc.get("false_purple_rbc_frac") is not None:
+        flat["false_purple_rbc_frac"] = rbc["false_purple_rbc_frac"]
+
+    # 6. Nested SR Metrics
+    srm = rep.get("sr_metrics")
+    if isinstance(srm, Mapping):
+        for k in ("frc_sr_band_auc", "frc_hf_halluc_excess", "squirrel_rsp_4x", "psnr_db"):
+            if srm.get(k) is not None:
+                flat[k] = srm[k]
+
+    # 7. External Metrics (FPS, compute footprint, and fallback metric slots)
+    ext = rep.get("external_metrics")
+    if isinstance(ext, Mapping):
+        if "kid" not in flat and ext.get("kid_phikon_v2") is not None:
+            flat["kid"] = ext["kid_phikon_v2"]
+        for k in (
+            "fps",
+            "gmacs_384",
+            "fp16_size_kb",
+            "psnr_db",
+            "frc_sr_band_auc",
+            "frc_hf_halluc_excess",
+            "squirrel_rsp_4x",
+            "cp_precision",
+            "cp_coverage",
+            "auth_pct",
+            "uot_sinkhorn_divergence",
+        ):
+            if k not in flat and ext.get(k) is not None:
+                flat[k] = ext[k]
+
+    # 8. Preserve explicit top-level / flat keys (caller overrides always win)
+    for k, v in rep.items():
+        if k not in _NESTED_GATE_REPORT_KEYS and v is not None:
+            flat[k] = v
+
+    if name is not None:
+        flat["name"] = str(name)
+    elif not flat.get("name"):
+        flat["name"] = str(rep.get("model_label") or rep.get("profile") or "track_stage")
+    if description is not None:
+        flat["description"] = str(description)
+    return flat
+
+
+def _validate_delta_mapping(d_obj: Mapping[str, Any], label: str) -> Dict[str, Any]:
+    out = dict(d_obj)
+    if "delta" in out and out["delta"] is not None:
+        out["delta"] = round(_require_finite_float(out["delta"], f"{label}.delta"), 6)
+    for bound_k in ("ci_low", "ci_high"):
+        if bound_k in out and out[bound_k] is not None:
+            out[bound_k] = round(_require_finite_float(out[bound_k], f"{label}.{bound_k}"), 6)
+    return out
+
+
 def build_hierarchical_ablation_table(
     stages: Sequence[Mapping[str, Any]],
     *,
@@ -534,11 +678,13 @@ def build_hierarchical_ablation_table(
 ) -> Dict[str, Any]:
     """Build a hierarchical ablation ladder with patient-clustered KID CIs & paired ΔKID deltas.
 
-    Each stage dict supports either:
+    Each stage dict supports:
     - Live feature evaluation: ``pred_feats``, optional ``pred_patients`` / ``pred_sample_ids``
       (evaluated against shared ``real_feats`` via ``patient_cluster_kid_ci`` and paired
       ``_patient_cluster_paired_kid_delta_ci`` vs both the anchor baseline and previous rung), OR
-    - Pre-computed verified metrics: ``kid``, ``ci_low``, ``ci_high``, ``delta_vs_base``,
+    - Nested ``CLINICAL_GATE_VERDICT.json`` / ``suite_gate_runner`` track reports (passed directly,
+      under ``track_report``, or referenced via ``clinical_gate_verdict_json`` + ``track``), OR
+    - Pre-computed verified flat metrics: ``kid``, ``ci_low``, ``ci_high``, ``delta_vs_base``,
       ``delta_vs_prev``, ``significant_vs_base``, ``tissue_lap_var_ratio``, ``cp_precision``,
       ``cp_coverage``, ``betti1_glass_artifact``, ``verdict``, etc.
     """
@@ -552,6 +698,44 @@ def build_hierarchical_ablation_table(
             return _resolve_contained_path(val, base_dir=base_dir, workspace_root=workspace_root)
         return val
 
+    # Q1-HO-01: Normalize/flatten any nested CLINICAL_GATE_VERDICT / track_report stage entries upfront
+    norm_stages: List[Dict[str, Any]] = []
+    for raw_st in stages:
+        st_d: Dict[str, Any] = dict(raw_st)
+        verdict_json_ref = st_d.get("clinical_gate_verdict_json")
+        if verdict_json_ref is not None:
+            vp = _resolve_contained_path(verdict_json_ref, base_dir=base_dir, workspace_root=workspace_root)
+            vdoc = json.loads(vp.read_text(encoding="utf-8"))
+            if not isinstance(vdoc, Mapping):
+                raise ValueError(f"clinical_gate_verdict_json must be a JSON object: {vp.name}")
+            track_reports = vdoc.get("track_reports")
+            if isinstance(track_reports, Mapping):
+                t_key = str(st_d.get("track") or track_label).strip()
+                rep_obj = track_reports.get(t_key)
+                if rep_obj is None:
+                    t_up = t_key.upper()
+                    rep_obj = next(
+                        (rv for rk, rv in track_reports.items() if str(rk).strip().upper() == t_up),
+                        None,
+                    )
+                if not isinstance(rep_obj, Mapping):
+                    raise ValueError(
+                        f"Track {t_key!r} not found in {vp.name}['track_reports'] (keys={sorted(track_reports.keys())})"
+                    )
+            else:
+                rep_obj = vdoc
+            flat_rep = flatten_clinical_gate_track_report(rep_obj)
+            # Explicit overrides on the stage dict take precedence over loaded report
+            merged = {**flat_rep, **{k: v for k, v in st_d.items() if k not in ("clinical_gate_verdict_json", "track") and v is not None}}
+            st_d = merged
+        elif isinstance(st_d.get("track_report"), Mapping):
+            flat_rep = flatten_clinical_gate_track_report(st_d["track_report"])
+            merged = {**flat_rep, **{k: v for k, v in st_d.items() if k != "track_report" and v is not None}}
+            st_d = merged
+        elif any(k in st_d for k in _NESTED_GATE_REPORT_KEYS):
+            st_d = flatten_clinical_gate_track_report(st_d)
+        norm_stages.append(st_d)
+
     fr_shared: Optional[np.ndarray] = None
     pids_r_shared: Optional[List[str]] = None
     if real_feats is not None:
@@ -562,12 +746,12 @@ def build_hierarchical_ablation_table(
 
     # Pre-scan stages for explicit baseline anchor (defaulting to stage 0 if none marked)
     anchor_idx = 0
-    for i_s, st_s in enumerate(stages):
+    for i_s, st_s in enumerate(norm_stages):
         if bool(st_s.get("is_baseline", False)):
             anchor_idx = i_s
             break
 
-    anchor_st = stages[anchor_idx]
+    anchor_st = norm_stages[anchor_idx]
     anchor_feats: Optional[np.ndarray] = None
     anchor_pids: Optional[List[str]] = None
     anchor_sids: Optional[List[str]] = None
@@ -587,7 +771,7 @@ def build_hierarchical_ablation_table(
             anonymize_patient=False,
         )
     elif anchor_st.get("kid") is not None:
-        anchor_kid = float(anchor_st["kid"])
+        anchor_kid = _require_finite_float(anchor_st["kid"], f"stages[{anchor_idx}].kid")
 
     rows: List[Dict[str, Any]] = []
     prev_feats: Optional[np.ndarray] = None
@@ -595,7 +779,7 @@ def build_hierarchical_ablation_table(
     prev_sids: Optional[List[str]] = None
     prev_kid: Optional[float] = None
 
-    for idx, st in enumerate(stages):
+    for idx, st in enumerate(norm_stages):
         name = str(st.get("name", f"stage_{idx + 1}"))
         desc = str(st.get("description", ""))
         row: Dict[str, Any] = {
@@ -651,9 +835,9 @@ def build_hierarchical_ablation_table(
                 kci = kid_bootstrap_ci(tp, tr, n_boot=int(n_boot), seed=int(seed))
                 row["ci_method"] = "patch_bootstrap_ci"
 
-            row["kid"] = round(float(kci["kid"]), 6)
-            row["ci_low"] = round(float(kci["ci_low"]), 6)
-            row["ci_high"] = round(float(kci["ci_high"]), 6)
+            row["kid"] = round(_require_finite_float(kci["kid"], f"stages[{idx}].kid"), 6)
+            row["ci_low"] = round(_require_finite_float(kci["ci_low"], f"stages[{idx}].ci_low"), 6)
+            row["ci_high"] = round(_require_finite_float(kci["ci_high"], f"stages[{idx}].ci_high"), 6)
 
             def _compute_delta(
                 ref_f: np.ndarray,
@@ -696,58 +880,52 @@ def build_hierarchical_ablation_table(
             if prev_feats is not None and fp_cur.shape == prev_feats.shape:
                 row["delta_vs_prev"] = _compute_delta(prev_feats, prev_pids, prev_sids)
         else:
-            # Pre-computed metrics path (from verified tournament / suite_gate_runner JSON)
+            # Pre-computed metrics path (Q1-HO-03: reject non-finite NaN/Inf floats!)
             if "kid" in st and st["kid"] is not None:
-                row["kid"] = round(float(st["kid"]), 6)
+                row["kid"] = round(_require_finite_float(st["kid"], f"stages[{idx}].kid"), 6)
             if "ci_low" in st and st["ci_low"] is not None:
-                row["ci_low"] = round(float(st["ci_low"]), 6)
+                row["ci_low"] = round(_require_finite_float(st["ci_low"], f"stages[{idx}].ci_low"), 6)
             if "ci_high" in st and st["ci_high"] is not None:
-                row["ci_high"] = round(float(st["ci_high"]), 6)
-            if "c_eff" in st:
+                row["ci_high"] = round(_require_finite_float(st["ci_high"], f"stages[{idx}].ci_high"), 6)
+            if "c_eff" in st and st["c_eff"] is not None:
                 row["c_eff"] = int(st["c_eff"])
-            if "df" in st:
+            if "df" in st and st["df"] is not None:
                 row["df"] = int(st["df"])
+            if "ci_method" in st and st["ci_method"] is not None:
+                row["ci_method"] = str(st["ci_method"])
             if "delta_vs_base" in st and st["delta_vs_base"] is not None:
-                row["delta_vs_base"] = dict(st["delta_vs_base"]) if isinstance(st["delta_vs_base"], Mapping) else {
-                    "delta": round(float(st["delta_vs_base"]), 6),
-                    "significant_better": bool(st.get("significant_vs_base", False)),
-                }
+                if isinstance(st["delta_vs_base"], Mapping):
+                    row["delta_vs_base"] = _validate_delta_mapping(st["delta_vs_base"], f"stages[{idx}].delta_vs_base")
+                else:
+                    row["delta_vs_base"] = {
+                        "delta": round(_require_finite_float(st["delta_vs_base"], f"stages[{idx}].delta_vs_base"), 6),
+                        "significant_better": bool(st.get("significant_vs_base", False)),
+                    }
             elif idx != anchor_idx and anchor_kid is not None and "kid" in row:
                 row["delta_vs_base"] = {
                     "delta": round(float(row["kid"]) - anchor_kid, 6),
                     "significant_better": bool(st.get("significant_vs_base", False)),
                 }
             if "delta_vs_prev" in st and st["delta_vs_prev"] is not None:
-                row["delta_vs_prev"] = dict(st["delta_vs_prev"]) if isinstance(st["delta_vs_prev"], Mapping) else {
-                    "delta": round(float(st["delta_vs_prev"]), 6),
-                    "significant_better": bool(st.get("significant_vs_prev", False)),
-                }
+                if isinstance(st["delta_vs_prev"], Mapping):
+                    row["delta_vs_prev"] = _validate_delta_mapping(st["delta_vs_prev"], f"stages[{idx}].delta_vs_prev")
+                else:
+                    row["delta_vs_prev"] = {
+                        "delta": round(_require_finite_float(st["delta_vs_prev"], f"stages[{idx}].delta_vs_prev"), 6),
+                        "significant_better": bool(st.get("significant_vs_prev", False)),
+                    }
             elif prev_kid is not None and "kid" in row:
                 row["delta_vs_prev"] = {
                     "delta": round(float(row["kid"]) - prev_kid, 6),
                     "significant_better": bool(st.get("significant_vs_prev", False)),
                 }
 
-        # Pass through auxiliary Q1 clinical metrics cleanly
-        for opt_k in (
-            "tissue_lap_var_ratio",
-            "cp_precision",
-            "cp_coverage",
-            "auth_pct",
-            "uot_sinkhorn_divergence",
-            "betti1_glass_artifact",
-            "false_purple_rbc_frac",
-            "frc_sr_band_auc",
-            "frc_hf_halluc_excess",
-            "squirrel_rsp_4x",
-            "psnr_db",
-            "gmacs_384",
-            "fp16_size_kb",
-            "fps",
-            "verdict",
-        ):
+        # Pass through auxiliary Q1 clinical metrics cleanly (strict finite check on numerics)
+        for opt_k in _NUMERIC_AUX_KEYS:
             if opt_k in st and st[opt_k] is not None:
-                row[opt_k] = st[opt_k]
+                row[opt_k] = _require_finite_float(st[opt_k], f"stages[{idx}].{opt_k}")
+        if "verdict" in st and st["verdict"] is not None:
+            row["verdict"] = str(st["verdict"])
 
         rows.append(row)
         if fp_cur is not None:
@@ -1103,8 +1281,15 @@ def render_cross_frc_svg(
         ly = leg_y + 14.0 + 16.0 * idx
         summ = c.get("summary") or {}
         extra = ""
-        if "frc_sr_band_auc" in summ:
-            extra = f" (AUC={summ['frc_sr_band_auc']:.3f}, HF={summ.get('frc_hf_halluc_excess', 0.0):.2f})"
+        auc_val = summ.get("frc_sr_band_auc")
+        if auc_val is not None:
+            auc_f = _require_finite_float(auc_val, f"curves[{idx}].summary.frc_sr_band_auc")
+            hf_val = summ.get("frc_hf_halluc_excess")
+            if hf_val is None:
+                hf_s = "n/a"
+            else:
+                hf_s = f"{_require_finite_float(hf_val, f'curves[{idx}].summary.frc_hf_halluc_excess'):.2f}"
+            extra = f" (AUC={auc_f:.3f}, HF={hf_s})"
         lbl = f"{c.get('label', f'Curve {idx + 1}')}{extra}"
         parts.append(f'  <line x1="{leg_x + 8:.2f}" y1="{ly - 3:.2f}" x2="{leg_x + 24:.2f}" y2="{ly - 3:.2f}" stroke="{_svg_attr(col)}" stroke-width="2.2"/>')
         parts.append(f'  <text x="{leg_x + 30:.2f}" y="{ly:.2f}" font-size="9.5" fill="#1C2833">{_xml_escape(lbl)}</text>')
@@ -1137,8 +1322,11 @@ def render_risk_coverage_svg(
     if not math.isfinite(base_err):
         raise ValueError(f"Non-finite baseline_mean_error: {base_err}")
     tau_op = crc_result["test_at_tau_hat"]
-    if not (math.isfinite(float(tau_op["coverage"])) and math.isfinite(float(tau_op["accepted_mean_error"]))):
-        raise ValueError("Non-finite test_at_tau_hat coordinates in render_risk_coverage_svg")
+    if not math.isfinite(float(tau_op["coverage"])):
+        raise ValueError("Non-finite test_at_tau_hat['coverage'] in render_risk_coverage_svg")
+    tau_acc_err = tau_op.get("accepted_mean_error")
+    if tau_acc_err is not None and not math.isfinite(float(tau_acc_err)):
+        raise ValueError("Non-finite test_at_tau_hat['accepted_mean_error'] in render_risk_coverage_svg")
 
     all_y = list(risks) + list(oracles) + [base_err]
     for ex_i, ex in enumerate(extra_curves or []):
@@ -1204,20 +1392,30 @@ def render_risk_coverage_svg(
     main_pts = _polyline_points([sx(c) for c in covs], [sy(r) for r in risks])
     parts.append(f'  <polyline fill="none" stroke="#0072B2" stroke-width="2.4" points="{main_pts}"/>')
 
-    # Val-calibrated Conformal operating point tau_hat vertical line & dot
+    # Val-calibrated Conformal operating point tau_hat vertical line & dot (Q1-HO-02: omit fake dot if infeasible/0%)
     tau_op = crc_result["test_at_tau_hat"]
-    x_tau = sx(float(tau_op["coverage"]))
-    y_tau = sy(float(tau_op["accepted_mean_error"]))
-    parts.append(
-        f'  <line x1="{x_tau:.2f}" y1="{mt:.2f}" x2="{x_tau:.2f}" y2="{mt + ph:.2f}" '
-        f'stroke="#D55E00" stroke-width="1.3" stroke-dasharray="3,3"/>'
-    )
-    parts.append(f'  <circle cx="{x_tau:.2f}" cy="{y_tau:.2f}" r="4.5" fill="#D55E00" stroke="#FFFFFF" stroke-width="1.2"/>')
-    parts.append(
-        f'  <text x="{max(ml + 85.0, min(x_tau - 6.0, ml + pw - 90.0)):.2f}" y="{mt + 16:.2f}" '
-        f'text-anchor="middle" font-size="9.5" font-weight="bold" fill="#D55E00">'
-        f'CRC tau_hat (cov={100.0 * float(tau_op["coverage"]):.1f}%, -{float(tau_op["error_reduction_pct"]):.1f}%)</text>'
-    )
+    cal_feasible = bool((crc_result.get("calibration_val") or {}).get("feasible", tau_op.get("feasible", True)))
+    n_acc_op = int(tau_op.get("n_accepted", 1 if tau_acc_err is not None else 0))
+    if cal_feasible and tau_acc_err is not None and n_acc_op > 0:
+        x_tau = sx(float(tau_op["coverage"]))
+        y_tau = sy(float(tau_acc_err))
+        err_red_v = float(tau_op.get("error_reduction_pct") or 0.0)
+        parts.append(
+            f'  <line x1="{x_tau:.2f}" y1="{mt:.2f}" x2="{x_tau:.2f}" y2="{mt + ph:.2f}" '
+            f'stroke="#D55E00" stroke-width="1.3" stroke-dasharray="3,3"/>'
+        )
+        parts.append(f'  <circle cx="{x_tau:.2f}" cy="{y_tau:.2f}" r="4.5" fill="#D55E00" stroke="#FFFFFF" stroke-width="1.2"/>')
+        parts.append(
+            f'  <text x="{max(ml + 85.0, min(x_tau - 6.0, ml + pw - 90.0)):.2f}" y="{mt + 16:.2f}" '
+            f'text-anchor="middle" font-size="9.5" font-weight="bold" fill="#D55E00">'
+            f'CRC tau_hat (cov={100.0 * float(tau_op["coverage"]):.1f}%, -{err_red_v:.1f}%)</text>'
+        )
+    else:
+        banner_txt = "CRC infeasible (0% accepted)" if not cal_feasible else "CRC tau_hat (0% accepted)"
+        parts.append(
+            f'  <text x="{ml + pw - 10.0:.2f}" y="{mt + 16:.2f}" '
+            f'text-anchor="end" font-size="9.5" font-weight="bold" fill="#D55E00">{_xml_escape(banner_txt)}</text>'
+        )
 
     # Frame, titles, and metrics legend
     det = crc_result.get("high_error_detection_test") or {}
@@ -1473,7 +1671,7 @@ def build_q1_evidence_pack(
             summary["conformal_risk_coverage"] = {"primary": primary_crc}
 
         rc_json_p = out_p / "selective_risk_coverage.json"
-        rc_json_p.write_text(json.dumps(summary["conformal_risk_coverage"], indent=2), encoding="utf-8")
+        rc_json_p.write_text(json.dumps(summary["conformal_risk_coverage"], indent=2, allow_nan=False), encoding="utf-8")
         summary["artifacts"].append(rc_json_p.name)
 
         rc_svg_p = out_p / "fig_risk_coverage.svg"
@@ -1564,7 +1762,7 @@ def build_q1_evidence_pack(
 
     sum_p = out_p / "q1_evidence_summary.json"
     summary["artifacts"].append(sum_p.name)
-    sum_p.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    sum_p.write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
     return summary
 
 
@@ -1621,7 +1819,7 @@ def build_argparser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_argparser().parse_args(argv)
     if args.print_sample_config:
-        print(json.dumps(sample_q1_pack_config_template(), indent=2))
+        print(json.dumps(sample_q1_pack_config_template(), indent=2, allow_nan=False))
         return 0
     if args.config is None or args.out_dir is None:
         raise SystemExit("ERROR: --config and --out-dir are required (or pass --print-sample-config).")
@@ -1639,7 +1837,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         n_boot=int(args.n_boot),
         seed=int(args.seed),
     )
-    print(json.dumps({"pack_name": res["pack_name"], "artifacts": res["artifacts"]}, indent=2))
+    print(json.dumps({"pack_name": res["pack_name"], "artifacts": res["artifacts"]}, indent=2, allow_nan=False))
     return 0
 
 
