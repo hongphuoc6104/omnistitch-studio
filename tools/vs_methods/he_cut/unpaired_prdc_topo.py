@@ -146,10 +146,19 @@ def compute_cross_patient_prdc_auth(
 
     precision = float(np.sum(wg * np.any(inside_r, axis=1)))
     recall = float(np.sum(wr * np.any(inside_g, axis=1)))
-    # Patient-equalized density: each real patient contributes equal mass to inner ball count
+    # Patient-equalized density with Horvitz-Thompson LOO self-normalization:
+    # Because rad_r[j] is the k-th *cross-patient* radius (p' != p), each ball encloses
+    # same-patient neighbors in addition to k cross-patient neighbors. Normalizing by the
+    # unbiased LOO real-on-real expected ball count keeps cp_density ~= 1.000 under any
+    # patient skew (e.g., 15.4x or 95:5) while reducing identically to 1/k for 1-per-patient.
     real_ball_w = wr * float(n_r)
-    k_eff_r = float(max(1, min(int(k), n_r - 1)))
-    density = float(np.sum(wg * (np.sum(inside_r * real_ball_w[None, :], axis=1) / k_eff_r)))
+    same_p = pr[:, None] == pr[None, :]
+    counts_p = np.sum(same_p, axis=0).astype(np.float64)
+    in_rr_loo = (d_rr <= rad_r[None, :]) & (~np.eye(n_r, dtype=bool))
+    same_scale = np.where(counts_p > 1.0, counts_p / np.maximum(counts_p - 1.0, 1.0), 1.0)
+    pair_scale = np.where(same_p, same_scale[None, :], 1.0)
+    self_den = float(np.sum((wr[:, None] * pair_scale * in_rr_loo) * real_ball_w[None, :]))
+    density = float(np.sum(wg * np.sum(inside_r * real_ball_w[None, :], axis=1)) / max(self_den, 1e-12))
     coverage = float(np.sum(wr * np.any(inside_r, axis=0)))
     f1_pr = float(2.0 * precision * recall / max(precision + recall, 1e-12))
 
@@ -665,8 +674,10 @@ def detect_rbc_mask_from_tho(
     retains both Soret (415 nm, B) and Q-band (540-575 nm, G) absorption while transmitting
     Red (>600 nm), creating ``Delta_heme = (R_wb - max(G_wb, B_wb)) / (L_wb + eps) > 0.10``.
     """
-    arr = np.asarray(tho_rgb_01, dtype=np.float32)
-    if arr.dtype == np.uint8 or float(np.max(arr)) > 2.0:
+    raw = np.asarray(tho_rgb_01)
+    is_u8 = raw.dtype == np.uint8
+    arr = raw.astype(np.float32)
+    if is_u8 or (arr.size > 0 and float(np.max(arr)) > 2.0):
         arr = arr / 255.0
     arr = np.clip(arr, 0.0, 1.0)
     h, w = arr.shape[:2]
@@ -741,9 +752,12 @@ def extract_rbc_eosin_fidelity(
         mask = detect_rbc_mask_from_tho(tho_rgb_01, m_tissue=m_tissue, m_glass=m_glass, mag=mag)
         source = "tho_heme_qband"
     elif he_rgb_01 is not None:
-        p01 = np.asarray(he_rgb_01, dtype=np.float32)
-        if p01.dtype == np.uint8 or float(np.max(p01)) > 2.0:
+        raw_he = np.asarray(he_rgb_01)
+        is_he_u8 = raw_he.dtype == np.uint8
+        p01 = raw_he.astype(np.float32)
+        if is_he_u8 or (p01.size > 0 and float(np.max(p01)) > 2.0):
             p01 = p01 / 255.0
+        p01 = np.clip(p01, 0.0, 1.0)
         r, g, b = p01[..., 0], p01[..., 1], p01[..., 2]
         # Pure bright red-orange RBC signature in H&E (strong green+blue absorption vs red)
         cand = (ce_f > 0.42) & ((r - g) > 0.16) & ((r - b) > 0.08)

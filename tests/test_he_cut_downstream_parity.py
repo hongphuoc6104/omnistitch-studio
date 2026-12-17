@@ -564,6 +564,25 @@ class TestDownstreamParityGate(unittest.TestCase):
         )
         self.assertAlmostEqual(res_mem["auth_pct"], 0.0, places=4)
 
+        # BUG-PRDC-01 regression: severe patient skew (15.4x [77,50,33,22,5] & 95:5) on i.i.d.
+        # same-distribution draws must stay calibrated near cp_density ~= 1.0 (not 7.6x-15x!)
+        skew_counts = [77, 50, 33, 22, 5]
+        skew_centers = rng.normal(size=(5, 16)) * 0.4
+        r_sk = np.vstack([skew_centers[i] + rng.normal(scale=0.25, size=(n, 16)) for i, n in enumerate(skew_counts)])
+        g_sk = np.vstack([skew_centers[i] + rng.normal(scale=0.25, size=(n, 16)) for i, n in enumerate(skew_counts)])
+        p_sk = sum([[f"PS{i}"] * n for i, n in enumerate(skew_counts)], [])
+        res_skew = compute_cross_patient_prdc_auth(r_sk, g_sk, real_patients=p_sk, gen_patients=p_sk, k=5)
+        self.assertGreaterEqual(res_skew["cp_density"], 0.80)
+        self.assertLessEqual(res_skew["cp_density"], 1.25)
+
+        c95 = rng.normal(size=(2, 16)) * 0.4
+        r95 = np.vstack([c95[0] + rng.normal(scale=0.25, size=(95, 16)), c95[1] + rng.normal(scale=0.25, size=(5, 16))])
+        g95 = np.vstack([c95[0] + rng.normal(scale=0.25, size=(95, 16)), c95[1] + rng.normal(scale=0.25, size=(5, 16))])
+        p95 = ["P0"] * 95 + ["P1"] * 5
+        res_95 = compute_cross_patient_prdc_auth(r95, g95, real_patients=p95, gen_patients=p95, k=5)
+        self.assertGreaterEqual(res_95["cp_density"], 0.78)
+        self.assertLessEqual(res_95["cp_density"], 1.25)
+
         # Wired into evaluate_downstream_parity: mode collapse must fail gate even on crisp images!
         reals = [_make_gi_mucosa_phantom(256, 256, mag="10X", seed=30 + i) for i in range(2)]
         rep_col = evaluate_downstream_parity(
@@ -654,6 +673,19 @@ class TestDownstreamParityGate(unittest.TestCase):
         self.assertGreater(int((detected_rbc & rbc_blob).sum()), 200)
         self.assertEqual(int((detected_rbc & lymph_blob).sum()), 0)
         self.assertEqual(int((detected_rbc & collagen_blob).sum()), 0)
+
+        # BUG-PRDC-02 regression: very dark uint8 tile (max <= 2) must divide by 255, yielding 0 FP RBC px
+        dark_u8 = np.zeros((64, 64, 3), dtype=np.uint8)
+        dark_u8[16:48, 16:48, 0] = 2
+        self.assertEqual(int(detect_rbc_mask_from_tho(dark_u8, mag="10X").sum()), 0)
+        dark_he_res = extract_rbc_eosin_fidelity(
+            np.zeros((64, 64), dtype=np.float32),
+            np.full((64, 64), 0.6, dtype=np.float32),
+            he_rgb_01=dark_u8,
+            mag="10X",
+        )
+        self.assertFalse(dark_he_res["has_rbc_regions"])
+        self.assertEqual(dark_he_res["rbc_px"], 0)
 
         # PASS case: Grade-1 bright red-orange Eosin RBCs (high C_E, low C_H)
         spec = MACENKO_PROFILES["10X"]
