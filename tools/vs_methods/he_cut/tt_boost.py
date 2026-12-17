@@ -70,12 +70,398 @@ CTUP_HE_BASIS_INV = np.linalg.inv(np.stack([_VH, _VE, _VR], axis=1)).astype(np.f
 # Canonical CTU_P neutral gray glass chromaticity ratio (luma-normalized)
 DEFAULT_CANONICAL_GLASS_CHROMA: Tuple[float, float, float] = (0.996, 1.005, 0.994)
 
+# CIE Bradford (1985) cone-response & IEC 61966-2-1 sRGB <-> XYZ matrices (BLIND-02 / BLIND-08)
+_BRADFORD_M = np.array(
+    [
+        [0.8951, 0.2664, -0.1614],
+        [-0.7502, 1.7135, 0.0367],
+        [0.0389, -0.0685, 1.0296],
+    ],
+    dtype=np.float64,
+)
+_BRADFORD_MINV = np.linalg.inv(_BRADFORD_M)
+_SRGB_TO_XYZ = np.array(
+    [
+        [0.4124564, 0.3575761, 0.1804375],
+        [0.2126729, 0.7151522, 0.0721750],
+        [0.0193339, 0.1191920, 0.9503041],
+    ],
+    dtype=np.float64,
+)
+_XYZ_TO_SRGB = np.linalg.inv(_SRGB_TO_XYZ)
+
 _VIEW_INDEX_MAP: Dict[int, Tuple[int, ...]] = {
     1: (0,),
     2: (0, 2),                       # {id, rot180}
     4: (0, 1, 2, 3),                 # C4: {id, rot90, rot180, rot270} -> swaps X/Y
     8: (0, 1, 2, 3, 4, 5, 6, 7),     # Full dihedral group D4
 }
+
+
+# =============================================================================
+# 0. Linear Radiance IEC EOTF, Bradford 3x3 CAT & Eyepiece / DCT Optics Guards
+# =============================================================================
+def srgb_to_linear_f32(
+    srgb_01: np.ndarray,
+    gamma_override: Optional[float] = None,
+) -> np.ndarray:
+    """Convert sRGB values in ``[0, 1]`` to linear radiance via IEC 61966-2-1 EOTF."""
+    x = np.clip(
+        np.nan_to_num(np.asarray(srgb_01, dtype=np.float32), nan=0.0, posinf=1.0, neginf=0.0),
+        0.0,
+        1.0,
+    )
+    if gamma_override is not None:
+        g = float(gamma_override)
+        if not math.isfinite(g) or g < 0.25 or g > 4.0:
+            raise ValueError(f"gamma_override must be finite and in [0.25, 4.0], got {gamma_override!r}")
+        if abs(g - 2.2) > 0.05:
+            return np.power(x, g).astype(np.float32)
+    return np.where(x <= 0.04045, x / 12.92, np.power((x + 0.055) / 1.055, 2.4)).astype(np.float32)
+
+
+def linear_to_srgb_f32(
+    lin_01: np.ndarray,
+    gamma_override: Optional[float] = None,
+) -> np.ndarray:
+    """Convert linear radiance in ``[0, 1]`` back to display sRGB via IEC 61966-2-1 OETF."""
+    x = np.clip(
+        np.nan_to_num(np.asarray(lin_01, dtype=np.float32), nan=0.0, posinf=1.0, neginf=0.0),
+        0.0,
+        1.0,
+    )
+    if gamma_override is not None:
+        g = float(gamma_override)
+        if not math.isfinite(g) or g < 0.25 or g > 4.0:
+            raise ValueError(f"gamma_override must be finite and in [0.25, 4.0], got {gamma_override!r}")
+        if abs(g - 2.2) > 0.05:
+            return np.power(x, 1.0 / g).astype(np.float32)
+    return np.where(x <= 0.0031308, 12.92 * x, 1.055 * np.power(x, 1.0 / 2.4) - 0.055).astype(np.float32)
+
+
+def compute_bradford_linear_rgb_cat_3x3(
+    src_white_lin_rgb: Union[np.ndarray, Sequence[float]],
+    tgt_white_lin_rgb: Union[np.ndarray, Sequence[float]] = (1.0, 1.0, 1.0),
+    bounds: Tuple[float, float] = (0.25, 6.00),
+    strength: float = 1.0,
+) -> np.ndarray:
+    """Compute a luminance-neutral 3x3 Bradford cone-response CAT matrix in linear RGB.
+
+    Neutralizes severe under-volted tungsten-halogen casts (``2200K-2800K``, where linear
+    blue radiance drops ``3x-6x`` below red) without clipping at sRGB diagonal WB limits.
+    """
+    ws_raw = np.asarray(src_white_lin_rgb, dtype=np.float64).reshape(-1)
+    wt_raw = np.asarray(tgt_white_lin_rgb, dtype=np.float64).reshape(-1)
+    if ws_raw.size != 3 or wt_raw.size != 3 or not (np.all(np.isfinite(ws_raw)) and np.all(np.isfinite(wt_raw))):
+        raise ValueError("src_white_lin_rgb and tgt_white_lin_rgb must be finite 3-element RGB vectors")
+    lo, hi = float(bounds[0]), float(bounds[1])
+    if not (math.isfinite(lo) and math.isfinite(hi) and 0.0 < lo <= hi):
+        raise ValueError(f"Invalid Bradford gain bounds {bounds!r}")
+
+    ws = np.clip(ws_raw, 0.015, 4.0)
+    wt = np.clip(wt_raw, 0.015, 4.0)
+    ys = max(1e-6, float(0.2126729 * ws[0] + 0.7151522 * ws[1] + 0.0721750 * ws[2]))
+    yt = max(1e-6, float(0.2126729 * wt[0] + 0.7151522 * wt[1] + 0.0721750 * wt[2]))
+    ws_n = ws / ys
+    wt_n = wt / yt
+
+    eff_s = float(np.clip(strength, 0.0, 1.0))
+    lms_s = _BRADFORD_M @ (_SRGB_TO_XYZ @ ws_n)
+    lms_t = _BRADFORD_M @ (_SRGB_TO_XYZ @ wt_n)
+    ratio = np.maximum(lms_t, 1e-6) / np.maximum(lms_s, 1e-6)
+    gains_lms = np.clip(np.power(ratio, eff_s), lo, hi)
+
+    cat = _XYZ_TO_SRGB @ (_BRADFORD_MINV @ np.diag(gains_lms) @ _BRADFORD_M) @ _SRGB_TO_XYZ
+    # Re-normalize so CIE linear luminance at the source white point is strictly invariant
+    mapped_w = cat @ ws_n
+    y_mapped = float(0.2126729 * mapped_w[0] + 0.7151522 * mapped_w[1] + 0.0721750 * mapped_w[2])
+    if math.isfinite(y_mapped) and y_mapped > 1e-6:
+        cat = cat / y_mapped
+    return cat.astype(np.float32)
+
+
+def detect_eyepiece_field_stop_mask(
+    rgb_01: np.ndarray,
+    *,
+    obj_mag: float = 10.0,
+    eyepiece_fn_mm: float = 20.0,
+    pedestal_max_luma: float = 0.16,
+    rim_safety_px: int = 14,
+) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """Detect circular smartphone/C-mount eyepiece field-stop borders (BLIND-05).
+
+    Catches elevated-pedestal dark circular rings (e.g., mobile ISP black floor
+    ``RGB ~ 0.065 > 0.03``) via adaptive center-anchored dark-component extraction,
+    algebraic Kasa circle fitting, and exterior circle-IoU verification, while remaining
+    immune to rectangular WSI warp triangles and internal dark tissue folds.
+
+    Returns ``(field_stop_mask, info)`` where ``field_stop_mask`` is ``True`` on the
+    masked-out circular exterior (+ optical safety rim) and ``False`` inside valid FOV.
+    """
+    if rgb_01.ndim != 3 or rgb_01.shape[2] != 3:
+        raise ValueError(f"Expected RGB image (H, W, 3), got shape {rgb_01.shape}")
+    if not (math.isfinite(float(obj_mag)) and float(obj_mag) > 0.0):
+        raise ValueError(f"obj_mag must be finite and positive, got {obj_mag!r}")
+    if not (math.isfinite(float(eyepiece_fn_mm)) and float(eyepiece_fn_mm) > 0.0):
+        raise ValueError(f"eyepiece_fn_mm must be finite and positive, got {eyepiece_fn_mm!r}")
+    if not (math.isfinite(float(pedestal_max_luma)) and 0.0 < float(pedestal_max_luma) <= 0.5):
+        raise ValueError(f"pedestal_max_luma must be in (0, 0.5], got {pedestal_max_luma!r}")
+    if int(rim_safety_px) < 0:
+        raise ValueError(f"rim_safety_px must be >= 0, got {rim_safety_px!r}")
+
+    h, w = int(rgb_01.shape[0]), int(rgb_01.shape[1])
+    empty_info: Dict[str, Any] = {
+        "is_eyepiece_circle": False,
+        "circle_cx_cy_r": None,
+        "estimated_mpp_from_fn": None,
+        "pedestal_dark_thresh": 0.0,
+        "border_frac": 0.0,
+        "rim_safety_px": 0.0,
+        "circularity": 0.0,
+        "circle_iou": 0.0,
+    }
+    if h < 32 or w < 32:
+        return np.zeros((h, w), dtype=bool), empty_info
+
+    is_u8 = rgb_01.dtype == np.uint8
+    ds = max(1, min(h, w) // 256)
+    hs = min(h, max(64, h // ds)) if h >= 64 else h
+    ws = min(w, max(64, w // ds)) if w >= 64 else w
+    # O(1)-RAM strided proxy before resize/float32 conversion (AGENTS.md Invariant #3)
+    if h * w > 16_000_000 and ds > 1:
+        step_y = max(1, h // (hs * 2))
+        step_x = max(1, w // (ws * 2))
+        sub = np.asarray(rgb_01[::step_y, ::step_x])
+        sm_raw = cv2.resize(sub, (ws, hs), interpolation=cv2.INTER_AREA)
+    else:
+        sm_raw = cv2.resize(np.asarray(rgb_01), (ws, hs), interpolation=cv2.INTER_AREA)
+    sm = (
+        sm_raw.astype(np.float32) / 255.0
+        if is_u8
+        else np.clip(
+            np.nan_to_num(sm_raw.astype(np.float32), nan=0.0, posinf=1.0, neginf=0.0),
+            0.0,
+            1.0,
+        )
+    )
+
+    lum = (0.299 * sm[..., 0] + 0.587 * sm[..., 1] + 0.114 * sm[..., 2]).astype(np.float32)
+    mu5 = cv2.blur(lum, (5, 5), borderType=cv2.BORDER_REPLICATE)
+    std5 = np.sqrt(np.maximum(cv2.blur(lum * lum, (5, 5), borderType=cv2.BORDER_REPLICATE) - mu5 * mu5, 0.0))
+
+    cy0, cy1 = int(hs * 0.30), max(int(hs * 0.30) + 1, int(hs * 0.70))
+    cx0, cx1 = int(ws * 0.30), max(int(ws * 0.30) + 1, int(ws * 0.70))
+    center_med = float(np.median(lum[cy0:cy1, cx0:cx1]))
+    dark_thr = min(float(pedestal_max_luma), max(0.035, center_med * 0.28))
+    empty_info["pedestal_dark_thresh"] = round(dark_thr, 4)
+
+    cand = ((lum <= dark_thr) & (std5 <= 0.025)).astype(np.uint8)
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(cand, connectivity=4)
+    border_ids = (
+        set(np.unique(labels[0, :]).tolist())
+        | set(np.unique(labels[-1, :]).tolist())
+        | set(np.unique(labels[:, 0]).tolist())
+        | set(np.unique(labels[:, -1]).tolist())
+    ) - {0}
+    min_comp = max(32, int(0.002 * hs * ws))
+    core_sm = np.zeros((hs, ws), dtype=np.uint8)
+    for cid in border_ids:
+        if int(stats[cid, cv2.CC_STAT_AREA]) >= min_comp:
+            core_sm[labels == cid] = 1
+
+    valid_sm = (core_sm == 0).astype(np.uint8)
+    dark_corners = (
+        int(core_sm[0, 0] > 0)
+        + int(core_sm[0, -1] > 0)
+        + int(core_sm[-1, 0] > 0)
+        + int(core_sm[-1, -1] > 0)
+    )
+    if float(core_sm.mean()) < 0.06 or int(valid_sm.sum()) < 256 or dark_corners < 2:
+        return np.zeros((h, w), dtype=bool), empty_info
+
+    cnts, _ = cv2.findContours(valid_sm, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    if not cnts:
+        return np.zeros((h, w), dtype=bool), empty_info
+
+    cnt = max(cnts, key=cv2.contourArea)
+    area = float(cv2.contourArea(cnt))
+    perim = float(cv2.arcLength(cnt, True))
+    circularity = (4.0 * math.pi * area) / max(perim * perim, 1.0)
+    empty_info["circularity"] = round(circularity, 4)
+    if circularity < 0.70 or len(cnt) < 24:
+        return np.zeros((h, w), dtype=bool), empty_info
+
+    pts = cnt[:, 0, :].astype(np.float64)
+    not_edge = (pts[:, 0] > 2) & (pts[:, 0] < ws - 3) & (pts[:, 1] > 2) & (pts[:, 1] < hs - 3)
+    if int(not_edge.sum()) < 20:
+        return np.zeros((h, w), dtype=bool), empty_info
+    arc = pts[not_edge]
+
+    # Algebraic Kasa circle fit: x^2 + y^2 = 2*cx*x + 2*cy*y + (r^2 - cx^2 - cy^2)
+    sol, _, _, _ = np.linalg.lstsq(
+        np.column_stack([2.0 * arc[:, 0], 2.0 * arc[:, 1], np.ones(len(arc), dtype=np.float64)]),
+        arc[:, 0] ** 2 + arc[:, 1] ** 2,
+        rcond=None,
+    )
+    cx_s, cy_s = float(sol[0]), float(sol[1])
+    r_sq = float(sol[2] + cx_s * cx_s + cy_s * cy_s)
+    if not (math.isfinite(cx_s) and math.isfinite(cy_s) and math.isfinite(r_sq) and r_sq > 100.0):
+        return np.zeros((h, w), dtype=bool), empty_info
+
+    r_s = math.sqrt(r_sq)
+    if r_s < 0.18 * float(min(hs, ws)) or r_s > 0.95 * math.hypot(float(hs), float(ws)):
+        return np.zeros((h, w), dtype=bool), empty_info
+    if not (-0.25 * ws <= cx_s <= 1.25 * ws and -0.25 * hs <= cy_s <= 1.25 * hs):
+        return np.zeros((h, w), dtype=bool), empty_info
+
+    med_rad_err = float(np.median(np.abs(np.hypot(arc[:, 0] - cx_s, arc[:, 1] - cy_s) - r_s)))
+    if med_rad_err > max(3.5, 0.04 * r_s):
+        return np.zeros((h, w), dtype=bool), empty_info
+
+    # Verify fitted circle exterior genuinely matches the border-connected dark ring
+    yy_s, xx_s = np.ogrid[0:hs, 0:ws]
+    circ_ext_sm = np.hypot(xx_s.astype(np.float64) - cx_s, yy_s.astype(np.float64) - cy_s) >= r_s
+    dark_bool = core_sm > 0
+    inter = int((circ_ext_sm & dark_bool).sum())
+    union = int((circ_ext_sm | dark_bool).sum())
+    circle_iou = float(inter) / float(max(1, union))
+    empty_info["circle_iou"] = round(circle_iou, 4)
+    if circle_iou < 0.65:
+        return np.zeros((h, w), dtype=bool), empty_info
+
+    sx, sy = float(w) / float(ws), float(h) / float(hs)
+    cx_f = (cx_s + 0.5) * sx - 0.5
+    cy_f = (cy_s + 0.5) * sy - 0.5
+    r_f = r_s * 0.5 * (sx + sy)
+    mpp_fn = (1000.0 * float(eyepiece_fn_mm)) / (float(obj_mag) * max(2.0 * r_f, 1.0))
+    eff_rim = max(float(rim_safety_px), 0.04 * r_f) if int(rim_safety_px) > 0 else 0.0
+
+    yy, xx = np.ogrid[0:h, 0:w]
+    dist = np.hypot(xx.astype(np.float32) - float(cx_f), yy.astype(np.float32) - float(cy_f))
+    field_stop_mask = dist >= max(16.0, float(r_f) - eff_rim)
+
+    info: Dict[str, Any] = {
+        "is_eyepiece_circle": True,
+        "circle_cx_cy_r": [round(float(cx_f), 2), round(float(cy_f), 2), round(float(r_f), 2)],
+        "estimated_mpp_from_fn": round(float(mpp_fn), 4),
+        "pedestal_dark_thresh": round(dark_thr, 4),
+        "border_frac": round(float(field_stop_mask.mean()), 4),
+        "rim_safety_px": round(float(eff_rim), 2),
+        "circularity": round(circularity, 4),
+        "circle_iou": round(circle_iou, 4),
+    }
+    return field_stop_mask, info
+
+
+def compute_dct_clean_laplacian_1to1(
+    img: np.ndarray,
+    mask: Optional[np.ndarray] = None,
+    *,
+    blockiness_threshold: float = 1.30,
+) -> Dict[str, Any]:
+    """Measure 1:1 native sensor Laplacian clarity immune to 8x8 DCT/MJPEG block seams (BLIND-07).
+
+    Strictly obeys AGENTS.md Invariant #2 (native 1:1 sensor pixels, zero downsampling):
+    computes ``cv2.Laplacian`` variance exclusively on pure interior ``8x8`` DCT block
+    pixels (``y % 8 in {2..5}`` and ``x % 8 in {2..5}``, >= 2 px away from all block
+    boundaries) alongside the 8x8 boundary-to-interior step ratio ``dct_blockiness_ratio``.
+    """
+    if not (math.isfinite(float(blockiness_threshold)) and float(blockiness_threshold) > 0.0):
+        raise ValueError(f"blockiness_threshold must be finite and positive, got {blockiness_threshold!r}")
+    arr = np.asarray(img)
+    if arr.ndim == 3 and arr.shape[2] == 3:
+        is_u8 = arr.dtype == np.uint8
+        f64 = arr.astype(np.float64, copy=False)
+        if not np.all(np.isfinite(f64)):
+            raise ValueError("Input image contains non-finite values")
+        if not is_u8 and float(f64.max()) <= 1.0 + 1e-4 and float(f64.min()) >= -1e-4:
+            f64 = f64 * 255.0
+        gray = 0.299 * f64[..., 0] + 0.587 * f64[..., 1] + 0.114 * f64[..., 2]
+    elif arr.ndim == 2:
+        is_u8 = arr.dtype == np.uint8
+        gray = arr.astype(np.float64, copy=False)
+        if not np.all(np.isfinite(gray)):
+            raise ValueError("Input image contains non-finite values")
+        if not is_u8 and float(gray.max()) <= 1.0 + 1e-4 and float(gray.min()) >= -1e-4:
+            gray = gray * 255.0
+    else:
+        raise ValueError(f"Expected 2D grayscale or (H, W, 3) RGB image, got shape {arr.shape}")
+
+    h, w = int(gray.shape[0]), int(gray.shape[1])
+    if mask is not None:
+        m = np.asarray(mask, dtype=bool)
+        if m.shape != (h, w):
+            raise ValueError(f"Mask shape {m.shape} does not match image {(h, w)}")
+        valid = m.copy()
+    else:
+        valid = np.ones((h, w), dtype=bool)
+
+    if h < 8 or w < 8:
+        return {
+            "dct_clean_lap_var_1to1": 0.0,
+            "raw_lap_var_1to1": 0.0,
+            "dct_blockiness_ratio": 1.0,
+            "dct_compression_artifact_detected": False,
+            "lap_inflation_ratio": 1.0,
+            "interior_pixel_count": 0,
+            "seam_mean_step": 0.0,
+            "interior_mean_step": 0.0,
+        }
+
+    # Exclude 1-px outer image border so replicate padding never biases Laplacian variance
+    valid[0, :] = False
+    valid[-1, :] = False
+    valid[:, 0] = False
+    valid[:, -1] = False
+
+    lap = cv2.Laplacian(gray, cv2.CV_64F)
+    raw_lap_var = float(np.var(lap[valid])) if int(valid.sum()) >= 16 else 0.0
+
+    y_mod = np.arange(h) % 8
+    x_mod = np.arange(w) % 8
+    interior_8x8 = ((y_mod >= 2) & (y_mod <= 5))[:, None] & ((x_mod >= 2) & (x_mod <= 5))[None, :]
+    interior_valid = valid & interior_8x8
+    n_int = int(interior_valid.sum())
+    dct_clean_lap_var = float(np.var(lap[interior_valid])) if n_int >= 16 else raw_lap_var
+
+    # 8x8 seam vs interior first-order luminance step ratio (B_8x8)
+    dx = np.abs(gray[:, 1:] - gray[:, :-1])
+    vx = valid[:, 1:] & valid[:, :-1]
+    cx_mod = np.arange(w - 1) % 8
+    sx_mask = vx & (cx_mod == 7)[None, :]
+    ix_mask = vx & ((cx_mod >= 1) & (cx_mod <= 5))[None, :]
+
+    dy = np.abs(gray[1:, :] - gray[:-1, :])
+    vy = valid[1:, :] & valid[:-1, :]
+    ry_mod = np.arange(h - 1) % 8
+    sy_mask = vy & (ry_mod == 7)[:, None]
+    iy_mask = vy & ((ry_mod >= 1) & (ry_mod <= 5))[:, None]
+
+    seam_sum = float(dx[sx_mask].sum()) + float(dy[sy_mask].sum())
+    seam_cnt = int(sx_mask.sum()) + int(sy_mask.sum())
+    int_sum = float(dx[ix_mask].sum()) + float(dy[iy_mask].sum())
+    int_cnt = int(ix_mask.sum()) + int(iy_mask.sum())
+
+    mean_seam = seam_sum / float(seam_cnt) if seam_cnt >= 16 else 0.0
+    mean_int = int_sum / float(int_cnt) if int_cnt >= 16 else 0.0
+    if seam_cnt < 16 or int_cnt < 16 or (mean_seam <= 1e-4 and mean_int <= 1e-4):
+        blockiness_ratio = 1.0
+    else:
+        blockiness_ratio = float((mean_seam + 1e-3) / (mean_int + 1e-3))
+
+    is_blocked = bool(blockiness_ratio >= float(blockiness_threshold) and mean_seam >= 0.25)
+    lap_inflation = float(raw_lap_var / max(dct_clean_lap_var, 1e-6)) if raw_lap_var > 1e-6 else 1.0
+
+    return {
+        "dct_clean_lap_var_1to1": round(dct_clean_lap_var, 4),
+        "raw_lap_var_1to1": round(raw_lap_var, 4),
+        "dct_blockiness_ratio": round(blockiness_ratio, 4),
+        "dct_compression_artifact_detected": is_blocked,
+        "lap_inflation_ratio": round(lap_inflation, 4),
+        "interior_pixel_count": n_int,
+        "seam_mean_step": round(mean_seam, 4),
+        "interior_mean_step": round(mean_int, 4),
+    }
 
 
 # =============================================================================
@@ -191,7 +577,8 @@ def _estimate_clean_glass_mask_proxy(
         if bool(valid_flat.any()):
             l_q70 = float(np.percentile(lum[valid_flat], 70))
             s_q40 = min(0.035, max(0.012, float(np.percentile(std5[valid_flat], 40)) * 1.8))
-            cand = valid_flat & (lum >= max(0.30, l_q70 * 0.86)) & (std5 <= s_q40)
+            cv5 = std5 / np.maximum(mu5, 0.05)
+            cand = valid_flat & (lum >= max(0.28, l_q70 * 0.80)) & (std5 <= s_q40) & (cv5 <= 0.050)
             cand_eroded = cv2.erode(cand.astype(np.uint8), np.ones((ek, ek), np.uint8)) > 0
             if int(cand_eroded.sum()) >= 48:
                 glass = cand_eroded
@@ -222,6 +609,8 @@ def normalize_source_tho_illumination(
     gain_min: float = 0.65,
     gain_max: float = 1.45,
     wb_gain_bounds: Tuple[float, float] = (0.72, 1.38),
+    use_bradford_halogen_cat: bool = True,
+    bradford_bounds: Tuple[float, float] = (0.25, 6.00),
     proxy_ds: int = 8,
     ridge: float = 1e-2,
     min_glass_frac: float = 0.03,
@@ -235,9 +624,12 @@ def normalize_source_tho_illumination(
     Uses blank-free Huber-IRLS 2D quadratic log-luminance fitting strictly on eroded clean
     glass plus a spatially-constant, luminance-neutral lamp chromaticity gain so halogen
     yellow / LED blue microscope drift is neutralized while preserving 100% of local tissue
-    Mie scattering contrast. When ``glass_frac < min_glass_frac`` (e.g. 100% dense tissue),
-    activates the Rank-1 Dry-Tissue Achromatic Mie Ray WB fallback whenever significant lamp
-    chromaticity cast is detected. Supports caller-supplied disk-backed ``out`` memmap.
+    Mie scattering contrast. When severe warm halogen or narrowband lamp cast exceeds
+    standard sRGB diagonal bounds (e.g., under-volted ``2200K-2800K`` halogen, BLIND-02/08),
+    automatically upgrades to linear-radiance IEC EOTF + 3x3 Bradford cone-response CAT.
+    When ``glass_frac < min_glass_frac`` (e.g. 100% dense tissue), activates the Rank-1
+    Dry-Tissue Achromatic Mie Ray WB fallback whenever significant lamp chromaticity cast
+    is detected. Supports caller-supplied disk-backed ``out`` memmap.
     """
     if img_u8.ndim != 3 or img_u8.shape[2] != 3:
         raise ValueError(f"Expected RGB image (H, W, 3), got shape {img_u8.shape}")
@@ -257,7 +649,15 @@ def normalize_source_tho_illumination(
         sm_raw = cv2.resize(sub, (ws, hs), interpolation=cv2.INTER_AREA)
     else:
         sm_raw = cv2.resize(np.asarray(img_u8), (ws, hs), interpolation=cv2.INTER_AREA)
-    sm = (sm_raw.astype(np.float32) / 255.0) if is_u8 else np.clip(sm_raw.astype(np.float32), 0.0, 1.0)
+    sm = (
+        sm_raw.astype(np.float32) / 255.0
+        if is_u8
+        else np.clip(
+            np.nan_to_num(sm_raw.astype(np.float32), nan=0.0, posinf=1.0, neginf=0.0),
+            0.0,
+            1.0,
+        )
+    )
     vm_sm = (
         cv2.resize(valid_mask.astype(np.uint8), (ws, hs), interpolation=cv2.INTER_NEAREST) > 0
         if valid_mask is not None
@@ -271,6 +671,8 @@ def normalize_source_tho_illumination(
     if glass_frac < float(min_glass_frac) or int(glass.sum()) < 48:
         wb_fb = np.ones(3, dtype=np.float32)
         fb_mode = "identity"
+        wb_adapt_mode = "identity"
+        cat_fb: Optional[np.ndarray] = None
         eff_wb = float(np.clip(wb_strength, 0.0, 1.0))
         if allow_dry_mie_wb_fallback and eff_wb > 1e-6:
             # Rank-1 Dry-Tissue Achromatic Mie Ray WB (CARBON §3.2(3)):
@@ -285,7 +687,7 @@ def normalize_source_tho_illumination(
             if int(interior.sum()) >= 64:
                 med_rgb = np.median(sm[interior], axis=0).astype(np.float64)
                 med_lum = max(0.05, float(0.299 * med_rgb[0] + 0.587 * med_rgb[1] + 0.114 * med_rgb[2]))
-                cur_chroma = np.clip(med_rgb / med_lum, 0.25, 2.50)
+                cur_chroma = np.clip(med_rgb / med_lum, 0.18, 2.50)
                 tgt_arr = np.asarray(target_glass_chroma, dtype=np.float64)
                 tgt_lum = max(0.05, float(0.299 * tgt_arr[0] + 0.587 * tgt_arr[1] + 0.114 * tgt_arr[2]))
                 tgt_chroma = tgt_arr / tgt_lum
@@ -293,14 +695,37 @@ def normalize_source_tho_illumination(
                 if float(np.max(np.abs(cur_chroma - tgt_chroma))) > 0.04:
                     raw_wb = np.power(tgt_chroma / cur_chroma, eff_wb)
                     lo_wb, hi_wb = float(wb_gain_bounds[0]), float(wb_gain_bounds[1])
-                    wb_c = np.clip(raw_wb, lo_wb, hi_wb)
-                    wb_lum = max(0.05, float(0.299 * wb_c[0] + 0.587 * wb_c[1] + 0.114 * wb_c[2]))
-                    wb_fb = np.clip(wb_c / wb_lum, lo_wb, hi_wb).astype(np.float32)
+                    chroma_span = float(med_rgb.max() - med_rgb.min())
+                    severe_cast = bool(
+                        use_bradford_halogen_cat
+                        and (float(raw_wb.min()) < lo_wb or float(raw_wb.max()) > hi_wb or chroma_span > 0.18)
+                    )
+                    if severe_cast:
+                        src_lin = srgb_to_linear_f32(med_rgb.astype(np.float32))
+                        tgt_srgb_ref = np.clip(tgt_chroma * med_lum, 0.02, 1.0).astype(np.float32)
+                        tgt_lin = srgb_to_linear_f32(tgt_srgb_ref)
+                        cat_fb = compute_bradford_linear_rgb_cat_3x3(
+                            src_lin, tgt_lin, bounds=bradford_bounds, strength=eff_wb
+                        )
+                        mapped_srgb = linear_to_srgb_f32(np.clip(cat_fb @ src_lin, 0.0, 1.0))
+                        wb_fb = (mapped_srgb / np.maximum(med_rgb.astype(np.float32), 1e-4)).astype(np.float32)
+                        wb_adapt_mode = "bradford_linear_cat"
+                    else:
+                        wb_c = np.clip(raw_wb, lo_wb, hi_wb)
+                        wb_lum = max(0.05, float(0.299 * wb_c[0] + 0.587 * wb_c[1] + 0.114 * wb_c[2]))
+                        wb_fb = np.clip(wb_c / wb_lum, lo_wb, hi_wb).astype(np.float32)
+                        wb_adapt_mode = "srgb_diag_wb"
                     fb_mode = "rank1_dry_mie_wb"
 
         info = {
             "valid_anchor": False,
             "wb_fallback_mode": fb_mode,
+            "wb_adaptation_mode": wb_adapt_mode,
+            "bradford_cat_3x3": (
+                [[round(float(v), 5) for v in row] for row in cat_fb.tolist()]
+                if cat_fb is not None
+                else None
+            ),
             "clean_glass_frac": round(glass_frac, 4),
             "vignette_drop_pct": 0.0,
             "wb_gains": [round(float(x), 4) for x in wb_fb],
@@ -309,6 +734,7 @@ def normalize_source_tho_illumination(
         }
         if fb_mode == "rank1_dry_mie_wb":
             dst_fb = out if out is not None else np.empty((h, w, 3), dtype=(np.uint8 if is_u8 else np.float32))
+            cat_fb_t = cat_fb.T.copy() if cat_fb is not None else None
             for rs in range(0, h, 512):
                 re = min(h, rs + 512)
                 blk_01 = (
@@ -316,7 +742,11 @@ def normalize_source_tho_illumination(
                     if is_u8
                     else np.clip(np.asarray(img_u8[rs:re], dtype=np.float32), 0.0, 1.0)
                 )
-                adj = np.clip(blk_01 * wb_fb[None, None, :], 0.0, 1.0)
+                if cat_fb_t is not None:
+                    lin_blk = srgb_to_linear_f32(blk_01)
+                    adj = linear_to_srgb_f32(np.clip(lin_blk @ cat_fb_t, 0.0, 1.0))
+                else:
+                    adj = np.clip(blk_01 * wb_fb[None, None, :], 0.0, 1.0)
                 if is_u8:
                     dst_fb[rs:re] = np.clip(adj * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
                 else:
@@ -331,10 +761,55 @@ def normalize_source_tho_illumination(
             res_out = np.array(img_u8, copy=True)
         return (res_out, info) if return_info else res_out
 
-    # 1) Huber-IRLS 2D quadratic log-luminance surface fit
+    # 1) Determine whether severe lamp cast warrants linear-radiance Bradford 3x3 CAT (BLIND-02/08)
+    wb_gains = np.ones(3, dtype=np.float32)
+    wb_adapt_mode = "identity"
+    cat_mat: Optional[np.ndarray] = None
+    eff_wb = float(np.clip(wb_strength, 0.0, 1.0))
+    if eff_wb > 1e-6:
+        glass_rgb_med = np.median(sm[glass], axis=0).astype(np.float64)
+        glass_lum = max(0.05, float(0.299 * glass_rgb_med[0] + 0.587 * glass_rgb_med[1] + 0.114 * glass_rgb_med[2]))
+        cur_chroma = np.clip(glass_rgb_med / glass_lum, 0.18, 2.50)
+        tgt_arr = np.asarray(target_glass_chroma, dtype=np.float64)
+        tgt_lum = max(0.05, float(0.299 * tgt_arr[0] + 0.587 * tgt_arr[1] + 0.114 * tgt_arr[2]))
+        tgt_chroma = tgt_arr / tgt_lum
+        raw_wb = np.power(tgt_chroma / cur_chroma, eff_wb)
+        lo_wb, hi_wb = float(wb_gain_bounds[0]), float(wb_gain_bounds[1])
+        glass_chroma_span = float(glass_rgb_med.max() - glass_rgb_med.min())
+        severe_cast = bool(
+            use_bradford_halogen_cat
+            and (float(raw_wb.min()) < lo_wb or float(raw_wb.max()) > hi_wb or glass_chroma_span > 0.18)
+        )
+        if severe_cast:
+            src_lin = srgb_to_linear_f32(glass_rgb_med.astype(np.float32))
+            tgt_srgb_ref = np.clip(tgt_chroma * glass_lum, 0.02, 1.0).astype(np.float32)
+            tgt_lin = srgb_to_linear_f32(tgt_srgb_ref)
+            cat_mat = compute_bradford_linear_rgb_cat_3x3(
+                src_lin, tgt_lin, bounds=bradford_bounds, strength=eff_wb
+            )
+            mapped_srgb = linear_to_srgb_f32(np.clip(cat_mat @ src_lin, 0.0, 1.0))
+            wb_gains = (mapped_srgb / np.maximum(glass_rgb_med.astype(np.float32), 1e-4)).astype(np.float32)
+            wb_adapt_mode = "bradford_linear_cat"
+        else:
+            wb_c = np.clip(raw_wb, lo_wb, hi_wb)
+            # Re-normalize so weighted luminance gain of wb_c == 1.0 (orthogonal to scalar vignette gain)
+            wb_lum = max(0.05, float(0.299 * wb_c[0] + 0.587 * wb_c[1] + 0.114 * wb_c[2]))
+            wb_gains = np.clip(wb_c / wb_lum, lo_wb, hi_wb).astype(np.float32)
+            wb_adapt_mode = "srgb_diag_wb"
+
+    # 2) Huber-IRLS 2D quadratic log-luminance surface fit (linear radiance Y when Bradford CAT active)
     yy, xx = np.meshgrid(np.linspace(-1.0, 1.0, hs), np.linspace(-1.0, 1.0, ws), indexing="ij")
     u, v = xx[glass], yy[glass]
-    y = np.log(np.clip(lum[glass], 0.05, 1.0))
+    if cat_mat is not None:
+        sm_lin = srgb_to_linear_f32(sm)
+        lum_fit = (
+            0.2126729 * sm_lin[..., 0].astype(np.float64)
+            + 0.7151522 * sm_lin[..., 1].astype(np.float64)
+            + 0.0721750 * sm_lin[..., 2].astype(np.float64)
+        )
+        y = np.log(np.clip(lum_fit[glass], 0.015, 1.0))
+    else:
+        y = np.log(np.clip(lum[glass], 0.05, 1.0))
     A = np.stack([np.ones_like(u), u, v, u * u, u * v, v * v], axis=1)
     eff_ridge = float(ridge) * max(1.0, 0.25 / max(glass_frac, 0.01))
     reg = np.diag([0.0, eff_ridge, eff_ridge, eff_ridge, eff_ridge, eff_ridge]) * float(len(u))
@@ -349,26 +824,13 @@ def normalize_source_tho_illumination(
         weights = np.where(res <= delta, 1.0, delta / np.maximum(res, 1e-6))
 
     log_f = coef[0] + coef[1] * xx + coef[2] * yy + coef[3] * xx * xx + coef[4] * xx * yy + coef[5] * yy * yy
-    field_sm = np.clip(np.exp(log_f), 0.15, 1.15).astype(np.float32)
+    if cat_mat is not None:
+        field_lin = np.clip(np.exp(log_f), 0.015, 1.25).astype(np.float32)
+        field_sm = linear_to_srgb_f32(np.clip(field_lin, 0.0, 1.0))
+    else:
+        field_sm = np.clip(np.exp(log_f), 0.15, 1.15).astype(np.float32)
     f_max, f_min = float(field_sm.max()), float(field_sm.min())
     vig_drop = max(0.0, (f_max - f_min) / max(f_max, 1e-6) * 100.0)
-
-    # 2) Clean-glass lamp chromaticity alignment (spatially constant & luminance-neutral)
-    wb_gains = np.ones(3, dtype=np.float32)
-    eff_wb = float(np.clip(wb_strength, 0.0, 1.0))
-    if eff_wb > 1e-6:
-        glass_rgb_med = np.median(sm[glass], axis=0).astype(np.float64)
-        glass_lum = max(0.05, float(0.299 * glass_rgb_med[0] + 0.587 * glass_rgb_med[1] + 0.114 * glass_rgb_med[2]))
-        cur_chroma = np.clip(glass_rgb_med / glass_lum, 0.25, 2.50)
-        tgt_arr = np.asarray(target_glass_chroma, dtype=np.float64)
-        tgt_lum = max(0.05, float(0.299 * tgt_arr[0] + 0.587 * tgt_arr[1] + 0.114 * tgt_arr[2]))
-        tgt_chroma = tgt_arr / tgt_lum
-        raw_wb = np.power(tgt_chroma / cur_chroma, eff_wb)
-        lo_wb, hi_wb = float(wb_gain_bounds[0]), float(wb_gain_bounds[1])
-        wb_c = np.clip(raw_wb, lo_wb, hi_wb)
-        # Re-normalize so weighted luminance gain of wb_c == 1.0 (orthogonal to scalar vignette gain)
-        wb_lum = max(0.05, float(0.299 * wb_c[0] + 0.587 * wb_c[1] + 0.114 * wb_c[2]))
-        wb_gains = np.clip(wb_c / wb_lum, lo_wb, hi_wb).astype(np.float32)
 
     # 3) Row-chunked streaming gain application (zero full-res float32 copies; supports memmap `out`)
     dst = out if out is not None else np.empty((h, w, 3), dtype=(np.uint8 if is_u8 else np.float32))
@@ -377,6 +839,10 @@ def normalize_source_tho_illumination(
     c_f = coef.astype(np.float32)
     t_lum = float(eff_target_luma)
     g_lo, g_hi = float(gain_min), float(gain_max)
+    cat_mat_t = cat_mat.T.copy() if cat_mat is not None else None
+    t_lin = float(srgb_to_linear_f32(np.array([t_lum], dtype=np.float32))[0]) if cat_mat is not None else t_lum
+    g_lin_lo = min(0.35, float(g_lo ** 2.4))
+    g_lin_hi = max(3.80, float(g_hi ** 2.4))
 
     for rs in range(0, h, 512):
         re = min(h, rs + 512)
@@ -389,14 +855,20 @@ def normalize_source_tho_illumination(
             + c_f[4] * (xs * v_blk)
             + c_f[5] * (v_blk * v_blk)
         )
-        s_loc = np.clip(np.exp(log_blk), 0.15, 1.15)
-        g_luma = np.clip(t_lum / s_loc, g_lo, g_hi)[..., None]
         blk_01 = (
             np.asarray(img_u8[rs:re], dtype=np.float32) / 255.0
             if is_u8
             else np.clip(np.asarray(img_u8[rs:re], dtype=np.float32), 0.0, 1.0)
         )
-        adj = np.clip(blk_01 * g_luma * wb_gains[None, None, :], 0.0, 1.0)
+        if cat_mat_t is not None:
+            s_lin = np.clip(np.exp(log_blk), 0.015, 1.25)
+            g_lin = np.clip(t_lin / s_lin, g_lin_lo, g_lin_hi)[..., None]
+            lin_blk = srgb_to_linear_f32(blk_01)
+            adj = linear_to_srgb_f32(np.clip((lin_blk @ cat_mat_t) * g_lin, 0.0, 1.0))
+        else:
+            s_loc = np.clip(np.exp(log_blk), 0.15, 1.15)
+            g_luma = np.clip(t_lum / s_loc, g_lo, g_hi)[..., None]
+            adj = np.clip(blk_01 * g_luma * wb_gains[None, None, :], 0.0, 1.0)
         if is_u8:
             dst[rs:re] = np.clip(adj * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
         else:
@@ -405,6 +877,12 @@ def normalize_source_tho_illumination(
     info = {
         "valid_anchor": True,
         "wb_fallback_mode": "clean_glass_anchor",
+        "wb_adaptation_mode": wb_adapt_mode,
+        "bradford_cat_3x3": (
+            [[round(float(v), 5) for v in row] for row in cat_mat.tolist()]
+            if cat_mat is not None
+            else None
+        ),
         "clean_glass_frac": round(glass_frac, 4),
         "vignette_drop_pct": round(vig_drop, 2),
         "wb_gains": [round(float(x), 4) for x in wb_gains],
@@ -745,6 +1223,8 @@ def compute_optical_trust_bundle(
     *,
     mag: str = "10X",
     max_dust_area: Optional[int] = None,
+    raw_focus_tho_u8: Optional[np.ndarray] = None,
+    border_mask_in: Optional[np.ndarray] = None,
 ) -> OpticalTrustBundle:
     """Compute full pixel-level optical trust maps & JSON summary for clinical QA."""
     if tho_u8.ndim != 3 or tho_u8.shape[2] != 3:
@@ -761,15 +1241,43 @@ def compute_optical_trust_bundle(
     h_in, w_in = int(tho_01.shape[0]), int(tho_01.shape[1])
     h_out, w_out = int(he_01.shape[0]), int(he_01.shape[1])
 
-    # Adaptive tissue/glass masks on source THÔ
+    # Native 1:1 raw sensor pixels strictly preserved for focus & raw border geometry (BLIND-01 / Invariant #2)
+    if raw_focus_tho_u8 is not None:
+        if raw_focus_tho_u8.ndim != 3 or raw_focus_tho_u8.shape != (h_in, w_in, 3):
+            raise ValueError(
+                f"Expected raw_focus_tho_u8 shape {(h_in, w_in, 3)}, got {raw_focus_tho_u8.shape}"
+            )
+        rf_is_u8 = raw_focus_tho_u8.dtype == np.uint8
+        focus_01 = (
+            raw_focus_tho_u8.astype(np.float32) / 255.0
+            if rf_is_u8
+            else np.clip(raw_focus_tho_u8.astype(np.float32), 0.0, 1.0)
+        )
+        focus_u8_eff = (
+            raw_focus_tho_u8 if rf_is_u8 else np.clip(focus_01 * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+        )
+    else:
+        focus_01 = tho_01
+        focus_u8_eff = tho_u8_eff
+
+    # Adaptive tissue/glass masks on (illumination-normalized) source THÔ
     t_tho = torch.from_numpy(np.ascontiguousarray(tho_01.transpose(2, 0, 1))).unsqueeze(0)
     with torch.no_grad():
         mg_t, mt_t = compute_adaptive_tissue_glass_masks(t_tho)
     m_tissue_in = mt_t[0, 0].cpu().numpy() >= 0.35
     m_glass_in = mg_t[0, 0].cpu().numpy() >= 0.50
 
-    # 1) Guard v2 dust/scratch/bubble mask + 3x3 WSI warp border mask
-    wsi_border_in, _ = detect_wsi_warp_border_mask(tho_01)
+    # 1) Guard v2 dust/scratch/bubble mask + 3x3 WSI warp border & circular eyepiece field-stop mask
+    wsi_border_in, _ = detect_wsi_warp_border_mask(focus_01)
+    obj_mag_val = 4.0 if str(mag).strip().upper().startswith("4X") else 10.0
+    eyepiece_mask_in, eyepiece_info = detect_eyepiece_field_stop_mask(focus_01, obj_mag=obj_mag_val)
+    if eyepiece_info["is_eyepiece_circle"]:
+        wsi_border_in = wsi_border_in | eyepiece_mask_in
+    if border_mask_in is not None:
+        bm_in = np.asarray(border_mask_in, dtype=bool)
+        if bm_in.shape != (h_in, w_in):
+            raise ValueError(f"border_mask_in shape {bm_in.shape} does not match {(h_in, w_in)}")
+        wsi_border_in = wsi_border_in | bm_in
     dust_area = resolve_dust_lock_area(max_dust_area, mag=mag)
     art_alpha_in = _compute_isolated_dust_alpha(
         tho_01,
@@ -781,24 +1289,37 @@ def compute_optical_trust_bundle(
     )
     art_mask_in = art_alpha_in >= 0.35
 
-    # Exclude WSI border wedges from tissue statistics
+    # Exclude WSI/eyepiece borders from tissue statistics
     tissue_valid_in = m_tissue_in & (~wsi_border_in) & (~art_mask_in)
 
-    # 2) 1:1 Native Sensor Focus Quality (AGENTS.md Invariant #2)
+    # 2) 1:1 Native Sensor Focus Quality + 8x8 DCT Compression Artifact Guard (AGENTS.md Invariant #2 / BLIND-07)
     tho_gray_f64 = (
-        0.299 * tho_u8_eff[..., 0].astype(np.float64)
-        + 0.587 * tho_u8_eff[..., 1].astype(np.float64)
-        + 0.114 * tho_u8_eff[..., 2].astype(np.float64)
+        0.299 * focus_u8_eff[..., 0].astype(np.float64)
+        + 0.587 * focus_u8_eff[..., 1].astype(np.float64)
+        + 0.114 * focus_u8_eff[..., 2].astype(np.float64)
     )
+    dct_mask_in = tissue_valid_in if int(tissue_valid_in.sum()) >= 64 else (~wsi_border_in)
+    dct_focus = compute_dct_clean_laplacian_1to1(focus_u8_eff, mask=dct_mask_in)
     lap_1to1 = cv2.Laplacian(tho_gray_f64, cv2.CV_64F)
     lap_sq = (lap_1to1 * lap_1to1).astype(np.float32)
-    local_lap_var = cv2.GaussianBlur(lap_sq, (0, 0), sigmaX=12.0, borderType=cv2.BORDER_REPLICATE)
+    if dct_focus["dct_compression_artifact_detected"] and h_in >= 8 and w_in >= 8:
+        # Suppress 8x8 DCT boundary steps in spatial focus map via interior-only normalized blur
+        y_m = np.arange(h_in) % 8
+        x_m = np.arange(w_in) % 8
+        int_w = (((y_m >= 2) & (y_m <= 5))[:, None] & ((x_m >= 2) & (x_m <= 5))[None, :]).astype(np.float32)
+        num_lv = cv2.GaussianBlur(lap_sq * int_w, (0, 0), sigmaX=12.0, borderType=cv2.BORDER_REPLICATE)
+        den_lv = np.maximum(
+            cv2.GaussianBlur(int_w, (0, 0), sigmaX=12.0, borderType=cv2.BORDER_REPLICATE), 1e-4
+        )
+        local_lap_var = (num_lv / den_lv).astype(np.float32)
+    else:
+        local_lap_var = cv2.GaussianBlur(lap_sq, (0, 0), sigmaX=12.0, borderType=cv2.BORDER_REPLICATE)
     ref_lap = 120.0 if str(mag).upper() == "4X" else 45.0
     focus_map_in = (1.0 - np.exp(-local_lap_var / float(ref_lap))).astype(np.float32)
     # Clean open glass has naturally low LapVar — do not penalize clean glass focus
     focus_map_in = np.where(tissue_valid_in, focus_map_in, 1.0).astype(np.float32)
     tissue_lap_1to1 = (
-        tissue_masked_laplacian_var(tho_u8_eff, tissue_valid_in, erode_px=2)
+        tissue_masked_laplacian_var(focus_u8_eff, tissue_valid_in, erode_px=2)
         if int(tissue_valid_in.sum()) >= 32
         else 0.0
     )
@@ -917,8 +1438,12 @@ def compute_optical_trust_bundle(
         "focus_quality": {
             "score": round(focus_score, 4),
             "tissue_lap_var_1to1": round(tissue_lap_1to1, 3),
+            "dct_clean_lap_var_1to1": dct_focus["dct_clean_lap_var_1to1"],
+            "dct_blockiness_ratio": dct_focus["dct_blockiness_ratio"],
+            "dct_compression_artifact_detected": dct_focus["dct_compression_artifact_detected"],
             "low_focus_frac": round(low_focus_frac, 4),
         },
+        "eyepiece_field_stop": eyepiece_info,
         "fold_saturation_mask": {
             "detected": bool(fold_clean.any()),
             "frac": round(fold_frac, 4),
@@ -1103,14 +1628,16 @@ def compute_optical_trust_map(
     mag: str = "10X",
     max_dust_area: Optional[int] = None,
     include_masks: bool = False,
+    raw_focus_tho_u8: Optional[np.ndarray] = None,
+    border_mask_in: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Compute clinical optical trust map ``[H, W]`` (float32 in ``[0, 1]``) + JSON summary.
 
     When ``include_masks=False`` (default), the returned summary dict is strictly
     JSON-serializable (contains ``focus_quality``, ``fold_saturation_mask``,
-    ``dust_scratch_bubble_mask``, and ``epistemic_tta_disagreement`` statistics).
-    Pass ``include_masks=True`` (or use :func:`compute_optical_trust_bundle`) to also
-    receive the boolean/float pixel masks for overlay rendering.
+    ``dust_scratch_bubble_mask``, ``eyepiece_field_stop``, and ``epistemic_tta_disagreement``
+    statistics). Pass ``include_masks=True`` (or use :func:`compute_optical_trust_bundle`) to
+    also receive the boolean/float pixel masks for overlay rendering.
     """
     bundle = compute_optical_trust_bundle(
         tho_u8,
@@ -1118,6 +1645,8 @@ def compute_optical_trust_map(
         tta_var=tta_var,
         mag=mag,
         max_dust_area=max_dust_area,
+        raw_focus_tho_u8=raw_focus_tho_u8,
+        border_mask_in=border_mask_in,
     )
     report: Dict[str, Any] = dict(bundle.summary)
     if include_masks:
@@ -1169,12 +1698,29 @@ def boosted_infer_fov(
         next(model.parameters()).device if next(model.parameters(), None) is not None else _resolve_device("auto")
     )
 
-    # Step 1: Pre-fill WSI 3x3 warped black/white/gray borders with clean glass before G
+    # Step 1: Pre-fill WSI 3x3 warped borders & circular smartphone eyepiece field stops (BLIND-05)
+    eyepiece_info: Dict[str, Any] = {
+        "is_eyepiece_circle": False,
+        "circle_cx_cy_r": None,
+        "estimated_mpp_from_fn": None,
+    }
     if guard_wsi_borders:
         border_core, border_dil = detect_wsi_warp_border_mask(raw_01)
+        obj_mag_val = 4.0 if str(mag).strip().upper().startswith("4X") else 10.0
+        eyepiece_safe, eyepiece_info = detect_eyepiece_field_stop_mask(raw_01, obj_mag=obj_mag_val)
+        if eyepiece_info.get("is_eyepiece_circle") and eyepiece_info.get("circle_cx_cy_r") is not None:
+            cx_e, cy_e, r_e = eyepiece_info["circle_cx_cy_r"]
+            yy_e, xx_e = np.ogrid[0:h_in, 0:w_in]
+            eyepiece_core = (
+                np.hypot(xx_e.astype(np.float32) - float(cx_e), yy_e.astype(np.float32) - float(cy_e))
+                >= float(r_e)
+            )
+            border_core = border_core | eyepiece_core
+            border_dil = border_dil | eyepiece_safe
         work_01, _ = prefill_wsi_warp_borders(raw_01, border_dil)
     else:
         border_core = np.zeros((h_in, w_in), dtype=bool)
+        border_dil = border_core
         work_01 = raw_01.copy()
 
     # Step 2: Illumination flat-fielding + hospital lamp glass white-balance alignment (mag-aware target_luma)
@@ -1183,7 +1729,7 @@ def boosted_infer_fov(
             work_01,
             mag=mag,
             wb_strength=wb_strength,
-            valid_mask=(~border_core),
+            valid_mask=(~border_dil if guard_wsi_borders else ~border_core),
             return_info=True,
         )
     else:
@@ -1274,11 +1820,13 @@ def boosted_infer_fov(
             out_01[rs:re] = np.clip(acc[rs:re] / denom, 0.0, 1.0)
             tta_var_full[rs:re] = var_acc[rs:re] / np.maximum(wsum[rs:re], 1e-8)
 
-        # Step 3: Guard v2 dust/scratch/bubble lock + WSI border restoration
+        # Step 3: Guard v2.1 dust/scratch/bubble lock + WSI/eyepiece border restoration
+        # BLIND-01: pass flat-fielded & white-balanced `work_01` (NOT raw warm Halogen `raw_01`)
+        # so Guard v2.1 chroma/luma gates achieve 100% recall under 2200K-3200K halogen lamps.
         eff_dust = resolve_dust_lock_area(dust_lock, mag=mag)
         if eff_dust > 0:
             out_01 = apply_isolated_micro_dust_lock(
-                raw_01,
+                work_01,
                 out_01,
                 max_dust_area=eff_dust,
                 enable_scratch=True,
@@ -1313,16 +1861,24 @@ def boosted_infer_fov(
         out_final = (
             np.clip(out_01 * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8) if is_u8 else out_01.astype(np.float32)
         )
-        meta: Dict[str, Any] = {"illumination": illum_info, "views": int(views), "tta_mode": tta_mode}
+        meta: Dict[str, Any] = {
+            "illumination": illum_info,
+            "eyepiece_field_stop": eyepiece_info,
+            "views": int(views),
+            "tta_mode": tta_mode,
+        }
         if compute_trust:
-            tho_for_trust = rgb if is_u8 else np.clip(raw_01 * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+            raw_for_focus = rgb if is_u8 else np.clip(raw_01 * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+            work_for_trust = np.clip(work_01 * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
             he_for_trust = out_final if is_u8 else np.clip(out_01 * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
             trust_map, trust_summary = compute_optical_trust_map(
-                tho_for_trust,
+                work_for_trust,
                 he_for_trust,
                 tta_var=(tta_var_full if int(views) > 1 else None),
                 mag=mag,
                 max_dust_area=eff_dust,
+                raw_focus_tho_u8=raw_for_focus,
+                border_mask_in=(border_core if guard_wsi_borders else None),
             )
             meta["trust_summary"] = trust_summary
             meta["trust_map"] = trust_map

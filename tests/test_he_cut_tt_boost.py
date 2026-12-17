@@ -19,21 +19,27 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from tools.vs_methods.he_cut.infer import _compute_isolated_dust_alpha  # noqa: E402
 from tools.vs_methods.he_cut.networks import ResnetGenerator  # noqa: E402
 from tools.vs_methods.he_cut.tt_boost import (  # noqa: E402
     boosted_infer_fov,
     calibrate_patient_conformal_threshold,
+    compute_bradford_linear_rgb_cat_3x3,
+    compute_dct_clean_laplacian_1to1,
     compute_hybrid_hallucination_score,
     compute_optical_trust_bundle,
     compute_optical_trust_map,
     d4_invert_tensor,
     d4_transform_tensor,
+    detect_eyepiece_field_stop_mask,
     detect_wsi_warp_border_mask,
     estimate_static_sensor_dust_map,
+    linear_to_srgb_f32,
     main as tt_boost_main,
     normalize_source_tho_illumination,
     od_equivariant_tta_predict,
     resolve_target_luma,
+    srgb_to_linear_f32,
 )
 
 
@@ -453,6 +459,308 @@ class TestOpticalTTBoost(unittest.TestCase):
         self.assertEqual(crc["empirical_cluster_risk"], 0.0)
         self.assertGreaterEqual(crc["tau_hat"], 0.12)
         self.assertLess(crc["tau_hat"], 0.55)
+
+    def test_blind01_halogen_2400k_guard_v21_dust_lock_and_trust_recall_e2e(self) -> None:
+        """Red->Green E2E proof for BLIND-01: Guard v2.1 & trust map use work_01 under 2400K Halogen."""
+        h, w = 224, 224
+        rng = np.random.default_rng(101)
+        yy, xx = np.meshgrid(np.linspace(-1.0, 1.0, h), np.linspace(-1.0, 1.0, w), indexing="ij")
+        vig = (1.0 - 0.16 * (0.5 * (xx * xx + yy * yy))).astype(np.float32)
+
+        # Physical linear-radiance camera formation: brightfield glass + tissue + isolated r=5px micro-dust
+        t_lin = np.full((h, w, 3), 0.72, dtype=np.float32) + rng.normal(0.0, 0.004, (h, w, 3)).astype(np.float32)
+        tis = ((yy - 0.15) ** 2 + (xx - 0.15) ** 2) <= (0.36 ** 2)
+        mie = (0.28 + 0.10 * np.sin(xx * 48.0) * np.cos(yy * 48.0)).astype(np.float32)
+        t_lin[tis] = np.clip(mie[tis, None], 0.06, 0.55)
+
+        gy, gx = np.ogrid[:h, :w]
+        dust = ((gy - 46) ** 2 + (gx - 48) ** 2) <= 25
+        t_lin[dust] = 0.035
+
+        # True 2400K Planck tungsten-halogen radiance (glass sRGB chroma ~ 0.48 >> 0.08 Guard v2.1 gate)
+        lamp_lin = np.array([1.00, 0.52, 0.16], dtype=np.float32).reshape(1, 1, 3)
+        raw_01 = linear_to_srgb_f32(np.clip(t_lin * vig[..., None] * lamp_lin, 0.0, 1.0))
+        raw_u8 = np.clip(raw_01 * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+
+        # RED baseline: running Guard v2.1 directly on un-normalized raw 2400K Halogen has 0.0% dust recall
+        raw_alpha = _compute_isolated_dust_alpha(
+            raw_01, max_dust_area=2500, min_glass_surround=0.85, feather_px=2, enable_scratch=True, enable_bubble=True
+        )
+        self.assertEqual(float(raw_alpha[dust].max()), 0.0)
+
+        # Mock generator that attempts to stain dark dust specks bright purple & add far-glass lavender haze
+        class _PurpleDustHallucinator(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.dummy = nn.Parameter(torch.zeros(1))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                x01 = (x + 1.0) * 0.5
+                lum = 0.299 * x01[:, 0:1] + 0.587 * x01[:, 1:2] + 0.114 * x01[:, 2:3]
+                is_dark = (lum < 0.52).float()
+                # Lavender-tinted glass [0.76, 0.67, 0.78] vs bright purple hallucinated specks [0.68, 0.14, 0.80]
+                glass_col = torch.tensor([0.76, 0.67, 0.78], device=x.device).view(1, 3, 1, 1)
+                purp_col = torch.tensor([0.68, 0.14, 0.80], device=x.device).view(1, 3, 1, 1)
+                out01 = is_dark * purp_col + (1.0 - is_dark) * glass_col
+                return out01 * 2.0 - 1.0 + 0.0 * self.dummy
+
+        out_u8, meta = boosted_infer_fov(
+            _PurpleDustHallucinator(),
+            raw_u8,
+            mag="10X",
+            tile_in=224,
+            overlap_in=0,
+            views=1,
+            normalize_illum=True,
+            guard_wsi_borders=True,
+            dust_lock=2500,
+            device="cpu",
+            amp=False,
+            compute_trust=True,
+        )
+        # GREEN: Bradford linear CAT neutralized 2400K Halogen, Guard v2.1 got work_01 -> 100% dust lock + dehaze!
+        self.assertEqual(meta["illumination"]["wb_adaptation_mode"], "bradford_linear_cat")
+        out_01 = out_u8.astype(np.float32) / 255.0
+        dust_chroma = float((out_01[dust].max(axis=1) - out_01[dust].min(axis=1)).mean())
+        self.assertLess(dust_chroma, 0.06)
+
+        # Far exterior glass lavender haze neutralized by Guard v2.1 Branch (D) beyond 10X R_margin=64px
+        far_glass = (gy >= 195) & (gy < 220) & (gx >= 5) & (gx < 30)
+        glass_chroma = float((out_01[far_glass].max(axis=1) - out_01[far_glass].min(axis=1)).mean())
+        self.assertLess(glass_chroma, 0.03)
+
+        # Clinical trust map detected the micro-dust speck (using work_01) & preserved 1:1 raw focus
+        tsum = meta["trust_summary"]
+        self.assertTrue(tsum["dust_scratch_bubble_mask"]["detected"])
+        self.assertLess(float(meta["trust_map"][dust].mean()), 0.35)
+        self.assertGreater(float(tsum["focus_quality"]["tissue_lap_var_1to1"]), 10.0)
+
+    def test_blind02_08_bradford_linear_cat_undervolted_halogen_and_0pct_glass(self) -> None:
+        """Red->Green proof for BLIND-02/08: IEC EOTF + Bradford 3x3 CAT defeats 2200K Halogen clipping."""
+        # 1) Exact IEC 61966-2-1 sRGB <-> linear round-trip + Bradford luminance neutrality
+        grid = np.linspace(0.0, 1.0, 257, dtype=np.float32)
+        rt = linear_to_srgb_f32(srgb_to_linear_f32(grid))
+        self.assertLess(float(np.max(np.abs(rt - grid))), 1e-5)
+
+        src_lin = np.array([0.64, 0.29, 0.055], dtype=np.float64)
+        cat = compute_bradford_linear_rgb_cat_3x3(src_lin, (1.0, 1.0, 1.0))
+        self.assertEqual(cat.shape, (3, 3))
+        mapped = cat.astype(np.float64) @ src_lin
+        y_src = 0.2126729 * src_lin[0] + 0.7151522 * src_lin[1] + 0.0721750 * src_lin[2]
+        y_map = 0.2126729 * mapped[0] + 0.7151522 * mapped[1] + 0.0721750 * mapped[2]
+        self.assertAlmostEqual(y_map, y_src, delta=1e-4)
+        self.assertLess(float(mapped.max() - mapped.min()), 1e-3)
+        with self.assertRaises(ValueError):
+            compute_bradford_linear_rgb_cat_3x3(np.array([np.nan, 0.5, 0.2]))
+
+        # 2) Under-volted 2200K Halogen with glass anchor: legacy sRGB WB clips at 1.38 vs Bradford CAT clean
+        hal2200_u8, tis_m, glass_m = _make_vignetted_lamp_tho(
+            h=192, w=224, lamp_rgb=(1.10, 0.72, 0.30), vig_strength=0.22, seed=202
+        )
+        raw_g = hal2200_u8[glass_m].astype(np.float32) / 255.0
+        raw_chroma = float((raw_g.max(axis=1) - raw_g.min(axis=1)).mean())
+        self.assertGreater(raw_chroma, 0.35)
+
+        # RED (legacy clipped diagonal sRGB WB): fails to neutralize warm 2200K Halogen
+        leg_u8, leg_info = normalize_source_tho_illumination(
+            hal2200_u8, mag="10X", use_bradford_halogen_cat=False, return_info=True
+        )
+        leg_g = leg_u8[glass_m].astype(np.float32) / 255.0
+        leg_chroma = float((leg_g.max(axis=1) - leg_g.min(axis=1)).mean())
+        self.assertEqual(leg_info["wb_adaptation_mode"], "srgb_diag_wb")
+        self.assertGreater(leg_chroma, 0.14)
+
+        # GREEN (Bradford linear-RGB 3x3 CAT): glass chroma < 0.025, luma ~ 0.72, Mie contrast preserved
+        cat_u8, cat_info = normalize_source_tho_illumination(
+            hal2200_u8, mag="10X", use_bradford_halogen_cat=True, return_info=True
+        )
+        cat_g = cat_u8[glass_m].astype(np.float32) / 255.0
+        cat_chroma = float((cat_g.max(axis=1) - cat_g.min(axis=1)).mean())
+        cat_glum = 0.299 * cat_g[:, 0] + 0.587 * cat_g[:, 1] + 0.114 * cat_g[:, 2]
+        self.assertEqual(cat_info["wb_adaptation_mode"], "bradford_linear_cat")
+        self.assertIsNotNone(cat_info["bradford_cat_3x3"])
+        self.assertLess(cat_chroma, 0.025)
+        self.assertAlmostEqual(float(cat_glum.mean()), 0.72, delta=0.04)
+
+        raw_t = hal2200_u8[tis_m].astype(np.float32) / 255.0
+        cat_t = cat_u8[tis_m].astype(np.float32) / 255.0
+        raw_tl = 0.299 * raw_t[:, 0] + 0.587 * raw_t[:, 1] + 0.114 * raw_t[:, 2]
+        cat_tl = 0.299 * cat_t[:, 0] + 0.587 * cat_t[:, 1] + 0.114 * cat_t[:, 2]
+        raw_cv = float(raw_tl.std() / max(float(raw_tl.mean()), 1e-6))
+        cat_cv = float(cat_tl.std() / max(float(cat_tl.mean()), 1e-6))
+        self.assertAlmostEqual(cat_cv, raw_cv, delta=raw_cv * 0.10)
+
+        # 3) 0%-glass dense tissue under 2200K Halogen uses Rank-1 Dry-Mie + Bradford CAT; neutral stays bit-exact
+        rng = np.random.default_rng(203)
+        yy, xx = np.meshgrid(np.linspace(-1.0, 1.0, 160), np.linspace(-1.0, 1.0, 160), indexing="ij")
+        mie = np.clip(0.36 + 0.08 * np.sin(xx * 26.0) * np.cos(yy * 26.0) + rng.normal(0.0, 0.04, (160, 160)), 0.14, 0.52)
+        dense_2200 = np.clip(
+            mie[..., None] * np.array([1.18, 0.74, 0.30], dtype=np.float32).reshape(1, 1, 3) * 255.0, 0.0, 255.0
+        ).astype(np.uint8)
+        corr_d, info_d = normalize_source_tho_illumination(dense_2200, mag="10X", return_info=True)
+        self.assertFalse(info_d["valid_anchor"])
+        self.assertEqual(info_d["wb_fallback_mode"], "rank1_dry_mie_wb")
+        self.assertEqual(info_d["wb_adaptation_mode"], "bradford_linear_cat")
+        raw_rb = abs(float(dense_2200[..., 0].mean() - dense_2200[..., 2].mean()))
+        cor_rb = abs(float(corr_d[..., 0].mean() - corr_d[..., 2].mean()))
+        self.assertLess(cor_rb, raw_rb * 0.15)
+
+        neutral_dense = rng.integers(64, 124, size=(128, 128, 3), dtype=np.uint8)
+        out_neut, info_neut = normalize_source_tho_illumination(neutral_dense, return_info=True)
+        self.assertEqual(info_neut["wb_adaptation_mode"], "identity")
+        self.assertTrue(np.array_equal(out_neut, neutral_dense))
+
+    def test_blind05_smartphone_eyepiece_field_stop_elevated_pedestal_and_boosted_infer_e2e(self) -> None:
+        """Red->Green proof for BLIND-05: elevated-pedestal circular eyepiece mask & zero purple border."""
+        h, w = 256, 256
+        cx_t, cy_t, r_t = 128.0, 128.0, 104.0
+        rng = np.random.default_rng(505)
+        yy, xx = np.ogrid[:h, :w]
+        dist = np.hypot(xx.astype(np.float32) - cx_t, yy.astype(np.float32) - cy_t)
+
+        # Smartphone ISP elevated dark floor RGB=[0.065, 0.058, 0.072] (> 0.03 WSI black_thresh!)
+        img_01 = np.empty((h, w, 3), dtype=np.float32)
+        img_01[..., 0] = 0.065
+        img_01[..., 1] = 0.058
+        img_01[..., 2] = 0.072
+        img_01 += rng.normal(0.0, 0.003, (h, w, 3)).astype(np.float32)
+
+        inside = dist < r_t
+        img_01[inside] = 0.72 + rng.normal(0.0, 0.006, (int(inside.sum()), 3)).astype(np.float32)
+        # Central tissue disk inside the eyepiece circle
+        tis_disk = dist < 44.0
+        tex = (0.42 + 0.09 * np.sin(xx * 0.45) * np.cos(yy * 0.45)).astype(np.float32)
+        img_01[tis_disk] = np.broadcast_to(tex[..., None], (h, w, 3))[tis_disk]
+        img_01 = np.clip(img_01, 0.0, 1.0)
+        img_u8 = np.clip(img_01 * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+
+        # RED baseline: detect_wsi_warp_border_mask (black_thresh=0.03) misses 100% of ISP-elevated border
+        wsi_core, _ = detect_wsi_warp_border_mask(img_01)
+        self.assertEqual(int(wsi_core.sum()), 0)
+
+        # GREEN: detect_eyepiece_field_stop_mask catches elevated circle + estimates MPP from FN=20mm @ 10X
+        fs_mask, fs_info = detect_eyepiece_field_stop_mask(
+            img_01, obj_mag=10.0, eyepiece_fn_mm=20.0, pedestal_max_luma=0.16, rim_safety_px=14
+        )
+        self.assertTrue(fs_info["is_eyepiece_circle"])
+        self.assertIsNotNone(fs_info["circle_cx_cy_r"])
+        cx_est, cy_est, r_est = fs_info["circle_cx_cy_r"]
+        self.assertLess(abs(cx_est - cx_t), 3.0)
+        self.assertLess(abs(cy_est - cy_t), 3.0)
+        self.assertLess(abs(r_est - r_t), 3.5)
+        expected_mpp = (1000.0 * 20.0) / (10.0 * (2.0 * r_t))
+        self.assertLess(abs(float(fs_info["estimated_mpp_from_fn"]) - expected_mpp) / expected_mpp, 0.035)
+        self.assertGreaterEqual(float(fs_info["circle_iou"]), 0.85)
+        self.assertTrue(bool(fs_mask[dist >= r_t + 4.0].all()))
+        self.assertFalse(bool(fs_mask[dist <= r_t - 24.0].any()))
+
+        # Negative control: rectangular FOV with single WSI black triangle must NOT trigger circular eyepiece
+        rect_01 = np.full((h, w, 3), 0.72, dtype=np.float32)
+        rect_01[(yy + xx) < 48] = 0.0
+        rect_mask, rect_info = detect_eyepiece_field_stop_mask(rect_01)
+        self.assertFalse(rect_info["is_eyepiece_circle"])
+        self.assertEqual(int(rect_mask.sum()), 0)
+
+        # E2E boosted_infer_fov: generator tries to stain EVERY pixel vivid purple -> border stays unstained!
+        class _AllPurpleStainer(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.dummy = nn.Parameter(torch.zeros(1))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                out01 = torch.tensor([0.58, 0.14, 0.78], device=x.device).view(1, 3, 1, 1).expand_as(x)
+                return out01 * 2.0 - 1.0 + 0.0 * self.dummy
+
+        out_u8, meta = boosted_infer_fov(
+            _AllPurpleStainer(),
+            img_u8,
+            mag="10X",
+            tile_in=256,
+            overlap_in=0,
+            views=1,
+            normalize_illum=True,
+            guard_wsi_borders=True,
+            dust_lock=0,
+            device="cpu",
+            amp=False,
+            compute_trust=True,
+        )
+        self.assertTrue(meta["eyepiece_field_stop"]["is_eyepiece_circle"])
+        out_01 = out_u8.astype(np.float32) / 255.0
+        ext_ring = dist >= (r_t + 4.0)
+        ext_chroma = float((out_01[ext_ring].max(axis=1) - out_01[ext_ring].min(axis=1)).mean())
+        self.assertLess(ext_chroma, 0.03)
+        self.assertLess(float(out_01[ext_ring].mean()), 0.12)
+        self.assertEqual(float(meta["trust_map"][ext_ring].max()), 0.0)
+        self.assertTrue(meta["trust_summary"]["eyepiece_field_stop"]["is_eyepiece_circle"])
+
+    def test_blind07_dct_clean_laplacian_1to1_mjpeg_blockiness_and_trust_integration(self) -> None:
+        """Red->Green proof for BLIND-07: 1:1 interior 8x8 DCT focus defeats MJPEG/JPEG block inflation."""
+        h, w = 192, 192
+        yy, xx = np.meshgrid(np.linspace(0.0, 1.0, h), np.linspace(0.0, 1.0, w), indexing="ij")
+        # Smooth out-of-focus tissue phantom (strong low-frequency gradient so Q=14 creates 8x8 steps)
+        smooth_luma = (
+            128.0
+            + 52.0 * np.sin(xx * 2.0 * np.pi * 2.5) * np.cos(yy * 2.0 * np.pi * 2.0)
+            + 30.0 * np.cos((xx + yy) * 2.0 * np.pi * 1.5)
+        )
+        blur_u8 = cv2.GaussianBlur(np.clip(smooth_luma, 25.0, 230.0).astype(np.uint8), (15, 15), 4.5)
+        blur_rgb = np.stack([blur_u8, blur_u8, blur_u8], axis=-1)
+
+        clean_blur_stats = compute_dct_clean_laplacian_1to1(blur_rgb)
+        self.assertFalse(clean_blur_stats["dct_compression_artifact_detected"])
+        self.assertLess(clean_blur_stats["raw_lap_var_1to1"], 2.5)
+        self.assertLess(clean_blur_stats["dct_blockiness_ratio"], 1.15)
+
+        # Compress blurry frame with harsh JPEG Q=14 (mimicking low-bitrate UVC MJPEG / H.264 stream)
+        ok, enc = cv2.imencode(".jpg", cv2.cvtColor(blur_rgb, cv2.COLOR_RGB2BGR), [int(cv2.IMWRITE_JPEG_QUALITY), 14])
+        self.assertTrue(ok)
+        jpg_bgr = cv2.imdecode(enc, cv2.IMREAD_COLOR)
+        jpg_rgb = cv2.cvtColor(jpg_bgr, cv2.COLOR_BGR2RGB)
+
+        # RED -> GREEN: raw 1:1 LapVar inflates >10x, while DCT-clean 1:1 exposes true blur + blockiness
+        dct_stats = compute_dct_clean_laplacian_1to1(jpg_rgb)
+        self.assertGreater(dct_stats["raw_lap_var_1to1"], clean_blur_stats["raw_lap_var_1to1"] * 5.0)
+        self.assertTrue(dct_stats["dct_compression_artifact_detected"])
+        self.assertGreater(dct_stats["dct_blockiness_ratio"], 2.0)
+        self.assertGreater(dct_stats["lap_inflation_ratio"], 10.0)
+        self.assertLess(dct_stats["dct_clean_lap_var_1to1"], dct_stats["raw_lap_var_1to1"] * 0.15)
+
+        # Negative control: genuinely sharp uncompressed tissue has blockiness ~ 1.0 & high dct_clean_lap_var
+        rng = np.random.default_rng(707)
+        sharp_luma = np.clip(
+            128.0
+            + 38.0 * np.sin(np.arange(w)[None, :] * 0.93) * np.cos(np.arange(h)[:, None] * 0.87)
+            + rng.normal(0.0, 5.0, (h, w)),
+            10.0,
+            245.0,
+        ).astype(np.uint8)
+        sharp_rgb = np.stack([sharp_luma, sharp_luma, sharp_luma], axis=-1)
+        sharp_stats = compute_dct_clean_laplacian_1to1(sharp_rgb)
+        self.assertFalse(sharp_stats["dct_compression_artifact_detected"])
+        self.assertLess(sharp_stats["dct_blockiness_ratio"], 1.20)
+        self.assertGreater(sharp_stats["dct_clean_lap_var_1to1"], 100.0)
+
+        # Integration into compute_optical_trust_map + strict JSON serialization + low focus score under Q=14
+        he_mock = np.full((h, w, 3), [190, 130, 170], dtype=np.uint8)
+        _, summary = compute_optical_trust_map(jpg_rgb, he_mock, mag="10X")
+        decoded = json.loads(json.dumps(summary))
+        fq = decoded["focus_quality"]
+        self.assertTrue(fq["dct_compression_artifact_detected"])
+        self.assertGreater(fq["dct_blockiness_ratio"], 1.30)
+        self.assertLess(fq["dct_clean_lap_var_1to1"], dct_stats["raw_lap_var_1to1"] * 0.55)
+        self.assertLess(fq["score"], 0.30)
+
+        # Edge cases: odd size, 2D grayscale, tiny shape, and non-finite input validation
+        odd_stats = compute_dct_clean_laplacian_1to1(sharp_luma[:73, :89])
+        self.assertGreater(odd_stats["dct_clean_lap_var_1to1"], 50.0)
+        tiny_stats = compute_dct_clean_laplacian_1to1(np.zeros((6, 6, 3), dtype=np.uint8))
+        self.assertFalse(tiny_stats["dct_compression_artifact_detected"])
+        self.assertEqual(tiny_stats["dct_blockiness_ratio"], 1.0)
+        bad_img = np.zeros((32, 32, 3), dtype=np.float32)
+        bad_img[5, 5, 0] = np.nan
+        with self.assertRaises(ValueError):
+            compute_dct_clean_laplacian_1to1(bad_img)
 
 
 if __name__ == "__main__":
