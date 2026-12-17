@@ -1196,6 +1196,41 @@ class TestNeonXHighCriticalPatches(unittest.TestCase):
                 else:
                     self.assertEqual(trunk_lrs[0], 0.0)
 
+            # #532: convnext_liif_25x with --init-4x-ckpt must still ramp G_ema for scratch SR weights
+            gen4 = ResnetGenerator(ngf=8, n_blocks=2, antialias=True)
+            ckpt4 = root / "champ4.pth"
+            torch.save({"G_ema": gen4.state_dict()}, ckpt4)
+            tr_cnx = SRTrainer(
+                build_sr_train_argparser().parse_args(
+                    [
+                        "--bank-dir", str(bank),
+                        "--run-dir", str(root / "run_cnx_ema"),
+                        "--sr-arch", "convnext_liif_25x",
+                        "--init-4x-ckpt", str(ckpt4),
+                        "--ngf", "8",
+                        "--n-blocks", "2",
+                        "--ndf", "8",
+                        "--d-type", "patch",
+                        "--lambda-dists", "0.0",
+                        "--ema", "0.999",
+                        "--amp", "0",
+                    ]
+                )
+            )
+            with torch.no_grad():
+                tr_cnx.G.sr_head.out_conv.weight.fill_(1.0)
+                tr_cnx.G_ema.sr_head.out_conv.weight.zero_()
+            dummy_batch = {
+                "x4": torch.randn(1, 3, 64, 64),
+                "y10": torch.randn(1, 3, 160, 160).clamp(-1, 1),
+                "m_tissue": torch.ones(1, 1, 160, 160),
+                "m_glass": torch.zeros(1, 1, 160, 160),
+            }
+            tr_cnx.step(dummy_batch)
+            # With EMA ramp at step=0 (eff_decay=0.1 -> alpha=0.9), G_ema moves ~90% toward G (NOT 0.1%!)
+            ema_w = float(tr_cnx.G_ema.sr_head.out_conv.weight.abs().mean().item())
+            self.assertGreater(ema_w, 0.50)
+
         # 2) HIGH-W2-01: Log-ratio calibrator cancels shared scale drift ||h(t)|| identically (0% EMA lag)
         cal = SRAdaptiveGradCalibrator(
             anchor_lambda=1.80,
@@ -1378,6 +1413,29 @@ class TestNeonXHighCriticalPatches(unittest.TestCase):
             tr.fit()
             self.assertEqual(tr.it, 2)
             self.assertTrue((out_dir / "sr_curriculum_profile_train.npz").is_file())
+
+    def test_cross_capture_reticle_mismatch_filter_and_pixel_mask(self) -> None:
+        from tools.vs_methods.he_cut.sr_pair_builder import _has_cross_capture_reticle_mismatch
+        from tools.vs_methods.he_cut.sr_train import compute_cross_capture_valid_mask
+
+        # 1) sr_pair_builder filter: clean 4X glass vs 10X with dark vertical reticle bar -> REJECT
+        c4_glass = np.full((64, 64, 3), 0.78, dtype=np.float32)
+        c10_reticle = np.full((160, 160, 3), 0.78, dtype=np.float32)
+        c10_reticle[:, 70:86, :] = 0.08  # dark microscope reticle / pen mark only in 10X
+        self.assertTrue(_has_cross_capture_reticle_mismatch(c4_glass, c10_reticle))
+
+        # Matched 4X/10X tissue pair -> PASS
+        c10_ok = np.full((160, 160, 3), 0.78, dtype=np.float32)
+        c10_ok[40:120, 40:120, :] = 0.42
+        c4_ok = cv2.resize(c10_ok, (64, 64), interpolation=cv2.INTER_AREA)
+        self.assertFalse(_has_cross_capture_reticle_mismatch(c4_ok, c10_ok))
+
+        # 2) sr_train pixel mask: flags reticle bar (m_valid == 0) while keeping clean glass (m_valid == 1)
+        x4_t = torch.from_numpy(c4_glass.transpose(2, 0, 1)).unsqueeze(0) * 2.0 - 1.0
+        y10_t = torch.from_numpy(c10_reticle.transpose(2, 0, 1)).unsqueeze(0) * 2.0 - 1.0
+        m_valid = compute_cross_capture_valid_mask(x4_t, y10_t)
+        self.assertEqual(float(m_valid[0, 0, 80, 78].item()), 0.0)
+        self.assertEqual(float(m_valid[0, 0, 80, 10].item()), 1.0)
 
 
 if __name__ == "__main__":

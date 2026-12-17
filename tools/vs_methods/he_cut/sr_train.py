@@ -557,6 +557,43 @@ class LowPassOpticalConsistencyLoss(nn.Module):
         return F.l1_loss(p_lr, t_lr)
 
 
+@torch.no_grad()
+def compute_cross_capture_valid_mask(
+    x4_m11: torch.Tensor,
+    y10_m11: torch.Tensor,
+    glass_thresh: float = 0.85,
+    dark_10x_thresh: float = 0.38,
+) -> torch.Tensor:
+    """Return float32 ``(B, 1, H_10x, W_10x)`` validity mask ``0`` on cross-capture 10X reticle/pen artifacts.
+
+    Pixels where ``4X_THÔ`` is clean open glass (``m_glass_4x > glass_thresh``) while the
+    co-registered ``10X`` target contains a dark foreign object (``lum_10x < dark_10x_thresh``
+    and ``lum_4x - lum_10x > 0.22``) are masked out so L1/FFT/DISTS never force G to hallucinate
+    reticle bars or post-capture dust onto clean 4X glass (#532/#533).
+    """
+    x4_01 = ((x4_m11.detach().float() + 1.0) * 0.5).clamp(0.0, 1.0)
+    y10_01 = ((y10_m11.detach().float() + 1.0) * 0.5).clamp(0.0, 1.0)
+    h10, w10 = int(y10_01.shape[-2]), int(y10_01.shape[-1])
+
+    m_glass_4x, _ = compute_adaptive_tissue_glass_masks(x4_01)
+    # Erode 4X glass mask by 3x3 so genuine tissue borders are never flagged
+    mg4_eroded = 1.0 - F.max_pool2d(1.0 - m_glass_4x, kernel_size=3, stride=1, padding=1)
+    mg4_up = F.interpolate(mg4_eroded, size=(h10, w10), mode="bilinear", align_corners=False)
+
+    lum4 = 0.299 * x4_01[:, 0:1] + 0.587 * x4_01[:, 1:2] + 0.114 * x4_01[:, 2:3]
+    lum4_up = F.interpolate(lum4, size=(h10, w10), mode="bilinear", align_corners=False)
+    lum10 = 0.299 * y10_01[:, 0:1] + 0.587 * y10_01[:, 1:2] + 0.114 * y10_01[:, 2:3]
+
+    mismatch = (
+        (mg4_up > float(glass_thresh))
+        & (lum10 < float(dark_10x_thresh))
+        & ((lum4_up - lum10) > 0.22)
+    ).float()
+    if float(mismatch.max().item()) > 0.0:
+        mismatch = F.max_pool2d(mismatch, kernel_size=5, stride=1, padding=2)
+    return (1.0 - mismatch).clamp(0.0, 1.0)
+
+
 def masked_glass_loss(
     pred_m11: torch.Tensor,
     teacher_m11: torch.Tensor,
@@ -1093,11 +1130,18 @@ class SRTrainer:
         adv_active = float(a.lambda_adv) > 0.0 and (
             (not self.use_adaptive_grad) or self.grad_cal.schedule_mult("adv", self.it) > 0.0
         )
+        m_valid_pair = compute_cross_capture_valid_mask(x4, y10)
+        if float(m_valid_pair.min().item()) < 0.999:
+            y10_eff = y10 * m_valid_pair + pred_10x.detach().to(y10.dtype) * (1.0 - m_valid_pair)
+            m_tissue_eff = m_tissue * m_valid_pair
+        else:
+            y10_eff = y10
+            m_tissue_eff = m_tissue
         with ac:
             l_l1 = shift_tolerant_patch_l1_loss(
                 pred_10x,
-                y10,
-                m_tissue=m_tissue,
+                y10_eff,
+                m_tissue=m_tissue_eff,
                 alpha_t=float(a.tissue_l1_alpha),
                 max_shift=int(getattr(a, "l1_shift_px", 2)),
                 patch_k=int(getattr(a, "l1_patch_k", 5)),
@@ -1106,31 +1150,31 @@ class SRTrainer:
             l_fft = (
                 focal_log_fft_amp_loss(
                     pred_10x,
-                    y10,
+                    y10_eff,
                     win_size=int(getattr(a, "fft_win", 80)),
                 )
                 if float(getattr(a, "lambda_fft", 0.35)) > 0.0
                 else torch.zeros((), device=self.dev)
             )
-            l_grad = self.grad_lap_loss(pred_10x, y10) if float(a.lambda_grad) > 0.0 else torch.zeros((), device=self.dev)
+            l_grad = self.grad_lap_loss(pred_10x, y10_eff) if float(a.lambda_grad) > 0.0 else torch.zeros((), device=self.dev)
             l_dists = (
-                self.dists_loss(pred_10x, y10, m_tissue=m_tissue)
+                self.dists_loss(pred_10x, y10_eff, m_tissue=m_tissue_eff)
                 if (float(a.lambda_dists) > 0.0 and self.dists_loss.enabled)
                 else torch.zeros((), device=self.dev)
             )
             l_kaiko_feat = (
-                kaiko_patch_token_cobi_loss(self.D, pred_10x, y10, m_tissue=m_tissue)
+                kaiko_patch_token_cobi_loss(self.D, pred_10x, y10_eff, m_tissue=m_tissue_eff)
                 if float(getattr(a, "lambda_kaiko_feat", 0.25)) > 0.0
                 else torch.zeros((), device=self.dev)
             )
             l_adv = lsgan_g_loss(self.D(pred_10x)) if adv_active else torch.zeros((), device=self.dev)
             l_opt = (
-                self.opt_cons_loss(pred_10x, y10, lr_hw=lr_hw)
+                self.opt_cons_loss(pred_10x, y10_eff, lr_hw=lr_hw)
                 if float(a.lambda_opt) > 0.0
                 else torch.zeros((), device=self.dev)
             )
             l_glass = (
-                masked_glass_loss(pred_10x, y10, m_glass=m_glass)
+                masked_glass_loss(pred_10x, y10_eff, m_glass=m_glass)
                 if float(a.lambda_glass) > 0.0
                 else torch.zeros((), device=self.dev)
             )
@@ -1174,7 +1218,11 @@ class SRTrainer:
         self.scaler_g.step(self.opt_g)
         self.scaler_g.update()
 
-        ema_update(self.G_ema, self.G, float(a.ema), step=self.it, warm_started=self._warm_started)
+        sr_arch = str(getattr(a, "sr_arch", "resnet_ps") or "resnet_ps").strip().lower()
+        # Only resnet_ps warm-starts trainable trunk weights; convnext_liif_25x & rrdb_25x keep
+        # frozen_4x_base fixed while training scratch SR weights -> use EMA warmup ramp (#532).
+        ema_warm_started = bool(self._warm_started) and (sr_arch == "resnet_ps")
+        ema_update(self.G_ema, self.G, float(a.ema), step=self.it, warm_started=ema_warm_started)
 
         vals: Dict[str, float] = {
             "d": float(loss_d_gan.detach().item()),

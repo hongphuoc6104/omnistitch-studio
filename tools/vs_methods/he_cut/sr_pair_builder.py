@@ -100,6 +100,31 @@ def _tissue_masked_lap_var_u8(rgb_u8: np.ndarray) -> float:
     return float(lap[tis_core].var())
 
 
+def _has_cross_capture_reticle_mismatch(
+    crop4_01: np.ndarray,
+    crop10_01: np.ndarray,
+    max_tis_diff: float = 0.22,
+    dark_10x_thresh: float = 0.35,
+    max_dark_on_clean_glass_frac: float = 0.015,
+) -> bool:
+    """Detect cross-capture foreign objects (reticle / pen mark / dust) present ONLY in 10X (#532)."""
+    h4, w4 = int(crop4_01.shape[0]), int(crop4_01.shape[1])
+    lum4 = _to_gray_f32(crop4_01)
+    lum10 = cv2.resize(_to_gray_f32(crop10_01), (w4, h4), interpolation=cv2.INTER_AREA)
+    bg4 = max(float(np.percentile(lum4, 92)), 0.35)
+    bg10 = max(float(np.percentile(lum10, 92)), 0.35)
+
+    tis4 = (bg4 - lum4) > 0.07
+    tis10 = (bg10 - lum10) > 0.07
+    if abs(float(tis10.mean()) - float(tis4.mean())) > float(max_tis_diff):
+        return True
+
+    # Eroded clean 4X glass vs dark foreign object in 10X (reticle bar / pen mark dropped between captures)
+    clean_glass_4 = cv2.erode(((bg4 - lum4) < 0.04).astype(np.uint8), np.ones((3, 3), np.uint8), iterations=1) > 0
+    foreign_dark = clean_glass_4 & (lum10 < float(dark_10x_thresh)) & ((bg10 - lum10) > 0.25)
+    return float(foreign_dark.mean()) > float(max_dark_on_clean_glass_frac)
+
+
 def _to_gray_f32(rgb_01: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(
         0.299 * rgb_01[..., 0] + 0.587 * rgb_01[..., 1] + 0.114 * rgb_01[..., 2],
@@ -840,6 +865,8 @@ def extract_isotopic_sr_crops(
             g4_std = float(_to_gray_f32(crop4_01).std())
             g10_std = float(_to_gray_f32(crop10_01).std())
             if g4_std > 0.015 and g10_std > 0.015 and local_ncc < float(min_local_ncc):
+                continue
+            if _has_cross_capture_reticle_mismatch(crop4_01, crop10_01):
                 continue
 
             c4_u8 = np.clip(crop4_01 * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
