@@ -923,9 +923,16 @@ def compute_dual_nyquist_focus_gate(
                 by_pat[pid].append(i)
         for pid, idxs in by_pat.items():
             arr = np.asarray(idxs, dtype=np.int64)
-            # Per-patient focus rescue applies strictly within Nyquist-passing crops so a
-            # 100%-upscaled 0.70x patient is never resurrected when upscaled_weight == 0.0.
-            pool = arr[nyq_pass[arr]] if cfg.enable_nyquist_gate else arr[is_native[arr]]
+            # Per-patient focus rescue applies strictly within Nyquist-passing crops when
+            # Nyquist gating is active, so a 100%-upscaled 0.70x patient is never resurrected
+            # when upscaled_weight == 0.0; in full-cohort mode (enable_nyquist_gate=False),
+            # all patients (including 2688x1512) are protected equally.
+            if cfg.enable_nyquist_gate:
+                pool = arr[nyq_pass[arr]]
+            elif cfg.upscaled_weight > 0.0:
+                pool = arr
+            else:
+                pool = arr[is_native[arr]]
             if pool.size == 0:
                 if cfg.upscaled_weight <= 0.0 and cfg.enable_nyquist_gate:
                     continue
@@ -1298,35 +1305,68 @@ class CurriculumBankDataset(BankDataset):
         profile_b: Optional[BankCurriculumProfile] = None,
         cfg_a: Optional[CurriculumWeightConfig] = None,
         cfg_b: Optional[CurriculumWeightConfig] = None,
+        dual_he_hf_stream: bool = False,
+        cfg_b_hf: Optional[CurriculumWeightConfig] = None,
         return_indices: bool = False,
         cache_dir: Optional[Union[str, Path]] = None,
         device: Optional[torch.device] = None,
         **bank_kwargs: Any,
     ) -> None:
-        super().__init__(bank_dir=bank_dir, split=split, crop=crop, **bank_kwargs)
+        self.dual_he_hf_stream = bool(dual_he_hf_stream)
+        he_native_only_flag = bool(bank_kwargs.get("he_native_only", False))
+        eff_up_w = 0.0 if he_native_only_flag else float(bank_kwargs.get("he_upscaled_weight", 1.0))
+        if self.dual_he_hf_stream:
+            # Dual-stream frequency decoupling (TRAP-FD-01): parent BankDataset keeps full memmap
+            # accessible while two independent shared-memory CDFs drive "B" (all 30/30 patients,
+            # LF/color/global) and "B_hf" (strictly native 3840x2160, 16/16 patients, HF wavelet).
+            parent_kwargs = dict(bank_kwargs)
+            parent_kwargs["he_native_only"] = False
+            parent_kwargs["he_upscaled_weight"] = 1.0
+            super().__init__(bank_dir=bank_dir, split=split, crop=crop, **parent_kwargs)
+        else:
+            super().__init__(bank_dir=bank_dir, split=split, crop=crop, **bank_kwargs)
         self.mag = str(mag).upper()
         self.return_indices = bool(return_indices)
 
-        # Default THÔ config: keep all frames' optical realism (mild Nyquist/focus gate, full patient + strata balance)
+        # Default THÔ config: keep all frames' optical realism (mild focus gate, full patient + strata balance)
         if cfg_a is None:
             cfg_a = CurriculumWeightConfig(
                 patient_power=0.5,
                 enable_nyquist_gate=False,  # Keep raw THÔ domain distribution realistic (incl. 2688 if inference sees it)
+                upscaled_weight=1.0,
                 focus_drop_pct=5.0,
                 abs_min_lap_tissue=10.0,
                 focus_soft_gamma=0.15,
             )
-        # Default H&E config: strict True-Nyquist + stratified eroded-tissue focus gate + full curriculum
+        # Default H&E config (TRAP-FD-04 fix: respect he_native_only=False -> keep 100% of patients!)
         if cfg_b is None:
-            cfg_b = CurriculumWeightConfig(
+            if self.dual_he_hf_stream:
+                cfg_b = CurriculumWeightConfig(
+                    patient_power=0.5,
+                    enable_nyquist_gate=False,
+                    upscaled_weight=1.0,
+                    focus_drop_pct=15.0,
+                    focus_soft_gamma=0.15,
+                )
+            else:
+                cfg_b = CurriculumWeightConfig(
+                    patient_power=0.5,
+                    enable_nyquist_gate=(he_native_only_flag or eff_up_w < 0.999),
+                    upscaled_weight=eff_up_w,
+                    focus_drop_pct=20.0,
+                    focus_soft_gamma=0.30,
+                )
+        if cfg_b_hf is None and self.dual_he_hf_stream:
+            cfg_b_hf = CurriculumWeightConfig(
                 patient_power=0.5,
                 enable_nyquist_gate=True,
-                upscaled_weight=0.0 if bank_kwargs.get("he_native_only", False) else float(bank_kwargs.get("he_upscaled_weight", 0.0)),
+                upscaled_weight=0.0,
                 focus_drop_pct=20.0,
-                focus_soft_gamma=0.30,
+                focus_soft_gamma=0.35,
             )
         self.cfg_a = cfg_a
         self.cfg_b = cfg_b
+        self.cfg_b_hf = cfg_b_hf
 
         cdir = Path(cache_dir) if cache_dir is not None else None
         self.profile_a = (
@@ -1381,6 +1421,30 @@ class CurriculumBankDataset(BankDataset):
             self.n_b, ema_decay=self.cfg_b.ohem_ema_decay, max_boost=self.cfg_b.ohem_max_boost
         )
 
+        # Optional native-3840 HF stream reading the exact same train_he.npy memmap (0 extra disk)
+        self._qual_w_b_hf: Optional[np.ndarray] = None
+        self._pat_w_b_hf: Optional[np.ndarray] = None
+        self.gate_stats_b_hf: Dict[str, Any] = {}
+        self.ohem_b_hf: Optional[OnlineHardExampleTracker] = None
+        self._shared_cdf_b_hf: Optional[torch.Tensor] = None
+        self.last_diag_b_hf: Dict[str, Any] = {}
+        if self.dual_he_hf_stream and self.cfg_b_hf is not None:
+            self._qual_w_b_hf, self.gate_stats_b_hf = compute_dual_nyquist_focus_gate(
+                self.profile_b, self.cfg_b_hf
+            )
+            self._pat_w_b_hf = compute_patient_balance_weights(
+                self.profile_b.patient_ids,
+                patient_power=self.cfg_b_hf.patient_power,
+                max_patient_boost=self.cfg_b_hf.max_patient_boost,
+                active_mask=(self._qual_w_b_hf > 0.0),
+            )
+            self.ohem_b_hf = OnlineHardExampleTracker(
+                self.n_b,
+                ema_decay=self.cfg_b_hf.ohem_ema_decay,
+                max_boost=self.cfg_b_hf.ohem_max_boost,
+            )
+            self._shared_cdf_b_hf = torch.zeros(self.n_b, dtype=torch.float64).share_memory_()
+
         # Shared-memory CDFs so multi-worker DataLoaders immediately see step updates
         self._shared_cdf_a = torch.zeros(self.n_a, dtype=torch.float64).share_memory_()
         self._shared_cdf_b = torch.zeros(self.n_b, dtype=torch.float64).share_memory_()
@@ -1414,6 +1478,26 @@ class CurriculumBankDataset(BankDataset):
         cdf_b[-1] = 1.0
         self._shared_cdf_a.copy_(torch.from_numpy(cdf_a))
         self._shared_cdf_b.copy_(torch.from_numpy(cdf_b))
+
+        if (
+            self.dual_he_hf_stream
+            and self.cfg_b_hf is not None
+            and self._shared_cdf_b_hf is not None
+            and self.ohem_b_hf is not None
+        ):
+            probs_b_hf, diag_b_hf = compute_curriculum_weights(
+                self.profile_b,
+                progress=p,
+                cfg=self.cfg_b_hf,
+                ohem_weights=self.ohem_b_hf.weights(),
+                precomputed_pat_weights=self._pat_w_b_hf,
+                precomputed_qual_weights=self._qual_w_b_hf,
+            )
+            cdf_b_hf = np.cumsum(probs_b_hf)
+            cdf_b_hf[-1] = 1.0
+            self._shared_cdf_b_hf.copy_(torch.from_numpy(cdf_b_hf))
+            self.last_diag_b_hf = diag_b_hf
+
         self._shared_progress[0] = p
         self.last_diag_a = diag_a
         self.last_diag_b = diag_b
@@ -1429,11 +1513,15 @@ class CurriculumBankDataset(BankDataset):
         loss_a: Optional[Sequence[float]] = None,
         idx_b: Optional[Sequence[int]] = None,
         loss_b: Optional[Sequence[float]] = None,
+        idx_b_hf: Optional[Sequence[int]] = None,
+        loss_b_hf: Optional[Sequence[float]] = None,
     ) -> None:
         if idx_a is not None and loss_a is not None:
             self.ohem_a.update(idx_a, loss_a)
         if idx_b is not None and loss_b is not None:
             self.ohem_b.update(idx_b, loss_b)
+        if idx_b_hf is not None and loss_b_hf is not None and self.ohem_b_hf is not None:
+            self.ohem_b_hf.update(idx_b_hf, loss_b_hf)
 
     def __getitem__(self, idx: int) -> Dict[str, Any]:
         self._open()
@@ -1451,6 +1539,12 @@ class CurriculumBankDataset(BankDataset):
             "A": self._crop(self._a[a_idx], rng, is_tho=True),
             "B": self._crop(self._b[b_idx], rng, is_tho=False),
         }
+        if self.dual_he_hf_stream and self._shared_cdf_b_hf is not None:
+            cdf_hf = self._shared_cdf_b_hf.numpy()
+            b_hf_idx = min(int(np.searchsorted(cdf_hf, float(rng.random()), side="right")), self.n_b - 1)
+            out["B_hf"] = self._crop(self._b[b_hf_idx], rng, is_tho=False)
+            if self.return_indices:
+                out["idx_b_hf"] = int(b_hf_idx)
         if self.return_indices:
             out["idx_a"] = int(a_idx)
             out["idx_b"] = int(b_idx)

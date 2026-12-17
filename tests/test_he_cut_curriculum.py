@@ -479,6 +479,85 @@ class TestEndToEndBankAndSRCurriculum(unittest.TestCase):
             self.assertEqual(len(HISTOLOGY_STRATA), 7)
             self.assertEqual(encode_patient_ids(["x", "y", "x"], 3).tolist(), [0, 1, 0])
 
+    def test_dual_stream_frequency_decoupling_and_trap_fd_04_fix(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            n = 24
+            sz = 128
+            # First 12 crops: 2 patients (p_up0, p_up1) 100% 0.70x upscaled (is_native=0)
+            # Last 12 crops: 2 patients (p_nat0, p_nat1) 100% native 3840 (is_native=1)
+            tho_arr = np.stack([_synth_tho_crop(sz, seed=500 + i) for i in range(n)], axis=0)
+            he_list = []
+            for i in range(n):
+                c = _synth_he_archetype("goblet_gland" if i % 2 == 0 else "generic_stroma", size=sz, seed=600 + i)
+                if i < 12:
+                    sm = int(round(sz * 0.70))
+                    c = cv2.resize(
+                        cv2.resize(c, (sm, sm), interpolation=cv2.INTER_AREA),
+                        (sz, sz),
+                        interpolation=cv2.INTER_CUBIC,
+                    )
+                he_list.append(c)
+            he_arr = np.stack(he_list, axis=0)
+            is_nat = np.array([0] * 12 + [1] * 12, dtype=np.uint8)
+            pat_hashes = np.array(["p_up0"] * 8 + ["p_up1"] * 4 + ["p_nat0"] * 8 + ["p_nat1"] * 4)
+
+            np.save(str(root / "train_tho.npy"), tho_arr)
+            np.save(str(root / "train_he.npy"), he_arr)
+            np.save(str(root / "train_he_is_native.npy"), is_nat)
+            np.save(str(root / "train_tho_patient_hashes.npy"), pat_hashes)
+            np.save(str(root / "train_he_patient_hashes.npy"), pat_hashes)
+
+            # 1) TRAP-FD-04 fix: he_native_only=False (default) must NOT silently drop upscaled patients!
+            ds_full = CurriculumBankDataset(str(root), split="train", crop=96, length=32, mag="4X", he_native_only=False)
+            probs_full = np.diff(np.concatenate(([0.0], ds_full._shared_cdf_b.numpy())))
+            self.assertGreater(float(probs_full[:12].sum()), 0.25)
+            self.assertGreater(float(probs_full[12:].sum()), 0.25)
+            self.assertEqual(ds_full.cfg_b.enable_nyquist_gate, False)
+            self.assertAlmostEqual(ds_full.cfg_b.upscaled_weight, 1.0, places=6)
+
+            # Strictly native-only still drops 100% of upscaled crops
+            ds_nat = CurriculumBankDataset(str(root), split="train", crop=96, length=32, mag="4X", he_native_only=True)
+            probs_nat = np.diff(np.concatenate(([0.0], ds_nat._shared_cdf_b.numpy())))
+            self.assertEqual(float(probs_nat[:12].sum()), 0.0)
+            self.assertAlmostEqual(float(probs_nat[12:].sum()), 1.0, places=6)
+
+            # 2) TRAP-FD-01 fix: Dual-Stream {"A", "B", "B_hf"} reads 1 memmap via 2 independent CDFs
+            ds_dual = CurriculumBankDataset(
+                str(root),
+                split="train",
+                crop=96,
+                length=64,
+                mag="4X",
+                dual_he_hf_stream=True,
+                return_indices=True,
+            )
+            ds_dual.set_step(50, 100)
+            self.assertIn("effective_strata_mix", ds_dual.last_diag_b_hf)
+            loader = DataLoader(ds_dual, batch_size=8, shuffle=False, num_workers=0)
+            seen_b_up, seen_b_nat, seen_hf_up, seen_hf_nat = 0, 0, 0, 0
+            for batch in loader:
+                self.assertEqual(tuple(batch["A"].shape), (8, 3, 96, 96))
+                self.assertEqual(tuple(batch["B"].shape), (8, 3, 96, 96))
+                self.assertEqual(tuple(batch["B_hf"].shape), (8, 3, 96, 96))
+                for ib in batch["idx_b"].tolist():
+                    if ib < 12:
+                        seen_b_up += 1
+                    else:
+                        seen_b_nat += 1
+                for ihf in batch["idx_b_hf"].tolist():
+                    if ihf < 12:
+                        seen_hf_up += 1
+                    else:
+                        seen_hf_nat += 1
+                ds_dual.update_losses(idx_b_hf=batch["idx_b_hf"].tolist(), loss_b_hf=[1.0] * 8)
+
+            # Full-cohort "B" covers both upscaled & native patients; HF "B_hf" is 100% native!
+            self.assertGreater(seen_b_up, 0)
+            self.assertGreater(seen_b_nat, 0)
+            self.assertEqual(seen_hf_up, 0)
+            self.assertEqual(seen_hf_nat, 64)
+
 
 if __name__ == "__main__":
     unittest.main()
