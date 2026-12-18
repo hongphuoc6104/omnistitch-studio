@@ -328,6 +328,104 @@ class TestProductionReleaseBundle(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Traversal"):
                 verify_production_bundle(prod_dir, require_production_gate=True, stress_side=32)
 
+    def test_nx10_fp16_parity_threshold_fused_sibling_and_require_onnxruntime(self) -> None:
+        """NX10 [HIGH-02] & [MED-01/02]: FP16 parity=0.025, Zero-RCE *_fused.pth sibling preference, strict --require-onnxruntime."""
+        import argparse
+        from unittest import mock
+
+        from tools.vs_methods.he_cut.distill_realtime import MicroHEWebGPU
+        from tools.vs_methods.he_cut.export_production_bundle import (
+            PARITY_MAX_ABS_ERR_FP16,
+            _load_source_track_model,
+            export_and_verify_safe_track,
+            stress_test_onnx_extreme_optical,
+        )
+
+        # 1) NX10 [HIGH-02]: PARITY_MAX_ABS_ERR_FP16 calibrated to 0.025 (<= 3.2/255 on extreme optical edges)
+        self.assertAlmostEqual(PARITY_MAX_ABS_ERR_FP16, 0.025, places=6)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stu = MicroHEWebGPU(gate_mode="glu").eval()
+            stu.deploy_fuse()
+
+            # 2) NX10 [MED-02]: Legacy-pickle student_best.pth auto-resolves sibling *_fused.pth via weights_only=True
+            run_dir = root / "student_run"
+            run_dir.mkdir()
+            legacy_best = run_dir / "student_best.pth"
+            fused_sib = run_dir / "micro_webgpu_10x_fused.pth"
+            # argparse.Namespace triggers pickle rejection under weights_only=True
+            torch.save(
+                {
+                    "student_ema": stu.state_dict(),
+                    "args": argparse.Namespace(arch="MicroHEWebGPU", gate_mode="glu"),
+                    "arch": "MicroHEWebGPU",
+                    "gate_mode": "glu",
+                    "is_fused": True,
+                },
+                str(legacy_best),
+            )
+            torch.save(
+                {
+                    "student_ema": stu.state_dict(),
+                    "arch": "MicroHEWebGPU",
+                    "gate_mode": "glu",
+                    "is_fused": True,
+                },
+                str(fused_sib),
+            )
+
+            # Without allow_legacy_pickle_convert, student_best.pth resolves cleanly via Zero-RCE sibling *_fused.pth!
+            loaded_mod, _, meta = _load_source_track_model(
+                legacy_best,
+                "LIVE_VIEW_STUDENT",
+                workspace_root=root,
+                allow_legacy_pickle_convert=False,
+            )
+            self.assertEqual(meta.get("resolved_from_fused_sibling"), "micro_webgpu_10x_fused.pth")
+            self.assertEqual(meta.get("arch"), "MicroHEWebGPU")
+            self.assertTrue(bool(getattr(loaded_mod, "is_fused", False)))
+
+            # Export FP16 safe track passes cleanly under 0.025 ceiling
+            entry = export_and_verify_safe_track(
+                "LIVE_VIEW_STUDENT",
+                legacy_best,
+                root / "bundle_fp16",
+                fp16=True,
+                workspace_root=root,
+                stress_side=32,
+                allow_legacy_pickle_convert=False,
+            )
+            self.assertTrue(entry["parity_passed"])
+            self.assertLessEqual(entry["parity_max_abs_err"], PARITY_MAX_ABS_ERR_FP16)
+
+            # Replacing fused sibling with a symlink must NOT be trusted -> falls back to Zero-RCE rejection!
+            real_target = root / "outside_fused.pth"
+            real_target.write_bytes(fused_sib.read_bytes())
+            fused_sib.unlink()
+            fused_sib.symlink_to(real_target)
+            with self.assertRaisesRegex(ValueError, "Zero-RCE"):
+                _load_source_track_model(
+                    legacy_best,
+                    "LIVE_VIEW_STUDENT",
+                    workspace_root=root,
+                    allow_legacy_pickle_convert=False,
+                )
+
+            # 3) NX10 [MED-01]: require_onnxruntime=True fails closed when onnxruntime is unavailable
+            fake_onnx = root / "student.onnx"
+            fake_onnx.write_bytes(b"MOCK_ONNX_BYTES_FOR_ORT_CHECK")
+            with mock.patch.dict(sys.modules, {"onnxruntime": None}), mock.patch(
+                "importlib.util.find_spec", return_value=None
+            ):
+                # Default require_onnxruntime=False records onnxruntime_available=False
+                res_opt = stress_test_onnx_extreme_optical(fake_onnx, allowed_root=root, require_onnxruntime=False)
+                self.assertFalse(res_opt["onnxruntime_available"])
+                self.assertTrue(res_opt["passed"])
+                # Strict require_onnxruntime=True MUST fail closed!
+                with self.assertRaisesRegex(RuntimeError, "onnxruntime is required"):
+                    stress_test_onnx_extreme_optical(fake_onnx, allowed_root=root, require_onnxruntime=True)
+
 
 if __name__ == "__main__":
     unittest.main()

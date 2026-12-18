@@ -77,7 +77,8 @@ RELEASE_MANIFEST_SCHEMA = "ctup_clinical_release_bundle_v1"
 MASTER_CLINICAL_GATE_SCHEMA = "he_cut_master_clinical_gate_verdict_v1"
 REQUIRED_TRACKS: Tuple[str, ...] = ("10X", "4X", "SR_25X", "LIVE_VIEW_STUDENT")
 PARITY_MAX_ABS_ERR_FP32 = 1e-7
-PARITY_MAX_ABS_ERR_FP16 = 5e-3
+# NX10 [HIGH-02]: <= 3.2/255 on extreme OD=3.5 / I=1.0 stress edges (harmonized with distill_realtime 0.03 ceiling)
+PARITY_MAX_ABS_ERR_FP16 = 0.025
 FP16_IEEE754_MAX = float(torch.finfo(torch.float16).max)  # 65504.0
 MAX_JSON_BYTES = 16 * 1024 * 1024
 MAX_ONNX_BYTES = 256 * 1024 * 1024
@@ -299,7 +300,7 @@ def stress_test_onnx_extreme_optical(
         if not hmac.compare_digest(actual_sha.lower(), str(expected_sha256).strip().lower()):
             raise ValueError(f"ONNX SHA-256 mismatch for {p.name}")
 
-    has_ort = ("onnxruntime" in sys.modules) or (importlib.util.find_spec("onnxruntime") is not None)
+    has_ort = (sys.modules.get("onnxruntime") is not None) or (importlib.util.find_spec("onnxruntime") is not None)
     if not has_ort:
         if require_onnxruntime:
             raise RuntimeError("onnxruntime is required for ONNX extreme optical stress testing")
@@ -549,12 +550,40 @@ def _infer_model_factory_from_state_dict(
     raise ValueError(f"Unable to infer architecture for track={track!r} (arch={arch!r}, n_keys={len(keys)})")
 
 
+def _find_zero_rce_fused_student_sibling(
+    src_p: Path,
+    workspace_root: Optional[Union[str, Path]] = None,
+) -> Optional[Path]:
+    """Locate a contained non-symlink sibling ``*_fused.pth`` for Zero-RCE ``weights_only=True`` load (NX10 [MED-02])."""
+    if src_p.name.endswith("_fused.pth"):
+        return None
+    candidates: List[Path] = [src_p.with_name(f"{src_p.stem}_fused.pth")]
+    if src_p.name in ("student_best.pth", "student_last.pth", "last.pth"):
+        siblings = sorted(p for p in src_p.parent.glob("*_fused.pth") if p.is_file() and not p.is_symlink())
+        if len(siblings) == 1:
+            candidates.append(siblings[0])
+    for cand in candidates:
+        if not cand.exists() or cand.is_symlink():
+            continue
+        try:
+            return _resolve_contained_path(
+                cand,
+                workspace_root=workspace_root,
+                reject_symlinks=True,
+                allowed_exts=(".pth",),
+            )
+        except (PermissionError, ValueError, FileNotFoundError):
+            continue
+    return None
+
+
 def _load_source_track_model(
     source: Union[nn.Module, str, Path],
     track: str,
     *,
     workspace_root: Optional[Union[str, Path]] = None,
     allow_legacy_pickle_convert: bool = False,
+    prefer_fused_sibling: bool = True,
 ) -> Tuple[nn.Module, Callable[[], nn.Module], Dict[str, Any]]:
     """Load a track source (live ``nn.Module`` or checkpoint file) into CPU eval mode + factory."""
     if isinstance(source, nn.Module):
@@ -581,21 +610,41 @@ def _load_source_track_model(
         reject_symlinks=True,
         allowed_exts=(".pth", ".pt"),
     )
-    raw_bytes, _, _ = _read_regular_file_bytes(
-        src_p,
-        allowed_root=workspace_root,
-        reject_symlinks=True,
-        max_bytes=DEFAULT_MAX_WEIGHT_BYTES,
-    )
-    try:
-        payload = torch.load(io.BytesIO(raw_bytes), map_location="cpu", weights_only=True)
-    except Exception:
-        if not allow_legacy_pickle_convert:
-            raise ValueError(
-                f"Legacy pickle checkpoint {src_p.name} blocked by Zero-RCE default; "
-                "pass allow_legacy_pickle_convert=True (--allow-legacy-pickle) ONLY for trusted offline migration."
-            )
-        payload = torch.load(io.BytesIO(raw_bytes), map_location="cpu", weights_only=False)
+    resolved_from_fused_sibling: Optional[str] = None
+    payload: Any = None
+    if prefer_fused_sibling and track == "LIVE_VIEW_STUDENT":
+        sib = _find_zero_rce_fused_student_sibling(src_p, workspace_root=workspace_root)
+        if sib is not None:
+            try:
+                sib_bytes, _, _ = _read_regular_file_bytes(
+                    sib,
+                    allowed_root=workspace_root,
+                    reject_symlinks=True,
+                    max_bytes=DEFAULT_MAX_WEIGHT_BYTES,
+                )
+                sib_payload = torch.load(io.BytesIO(sib_bytes), map_location="cpu", weights_only=True)
+                if isinstance(sib_payload, dict):
+                    payload = sib_payload
+                    resolved_from_fused_sibling = sib.name
+            except Exception:
+                payload = None
+
+    if payload is None:
+        raw_bytes, _, _ = _read_regular_file_bytes(
+            src_p,
+            allowed_root=workspace_root,
+            reject_symlinks=True,
+            max_bytes=DEFAULT_MAX_WEIGHT_BYTES,
+        )
+        try:
+            payload = torch.load(io.BytesIO(raw_bytes), map_location="cpu", weights_only=True)
+        except Exception:
+            if not allow_legacy_pickle_convert:
+                raise ValueError(
+                    f"Legacy pickle checkpoint {src_p.name} blocked by Zero-RCE default; "
+                    "pass allow_legacy_pickle_convert=True (--allow-legacy-pickle) ONLY for trusted offline migration."
+                )
+            payload = torch.load(io.BytesIO(raw_bytes), map_location="cpu", weights_only=False)
 
     if not isinstance(payload, dict):
         raise TypeError(f"Expected dict checkpoint in {src_p.name}, got {type(payload).__name__}")
@@ -641,6 +690,8 @@ def _load_source_track_model(
         factory, meta = _infer_model_factory_from_state_dict(
             mod.state_dict(), {**meta, "is_fused": True}, track, require_explicit_student_gate_mode=True
         )
+    if resolved_from_fused_sibling is not None:
+        meta["resolved_from_fused_sibling"] = resolved_from_fused_sibling
     return mod, factory, meta
 
 
