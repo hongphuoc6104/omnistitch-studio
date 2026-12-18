@@ -17,7 +17,7 @@ import math
 import tempfile
 import time
 from pathlib import Path
-from typing import List, Optional, Sequence, Tuple, Union
+from typing import Any, List, Optional, Sequence, Tuple, Union
 
 import cv2
 import numpy as np
@@ -582,6 +582,275 @@ def apply_isolated_micro_dust_lock(
     return out
 
 
+_GUARD_V22_VH_10X = (0.6545, 0.6515, 0.3837)
+_GUARD_V22_VE_10X = (0.2141, 0.9750, 0.0588)
+
+
+def _guard_smoothstep(edge0: float, edge1: float, x: np.ndarray) -> np.ndarray:
+    """C^1-smooth Hermite ramp from 0 at edge0 to 1 at edge1 (supports edge1 < edge0)."""
+    denom = float(edge1 - edge0)
+    if abs(denom) < 1e-12:
+        return (x >= edge1).astype(np.float32)
+    t = np.clip((x - np.float32(edge0)) / np.float32(denom), 0.0, 1.0)
+    return (t * t * (3.0 - 2.0 * t)).astype(np.float32)
+
+
+def _nnls_project_macenko_cone_od(
+    od: np.ndarray,
+    v_h: np.ndarray,
+    v_e: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Closed-form 2-variable NNLS projection of OD onto non-negative H&E cone {c_H v_H + c_E v_E : c>=0}."""
+    vh = v_h.astype(np.float32)
+    vh = vh / max(float(np.linalg.norm(vh)), 1e-8)
+    ve = v_e.astype(np.float32)
+    ve = ve / max(float(np.linalg.norm(ve)), 1e-8)
+
+    g12 = float(np.dot(vh, ve))
+    det = max(1.0 - g12 * g12, 1e-8)
+    bh = od[..., 0] * vh[0] + od[..., 1] * vh[1] + od[..., 2] * vh[2]
+    be = od[..., 0] * ve[0] + od[..., 1] * ve[1] + od[..., 2] * ve[2]
+
+    ch_u = (bh - g12 * be) / det
+    ce_u = (be - g12 * bh) / det
+    valid_u = (ch_u >= 0.0) & (ce_u >= 0.0)
+
+    ch_h = np.maximum(bh, 0.0)
+    ce_e = np.maximum(be, 0.0)
+    use_h_axis = ch_h >= ce_e
+    ch = np.where(valid_u, ch_u, np.where(use_h_axis, ch_h, 0.0))
+    ce = np.where(valid_u, ce_u, np.where(use_h_axis, 0.0, ce_e))
+
+    od_proj = ch[..., None] * vh[None, None, :] + ce[..., None] * ve[None, None, :]
+    off_cone = np.linalg.norm(od - od_proj, axis=-1)
+    return od_proj.astype(np.float32), off_cone.astype(np.float32)
+
+
+def apply_saturated_glare_chromatic_guard(
+    raw_in: np.ndarray,
+    pred_out: np.ndarray,
+    *,
+    sat_core_lo: float = 0.90,
+    sat_core_hi: float = 0.965,
+    sat_seed_thr: float = 0.945,
+    max_in_chroma: float = 0.065,
+    halo_radius_px: int = 48,
+    min_sat_seed_px: int = 16,
+    v_h: Tuple[float, float, float] = _GUARD_V22_VH_10X,
+    v_e: Tuple[float, float, float] = _GUARD_V22_VE_10X,
+    in_place: bool = False,
+) -> np.ndarray:
+    """C^1-smooth Beer-Lambert Zero-OD Saturated Lumen Glare Guard (Guard v2.2 / BUG-SR-GLARE-LUMEN).
+
+    Eliminates off-cone neon red/yellow/green/magenta Gibbs ringing and gray suppression inside
+    and around clipped achromatic sensor glare (OD_in -> 0) while guaranteeing exact 0.000/255
+    zero-touch preservation on all non-glare regions (goblet vacuoles, crypts, normal MKTV8 glass).
+    Uses exact 3x3 pixel-center cv2.warpPerspective when raw_in and pred_out differ in scale (Invariant #1).
+    """
+    is_u8 = pred_out.dtype == np.uint8
+    in_is_u8 = raw_in.dtype == np.uint8
+    h, w = int(pred_out.shape[0]), int(pred_out.shape[1])
+    same_hw = (int(raw_in.shape[0]) == h) and (int(raw_in.shape[1]) == w)
+
+    # Ultra-fast mathematically sound uint8 pre-check: avoid float32 allocation when no glare exists
+    if in_is_u8:
+        thr_u8 = int(math.floor(float(sat_seed_thr) * 255.0))
+        if same_hw:
+            chr_u8 = int(math.ceil(float(max_in_chroma) * 255.0))
+            min_raw = raw_in.min(axis=-1)
+            max_raw = raw_in.max(axis=-1)
+            if int(((min_raw >= thr_u8) & ((max_raw - min_raw) <= chr_u8)).sum()) < int(min_sat_seed_px):
+                return pred_out if in_place else pred_out.copy()
+        else:
+            # Bilinear interpolation is a convex combination: if no pixel has any channel >= thr_u8,
+            # min_in after warp is strictly < sat_seed_thr everywhere.
+            if not bool(np.any(raw_in >= thr_u8)):
+                return pred_out if in_place else pred_out.copy()
+
+    p01 = pred_out.astype(np.float32) / 255.0 if is_u8 else np.clip(pred_out.astype(np.float32), 0.0, 1.0)
+    i01 = raw_in.astype(np.float32) / 255.0 if in_is_u8 else np.clip(raw_in.astype(np.float32), 0.0, 1.0)
+
+    if not same_hw:
+        sx = float(w) / float(max(1, i01.shape[1]))
+        sy = float(h) / float(max(1, i01.shape[0]))
+        h_pc = np.array(
+            [[sx, 0.0, 0.5 * (sx - 1.0)], [0.0, sy, 0.5 * (sy - 1.0)], [0.0, 0.0, 1.0]],
+            dtype=np.float64,
+        )
+        i01 = np.clip(
+            cv2.warpPerspective(i01, h_pc, (w, h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101),
+            0.0,
+            1.0,
+        )
+
+    min_in = i01.min(axis=-1)
+    chr_in = i01.max(axis=-1) - min_in
+    sat_seed = (min_in >= float(sat_seed_thr)) & (chr_in <= float(max_in_chroma))
+    if int(sat_seed.sum()) < int(min_sat_seed_px):
+        return pred_out if in_place else pred_out.copy()
+
+    dist_px = cv2.distanceTransform((~sat_seed).astype(np.uint8), cv2.DIST_L2, 5)
+
+    # 1. Core Transmittance Lock (OD_in -> 0 => bright neutral white, outward-only C^1 feather)
+    near_seed = _guard_smoothstep(10.0, 2.0, dist_px)
+    w_core_raw = (
+        _guard_smoothstep(sat_core_lo, sat_core_hi, min_in)
+        * _guard_smoothstep(max_in_chroma + 0.030, max(0.015, max_in_chroma - 0.015), chr_in)
+        * near_seed
+    )
+    w_core = np.clip(
+        np.maximum(
+            w_core_raw,
+            cv2.GaussianBlur(w_core_raw, (0, 0), sigmaX=1.6, sigmaY=1.6, borderType=cv2.BORDER_REPLICATE),
+        ),
+        0.0,
+        1.0,
+    )
+    luma_in = (0.299 * i01[..., 0] + 0.587 * i01[..., 1] + 0.114 * i01[..., 2])[..., None]
+    target_glare = np.clip(0.88 * luma_in + 0.12 * i01, 0.0, 1.0)
+
+    # 2. Glare-Halo Green-Bounded Off-Cone Beer-Lambert NNLS Projection
+    r_halo = max(4, int(halo_radius_px))
+    w_halo = _guard_smoothstep(float(r_halo), float(0.65 * r_halo), dist_px)
+
+    od_p = -np.log10(np.clip(p01, 1e-4, 1.0))
+    od_proj, off_cone = _nnls_project_macenko_cone_od(
+        od_p, np.asarray(v_h, dtype=np.float32), np.asarray(v_e, dtype=np.float32)
+    )
+    g_cap_scale = np.minimum(1.0, od_p[..., 1] / np.maximum(od_proj[..., 1], 1e-6))
+    rgb_cone = np.clip(np.power(10.0, -(od_proj * g_cap_scale[..., None])), 0.0, 1.0).astype(np.float32)
+
+    pr, pg, pb = p01[..., 0], p01[..., 1], p01[..., 2]
+    sr_max = p01.max(axis=-1)
+    sr_chr = sr_max - p01.min(axis=-1)
+    anomaly_score = np.maximum.reduce(
+        [
+            _guard_smoothstep(0.050, 0.12, off_cone),
+            _guard_smoothstep(0.025, 0.08, np.maximum(pg - pb, 0.0)),
+            _guard_smoothstep(0.020, 0.06, np.maximum(pg - pr, 0.0)),
+            _guard_smoothstep(0.060, 0.16, np.maximum(pr - pb, 0.0)),
+        ]
+    )
+    anomaly_gate = np.maximum(
+        anomaly_score,
+        cv2.GaussianBlur(anomaly_score, (0, 0), sigmaX=1.2, sigmaY=1.2, borderType=cv2.BORDER_REPLICATE),
+    )
+    w_cone = np.clip(w_halo * anomaly_gate, 0.0, 1.0)
+
+    # 3. Bright-Rim Electric-Magenta Gibbs Overshoot Guard
+    w_neon_rim = (
+        _guard_smoothstep(22.0, 6.0, dist_px)
+        * _guard_smoothstep(0.68, 0.82, min_in)
+        * _guard_smoothstep(0.32, 0.55, sr_chr)
+        * _guard_smoothstep(0.78, 0.90, sr_max)
+    )
+    w_neon_rim = np.maximum(
+        w_neon_rim,
+        cv2.GaussianBlur(w_neon_rim, (0, 0), sigmaX=1.4, sigmaY=1.4, borderType=cv2.BORDER_REPLICATE),
+    )
+    w_core_total = np.clip(np.maximum(w_core, w_neon_rim), 0.0, 1.0)
+
+    out01 = p01 * (1.0 - w_cone[..., None]) + rgb_cone * w_cone[..., None]
+    out01 = np.clip(out01 * (1.0 - w_core_total[..., None]) + target_glare * w_core_total[..., None], 0.0, 1.0)
+
+    out_arr = np.clip(np.rint(out01 * 255.0), 0.0, 255.0).astype(np.uint8) if is_u8 else out01.astype(pred_out.dtype)
+    if in_place:
+        pred_out[...] = out_arr
+        return pred_out
+    return out_arr
+
+
+def apply_saturated_glare_chromatic_guard_streaming(
+    raw_in: np.ndarray,
+    pred_out: np.ndarray,
+    *,
+    strip_h: int = 1024,
+    halo_radius_px: int = 48,
+    in_place: bool = True,
+    **kwargs: Any,
+) -> np.ndarray:
+    """Gigapixel-safe row-strip wrapper for Guard v2.2 (O(strip) RAM, exact 3x3 strip warp, Invariants #1 & #3).
+
+    Maintains a rolling ``prev_tail`` unmodified row buffer (``<= pad_out`` rows) so ``in_place=True``
+    never contaminates the overlap context of the subsequent strip, preserving bit-exact ``0.0/255``
+    parity with single-tile ``apply_saturated_glare_chromatic_guard`` across strip boundaries.
+    """
+    h_out, w_out = int(pred_out.shape[0]), int(pred_out.shape[1])
+    h_in, w_in = int(raw_in.shape[0]), int(raw_in.shape[1])
+    dst = pred_out if in_place else np.empty_like(pred_out)
+    pad_out = max(16, int(halo_radius_px) + 16)
+    step = max(64, int(strip_h))
+    sy = float(h_out) / float(max(1, h_in))
+    sx = float(w_out) / float(max(1, w_in))
+    same_hw = (h_in == h_out) and (w_in == w_out)
+    in_is_u8 = raw_in.dtype == np.uint8
+
+    prev_tail: Optional[np.ndarray] = None
+    prev_tail_y0: int = 0
+
+    for y0 in range(0, h_out, step):
+        y1 = min(h_out, y0 + step)
+        ys = max(0, y0 - pad_out)
+        ye = min(h_out, y1 + pad_out)
+
+        if in_place and prev_tail is not None and ys < y0:
+            tail_off = ys - prev_tail_y0
+            pred_strip = np.concatenate(
+                [prev_tail[tail_off : tail_off + (y0 - ys)], np.array(pred_out[y0:ye], copy=True)],
+                axis=0,
+            )
+        else:
+            pred_strip = np.array(pred_out[ys:ye], copy=True)
+
+        if in_place and y1 < h_out:
+            next_ys = max(0, y1 - pad_out)
+            prev_tail = pred_strip[(next_ys - ys) : (y1 - ys)].copy()
+            prev_tail_y0 = next_ys
+
+        if same_hw:
+            in_strip = np.array(raw_in[ys:ye], copy=True)
+        else:
+            iy0 = max(0, int(math.floor((ys - 0.5) / sy)) - 2)
+            iy1 = min(h_in, int(math.ceil((ye + 0.5) / sy)) + 2)
+            src_crop = np.array(raw_in[iy0:iy1], copy=True)
+            src_crop_01 = (
+                src_crop.astype(np.float32) / 255.0 if in_is_u8 else np.clip(src_crop.astype(np.float32), 0.0, 1.0)
+            )
+            # Exact strip-aligned 3x3 pixel-center transform M_strip = T_dst(-ys) * S_pc(sx, sy) * T_src(+iy0)
+            m_strip = np.array(
+                [
+                    [sx, 0.0, 0.5 * (sx - 1.0)],
+                    [0.0, sy, sy * float(iy0) + 0.5 * (sy - 1.0) - float(ys)],
+                    [0.0, 0.0, 1.0],
+                ],
+                dtype=np.float64,
+            )
+            in_strip = np.clip(
+                cv2.warpPerspective(
+                    src_crop_01,
+                    m_strip,
+                    (w_out, ye - ys),
+                    flags=cv2.INTER_LINEAR,
+                    borderMode=cv2.BORDER_REFLECT_101,
+                ),
+                0.0,
+                1.0,
+            )
+
+        fixed_strip = apply_saturated_glare_chromatic_guard(
+            in_strip,
+            pred_strip,
+            halo_radius_px=int(halo_radius_px),
+            in_place=False,
+            **kwargs,
+        )
+        dst[y0:y1] = fixed_strip[(y0 - ys) : (y1 - ys)]
+
+    if in_place and hasattr(dst, "flush"):
+        dst.flush()
+    return dst
+
+
 @torch.no_grad()
 def infer_tiled(
     model: nn.Module,
@@ -595,6 +864,8 @@ def infer_tiled(
     dust_lock: int = 0,
     min_glass_surround: float = 0.85,
     feather_px: int = 2,
+    glare_guard: bool = True,
+    glare_halo_radius_px: int = 48,
 ) -> np.ndarray:
     """Run full-FOV tiled inference on an RGB ``(H, W, 3)`` array.
 
@@ -699,6 +970,21 @@ def infer_tiled(
                 min_glass_surround=float(min_glass_surround),
                 feather_px=int(feather_px),
             )
+        if bool(glare_guard):
+            if use_memmap:
+                out = apply_saturated_glare_chromatic_guard_streaming(
+                    rgb,
+                    out,
+                    halo_radius_px=int(glare_halo_radius_px),
+                    in_place=True,
+                )
+            else:
+                out = apply_saturated_glare_chromatic_guard(
+                    rgb,
+                    out,
+                    halo_radius_px=int(glare_halo_radius_px),
+                    in_place=False,
+                )
         return out
     finally:
         model.train(was_training)
@@ -719,6 +1005,8 @@ def infer_file(
     dust_lock: int = 0,
     min_glass_surround: float = 0.85,
     feather_px: int = 2,
+    glare_guard: bool = True,
+    glare_halo_radius_px: int = 48,
 ) -> Path:
     """Load one native THÔ image, run tiled HE-CUT inference, and save the RGB result."""
     src = Path(input_path)
@@ -734,10 +1022,13 @@ def infer_file(
         blend=blend,
         amp=amp,
         dust_lock=0,
+        glare_guard=False,
     )
     out_u8 = np.clip(out_01 * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
-    if int(dust_lock) > 0:
+    in_u8: Optional[np.ndarray] = None
+    if int(dust_lock) > 0 or bool(glare_guard):
         in_u8 = np.clip(rgb_01 * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+    if int(dust_lock) > 0 and in_u8 is not None:
         out_u8 = apply_isolated_micro_dust_lock(
             in_u8,
             out_u8,
@@ -745,6 +1036,21 @@ def infer_file(
             min_glass_surround=float(min_glass_surround),
             feather_px=int(feather_px),
         )
+    if bool(glare_guard) and in_u8 is not None:
+        if (out_u8.shape[0] * out_u8.shape[1]) > DEFAULT_MAX_RAM_PIXELS:
+            out_u8 = apply_saturated_glare_chromatic_guard_streaming(
+                in_u8,
+                out_u8,
+                halo_radius_px=int(glare_halo_radius_px),
+                in_place=True,
+            )
+        else:
+            out_u8 = apply_saturated_glare_chromatic_guard(
+                in_u8,
+                out_u8,
+                halo_radius_px=int(glare_halo_radius_px),
+                in_place=False,
+            )
     if dst.suffix.lower() in (".tif", ".tiff"):
         tifffile.imwrite(str(dst), out_u8, compression="deflate")
     else:
@@ -790,6 +1096,12 @@ def build_argparser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--dust-surround", type=float, default=0.85, help="Min glass surround fraction for dust lock")
     ap.add_argument("--dust-feather", type=int, default=2, help="Feather radius (px) for dust lock blending")
+    ap.add_argument(
+        "--glare-guard",
+        type=int,
+        default=1,
+        help="Enable Guard v2.2 Beer-Lambert saturated lumen glare chromatic guard (1/0)",
+    )
     return ap
 
 
@@ -805,6 +1117,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     if not items:
         raise FileNotFoundError(f"No supported image files found under {inp}")
     t0 = time.time()
+    glare_halo = 20 if str(a.mag).upper() == "4X" else 48
     for i, (src, rel) in enumerate(items, 1):
         dst = (out_root / rel).with_suffix(f".{a.ext}")
         infer_file(
@@ -819,6 +1132,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             dust_lock=dust_area,
             min_glass_surround=float(a.dust_surround),
             feather_px=int(a.dust_feather),
+            glare_guard=bool(a.glare_guard),
+            glare_halo_radius_px=glare_halo,
         )
         print(f"[infer] {i}/{len(items)} {src.name} -> {dst} (dust_lock={dust_area})", flush=True)
     print(f"[infer] done {len(items)} files in {time.time() - t0:.1f}s", flush=True)

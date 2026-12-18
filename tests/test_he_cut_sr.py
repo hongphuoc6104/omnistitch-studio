@@ -1480,6 +1480,182 @@ class TestNeonXHighCriticalPatches(unittest.TestCase):
         self.assertEqual(strand_diff, 0.0)
         self.assertEqual(tissue_diff, 0.0)
 
+    def test_guard_v22_saturated_glare_lumen_zero_fp_streaming_and_3x3_warp(self) -> None:
+        """E2E regression for #784 BUG-SR-GLARE-LUMEN / Guard v2.2 (zero-FP, 0.0/255 streaming parity, 3x3 warp)."""
+        import inspect
+
+        from tools.vs_methods.he_cut.infer import (
+            apply_saturated_glare_chromatic_guard,
+            apply_saturated_glare_chromatic_guard_streaming,
+            infer_tiled,
+        )
+
+        # (d.0) Engineering Invariant #1: strict 3x3 cv2.warpPerspective, zero cv2.warpAffine
+        src_single = inspect.getsource(apply_saturated_glare_chromatic_guard)
+        src_stream = inspect.getsource(apply_saturated_glare_chromatic_guard_streaming)
+        self.assertIn("cv2.warpPerspective", src_single)
+        self.assertIn("cv2.warpPerspective", src_stream)
+        self.assertNotIn("warpAffine", src_single)
+        self.assertNotIn("warpAffine", src_stream)
+
+        def _count_neon(img_u8: np.ndarray) -> Tuple[int, int, int, int]:
+            r = img_u8[..., 0].astype(np.int32)
+            g = img_u8[..., 1].astype(np.int32)
+            b = img_u8[..., 2].astype(np.int32)
+            n_red = int(((r > 200) & (g < 80) & (b < 100)).sum())
+            n_yel = int(((r > 200) & (g > 200) & (b < 140)).sum())
+            n_grn = int(((g > r + 20) & (g > b + 20)).sum())
+            n_mag = int(((r > 220) & (g < 60) & (b > 210)).sum())
+            return n_red, n_yel, n_grn, n_mag
+
+        # (a) Zero-touch 0.0/255 on standard MKTV8 Kohler gray glass + bright goblet mucosa (no clipped glare)
+        rng = np.random.default_rng(784)
+        raw_clean = np.full((200, 200, 3), 182, dtype=np.uint8)
+        pred_clean = np.full((200, 200, 3), 182, dtype=np.uint8)
+        raw_clean[40:170, 30:170] = rng.integers(85, 145, size=(130, 140, 3), dtype=np.uint8)
+        pred_clean[40:170, 30:170] = np.array([152, 86, 162], dtype=np.uint8)
+        # Bright translucent goblet vacuoles (RGB 218..232, strictly below clipped sensor saturation)
+        cv2.circle(raw_clean, (100, 100), 22, (226, 224, 228), thickness=-1)
+        cv2.circle(pred_clean, (100, 100), 22, (230, 220, 232), thickness=-1)
+        out_clean = apply_saturated_glare_chromatic_guard(raw_clean, pred_clean, halo_radius_px=48)
+        self.assertTrue(np.array_equal(out_clean, pred_clean))
+
+        # (b) Closed saturated glare lumen straddling strip boundary y=64 (RGB>=253 inside dark epithelium)
+        h, w = 200, 200
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        cy, cx = 64.0, 100.0
+        rad = np.sqrt((yy - cy) ** 2 + (xx - cx) ** 2)
+
+        raw_lumen = np.full((h, w, 3), 72, dtype=np.uint8)
+        pred_lumen = np.full((h, w, 3), [132, 68, 152], dtype=np.uint8)
+        # Translucent rim (r in [22, 29]) + clipped glare core (r < 22)
+        rim_mask = (rad >= 22.0) & (rad < 29.0)
+        core_mask = rad < 22.0
+        raw_lumen[rim_mask] = np.array([208, 210, 218], dtype=np.uint8)
+        raw_lumen[core_mask] = np.array([254, 255, 254], dtype=np.uint8)
+        # Gray-suppressed core + injected neon Gibbs rings (red, yellow, lime, electric magenta)
+        pred_lumen[core_mask] = np.array([226, 226, 220], dtype=np.uint8)
+        pred_lumen[(rad >= 22.0) & (rad < 25.0)] = np.array([255, 11, 50], dtype=np.uint8)    # neon scarlet
+        pred_lumen[(rad >= 25.0) & (rad < 27.0)] = np.array([255, 255, 64], dtype=np.uint8)   # neon yellow
+        pred_lumen[(rad >= 27.0) & (rad < 29.0) & (xx < cx)] = np.array([210, 240, 165], dtype=np.uint8)  # lime
+        pred_lumen[(rad >= 27.0) & (rad < 29.0) & (xx >= cx)] = np.array([249, 0, 243], dtype=np.uint8)   # neon magenta
+
+        self.assertGreater(sum(_count_neon(pred_lumen)), 500)
+        out_lumen = apply_saturated_glare_chromatic_guard(raw_lumen, pred_lumen, halo_radius_px=48)
+        self.assertEqual(_count_neon(out_lumen), (0, 0, 0, 0))
+        core_rgb = out_lumen[rad < 16.0]
+        self.assertGreaterEqual(float(np.median(core_rgb)), 248.0)
+        self.assertLessEqual(float(np.median(core_rgb.max(axis=-1) - core_rgb.min(axis=-1))), 4.0)
+        # Far dark epithelium (rad > 70) must remain 100% untouched
+        far_diff = np.abs(out_lumen[rad > 70].astype(np.float32) - pred_lumen[rad > 70].astype(np.float32))
+        self.assertEqual(float(far_diff.max()), 0.0)
+
+        # Same-tile co-existence: goblet mucosa on left + saturated glare lumen on right -> goblet untouched 0.0/255
+        raw_coex = np.concatenate([raw_clean, raw_lumen], axis=1)
+        pred_coex = np.concatenate([pred_clean, pred_lumen], axis=1)
+        out_coex = apply_saturated_glare_chromatic_guard(raw_coex, pred_coex, halo_radius_px=48)
+        self.assertTrue(np.array_equal(out_coex[:, :180], pred_clean[:, :180]))
+        self.assertEqual(_count_neon(out_coex), (0, 0, 0, 0))
+
+        # (c) Exact 0.0/255 bit parity between single-tile RAM and streaming (in_place=False AND in_place=True)
+        # with glare lumen deliberately centered on strip split y=64
+        st_copy_1x = apply_saturated_glare_chromatic_guard_streaming(
+            raw_lumen, pred_lumen, strip_h=64, halo_radius_px=48, in_place=False
+        )
+        buf_ip_1x = pred_lumen.copy()
+        st_ip_1x = apply_saturated_glare_chromatic_guard_streaming(
+            raw_lumen, buf_ip_1x, strip_h=64, halo_radius_px=48, in_place=True
+        )
+        self.assertIs(st_ip_1x, buf_ip_1x)
+        self.assertTrue(np.array_equal(st_copy_1x, out_lumen))
+        self.assertTrue(np.array_equal(st_ip_1x, out_lumen))
+
+        # 2.5x SR scale mismatch (80x80 4X input -> 200x200 10X SR pred, still straddling strip split y=64)
+        raw_4x = cv2.resize(raw_lumen, (80, 80), interpolation=cv2.INTER_AREA)
+        ref_sr = apply_saturated_glare_chromatic_guard(raw_4x, pred_lumen, halo_radius_px=48, in_place=False)
+        self.assertEqual(_count_neon(ref_sr), (0, 0, 0, 0))
+        st_copy_sr = apply_saturated_glare_chromatic_guard_streaming(
+            raw_4x, pred_lumen, strip_h=64, halo_radius_px=48, in_place=False
+        )
+        buf_ip_sr = pred_lumen.copy()
+        st_ip_sr = apply_saturated_glare_chromatic_guard_streaming(
+            raw_4x, buf_ip_sr, strip_h=64, halo_radius_px=48, in_place=True
+        )
+        self.assertIs(st_ip_sr, buf_ip_sr)
+        self.assertTrue(np.array_equal(st_copy_sr, ref_sr))
+        self.assertTrue(np.array_equal(st_ip_sr, ref_sr))
+
+        # (d) Full E2E infer_tiled & sr_infer_tiled (glare_guard=True default) + out_memmap_path streaming parity
+        class _GlareRingMockModel(torch.nn.Module):
+            def __init__(self, scale: float) -> None:
+                super().__init__()
+                self.scale = float(scale)
+                self._dummy = torch.nn.Parameter(torch.zeros(1))
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                if abs(self.scale - 1.0) > 1e-6:
+                    ho = int(round(x.shape[-2] * self.scale))
+                    wo = int(round(x.shape[-1] * self.scale))
+                    x = torch.nn.functional.interpolate(x, size=(ho, wo), mode="bilinear", align_corners=False)
+                x01 = (x + 1.0) * 0.5
+                min_c = x01.amin(dim=1, keepdim=True)
+                out = torch.empty_like(x01)
+                # Base H&E purple on dark tissue
+                out[:, 0:1] = 132.0 / 255.0
+                out[:, 1:2] = 68.0 / 255.0
+                out[:, 2:3] = 152.0 / 255.0
+                # Inject neon scarlet/yellow Gibbs ring on translucent glare transition
+                ring = (min_c >= 0.55) & (min_c < 0.92)
+                out[:, 0:1] = torch.where(ring, torch.full_like(min_c, 1.0), out[:, 0:1])
+                out[:, 1:2] = torch.where(ring, torch.full_like(min_c, 0.04), out[:, 1:2])
+                out[:, 2:3] = torch.where(ring, torch.full_like(min_c, 0.18), out[:, 2:3])
+                # Gray-suppressed saturated glare core
+                core = min_c >= 0.92
+                out[:, 0:1] = torch.where(core, torch.full_like(min_c, 226.0 / 255.0), out[:, 0:1])
+                out[:, 1:2] = torch.where(core, torch.full_like(min_c, 226.0 / 255.0), out[:, 1:2])
+                out[:, 2:3] = torch.where(core, torch.full_like(min_c, 220.0 / 255.0), out[:, 2:3])
+                return out * 2.0 - 1.0
+
+        m_1x = _GlareRingMockModel(scale=1.0).eval()
+        raw_1x_unguarded = infer_tiled(
+            m_1x, raw_lumen, tile=100, overlap=24, device="cpu", amp=False, dust_lock=0, glare_guard=False
+        )
+        self.assertGreater(sum(_count_neon(raw_1x_unguarded)), 100)
+        fixed_1x = infer_tiled(
+            m_1x, raw_lumen, tile=100, overlap=24, device="cpu", amp=False, dust_lock=0
+        )
+        self.assertEqual(_count_neon(fixed_1x), (0, 0, 0, 0))
+        self.assertGreaterEqual(float(np.median(fixed_1x[rad < 16.0])), 248.0)
+
+        m_sr = _GlareRingMockModel(scale=2.5).eval()
+        sr_unguarded = sr_infer_tiled(
+            m_sr, raw_4x, tile_in=48, overlap_in=16, scale=2.5, device="cpu", amp=False, dust_lock=0, glare_guard=False
+        )
+        self.assertGreater(sum(_count_neon(sr_unguarded)), 100)
+        sr_ram = sr_infer_tiled(
+            m_sr, raw_4x, tile_in=48, overlap_in=16, scale=2.5, device="cpu", amp=False, dust_lock=0
+        )
+        self.assertEqual(_count_neon(sr_ram), (0, 0, 0, 0))
+        self.assertGreaterEqual(float(np.median(sr_ram[rad < 16.0])), 248.0)
+
+        with tempfile.TemporaryDirectory(prefix="guard_v22_sr_mm_") as td:
+            mm_path = Path(td) / "sr_out.npy"
+            sr_mm = sr_infer_tiled(
+                m_sr,
+                raw_4x,
+                tile_in=48,
+                overlap_in=16,
+                scale=2.5,
+                device="cpu",
+                amp=False,
+                max_ram_pixels=1,
+                dust_lock=0,
+                out_memmap_path=mm_path,
+            )
+            self.assertIsInstance(sr_mm, np.memmap)
+            self.assertEqual(_count_neon(np.asarray(sr_mm)), (0, 0, 0, 0))
+            self.assertTrue(np.array_equal(np.asarray(sr_mm), sr_ram))
+
 
 if __name__ == "__main__":
     unittest.main()

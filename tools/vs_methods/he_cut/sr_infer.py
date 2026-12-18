@@ -36,6 +36,8 @@ from .infer import (
     _pad_to_multiple,
     _resolve_device,
     apply_isolated_micro_dust_lock,
+    apply_saturated_glare_chromatic_guard,
+    apply_saturated_glare_chromatic_guard_streaming,
     compute_tile_starts,
     infer_tiled,
     load_generator,
@@ -160,6 +162,8 @@ def sr_infer_tiled(
     min_glass_surround: float = 0.85,
     feather_px: int = 2,
     out_memmap_path: Optional[Union[str, Path]] = None,
+    glare_guard: bool = True,
+    glare_halo_radius_px: int = 48,
 ) -> np.ndarray:
     """Run streaming 2.5x SR tiled inference on an RGB ``(H, W, 3)`` array.
 
@@ -309,7 +313,22 @@ def sr_infer_tiled(
                 feather_px=int(feather_px),
                 in_place=(out_memmap_path is not None),
             )
-        elif out_memmap_path is not None and hasattr(out, "flush"):
+        if bool(glare_guard):
+            if use_memmap or (out_memmap_path is not None):
+                out = apply_saturated_glare_chromatic_guard_streaming(
+                    rgb,
+                    out,
+                    halo_radius_px=int(glare_halo_radius_px),
+                    in_place=True,
+                )
+            else:
+                out = apply_saturated_glare_chromatic_guard(
+                    rgb,
+                    out,
+                    halo_radius_px=int(glare_halo_radius_px),
+                    in_place=False,
+                )
+        if out_memmap_path is not None and hasattr(out, "flush"):
             out.flush()
 
         return out
@@ -335,6 +354,8 @@ def sr_infer_file(
     min_glass_surround: float = 0.85,
     feather_px: int = 2,
     normalize_2688: bool = True,
+    glare_guard: bool = True,
+    glare_halo_radius_px: int = 48,
 ) -> Path:
     """Load one native 4X THÔ slide, run streaming 2.5x SR inference, and save output."""
     src = Path(input_path)
@@ -357,6 +378,8 @@ def sr_infer_file(
         dust_lock=dust_lock,
         min_glass_surround=min_glass_surround,
         feather_px=feather_px,
+        glare_guard=glare_guard,
+        glare_halo_radius_px=glare_halo_radius_px,
     )
     if dst.suffix.lower() in (".tif", ".tiff"):
         need_bigtiff = out_u8.nbytes > (2 * 1024 * 1024 * 1024)
@@ -398,6 +421,7 @@ def build_sr_comparison_panel(
     amp: bool = True,
     dust_lock_4x: int = 400,
     dust_lock_10x: int = 900,
+    glare_guard: bool = True,
 ) -> Dict[str, Any]:
     """Generate 3-arm comparison panel & 1:1 LapVar metrics.
 
@@ -420,6 +444,7 @@ def build_sr_comparison_panel(
         device=device,
         amp=amp,
         dust_lock=dust_lock_4x,
+        glare_guard=glare_guard,
     )
     lap_b = crop_laplacian_var(arm_b)
 
@@ -441,6 +466,8 @@ def build_sr_comparison_panel(
             device=device,
             amp=amp,
             dust_lock=dust_lock_4x,
+            glare_guard=glare_guard,
+            glare_halo_radius_px=20,
         )
         pred_4x_native = pred_4x
         arm_a = cv2.resize(pred_4x, (w_out, h_out), interpolation=cv2.INTER_CUBIC)
@@ -470,6 +497,7 @@ def build_sr_comparison_panel(
             device=device,
             amp=amp,
             dust_lock=dust_lock_10x,
+            glare_guard=glare_guard,
         )
         lap_c = crop_laplacian_var(arm_c)
         diff_bc = np.abs(arm_b.astype(np.float32) - arm_c.astype(np.float32)) / 255.0
@@ -528,6 +556,12 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--dust-lock", type=int, default=400, help="Micro-dust lock max area on 4X input (0 disables)")
     ap.add_argument("--dust-surround", type=float, default=0.85)
     ap.add_argument("--dust-feather", type=int, default=2)
+    ap.add_argument(
+        "--glare-guard",
+        type=int,
+        default=1,
+        help="Enable Guard v2.2 Beer-Lambert saturated lumen glare chromatic guard (1/0)",
+    )
     ap.add_argument("--device", default="auto")
     ap.add_argument("--amp", type=int, default=1)
     # Optional 3-arm comparison panel flags
@@ -566,6 +600,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             dust_lock=a.dust_lock,
             min_glass_surround=a.dust_surround,
             feather_px=a.dust_feather,
+            glare_guard=bool(a.glare_guard),
         )
         print(f"[sr_infer] {i}/{len(items)} {src.name} -> {dst}", flush=True)
 
@@ -607,6 +642,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             device=dev,
             amp=bool(a.amp),
             dust_lock_4x=a.dust_lock,
+            glare_guard=bool(a.glare_guard),
         )
         print(
             f"[sr_compare] saved {cmp_png} metrics={json.dumps({k: v for k, v in res.items() if k != 'panel_u8'})}",
