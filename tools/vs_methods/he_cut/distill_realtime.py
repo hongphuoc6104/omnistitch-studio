@@ -951,6 +951,8 @@ class BeerLambertHematoxylinProminenceLoss(nn.Module):
         prom_max_t = torch.stack(prom_t_list, dim=0).amax(dim=0).detach()
         grad_ch_p = self._scharr_mag(c_h_p)
         grad_ch_t = self._scharr_mag(c_h_t).detach()
+        grad_he_p = self._scharr_mag(c_h_p - c_e_p)
+        grad_he_t = self._scharr_mag(c_h_t - c_e_t).detach()
 
         # Per-image q92(C_H), q92(prom) & physiological H/E ratio C_H / (C_E + 0.05)
         q92_terms: List[torch.Tensor] = []
@@ -1013,8 +1015,11 @@ class BeerLambertHematoxylinProminenceLoss(nn.Module):
             l_dog = torch.stack(dog_terms).mean() + 0.7 * torch.stack(pos_terms).mean()
 
             w_rim = (1.0 + 3.0 * (grad_ch_t > 0.04).float()) * m_core
-            l_rim = ((grad_ch_p - grad_ch_t).abs() * w_rim).sum() / w_rim.sum().clamp_min(1.0)
-            total = 0.75 * l_dog + 0.80 * l_rim + 0.60 * l_q92 + 0.50 * l_he
+            l_rim_ch = ((grad_ch_p - grad_ch_t).abs() * w_rim).sum() / w_rim.sum().clamp_min(1.0)
+            w_gland = (1.0 + 3.0 * (grad_he_t > 0.05).float()) * m_core
+            l_rim_he = ((grad_he_p - grad_he_t).abs() * w_gland).sum() / w_gland.sum().clamp_min(1.0)
+            l_rim = l_rim_ch + 0.65 * l_rim_he
+            total = 0.75 * l_dog + 0.85 * l_rim + 0.60 * l_q92 + 0.50 * l_he
         else:
             l_dog = torch.stack(dist_prom_terms).mean()
             l_rim = torch.stack(dist_rim_terms).mean()
