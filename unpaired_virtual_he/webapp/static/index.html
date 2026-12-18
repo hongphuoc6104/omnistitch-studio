@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Nhuộm H&amp;E Ảo Tiêu bản Đường Tiêu hóa — CTU</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-brand">
+      <div class="brand-badge">CTU &middot; CICT</div>
+      <h1>Nhuộm H&amp;E Ảo Tiêu bản Đường Tiêu hóa</h1>
+    </div>
+    <div class="topbar-status" id="healthBadge">Mô hình 10&times; &amp; 4&times;</div>
+  </header>
+
+  <main class="workspace">
+    <aside class="sidebar">
+      <section class="card">
+        <h2>1. Chọn mẫu tiêu bản</h2>
+        <select id="sampleSelect" aria-label="Chọn mẫu tiêu bản"></select>
+        <button type="button" class="btn btn-primary" id="btnRunSample">Nhuộm H&amp;E ảo</button>
+      </section>
+
+      <section class="card">
+        <h2>2. Tải ảnh từ máy</h2>
+        <label class="file-picker" for="fileInput">
+          <span class="file-btn">Chọn tệp ảnh</span>
+          <span class="file-name" id="fileNameLabel">Chưa chọn tệp</span>
+        </label>
+        <input type="file" id="fileInput" class="sr-only" aria-label="Chọn tệp ảnh từ máy" accept=".tif,.tiff,.png,.jpg,.jpeg,.bmp" />
+        <select id="magSelect" aria-label="Vật kính chụp">
+          <option value="10X">Vật kính 10&times; (0.85 &micro;m/px)</option>
+          <option value="4X">Vật kính 4&times; (2.125 &micro;m/px)</option>
+        </select>
+        <button type="button" class="btn btn-secondary" id="btnUploadStain">Tải lên &amp; Nhuộm</button>
+      </section>
+
+      <section class="card metrics-card">
+        <h2>3. Chỉ số đo trực tiếp</h2>
+        <dl class="metrics-grid" id="metricsPanel">
+          <div><dt>Kích thước ảnh</dt><dd id="mSize">&mdash;</dd></div>
+          <div><dt>Vật kính</dt><dd id="mMag">&mdash;</dd></div>
+          <div><dt>Vùng chứa mô</dt><dd id="mTissue">&mdash;</dd></div>
+          <div><dt>Chế độ mô hình</dt><dd id="mBlendMode" class="metric-mode">&mdash;</dd></div>
+          <div><dt>Độ nét mô (Trước &rarr; Sau)</dt><dd id="mLap">&mdash;</dd></div>
+          <div><dt id="mSixthLabel">Sai lệch nền kính</dt><dd id="mSixthVal">&mdash;</dd></div>
+        </dl>
+      </section>
+    </aside>
+
+    <section class="viewer-panel">
+      <div class="viewer-toolbar">
+        <div class="tab-group">
+          <button type="button" class="tab-btn active" data-view="curtain" id="tabCurtain">Kéo rèm so sánh</button>
+          <button type="button" class="tab-btn" data-view="side" id="tabSide">Xem song song</button>
+          <button type="button" class="tab-btn" data-view="zoom1to1" id="tabZoom">Phóng đại gốc 1:1</button>
+        </div>
+        <div class="action-group">
+          <button type="button" id="btnDownloadJson" class="btn btn-outline" disabled>Tải thông số (.JSON)</button>
+          <a id="downloadLink" class="btn btn-outline disabled" href="#" download="virtual_he_ctu.png">Tải ảnh (.PNG)</a>
+        </div>
+      </div>
+
+      <div class="status-bar" id="statusBar" role="alert"></div>
+
+      <div class="stage-wrap">
+        <div class="view-pane active" id="viewCurtain">
+          <div class="curtain-box" id="curtainBox">
+            <img id="curtainHeImg" alt="Nhuộm H&E ảo" />
+            <div class="curtain-clip" id="curtainClip">
+              <img id="curtainInImg" alt="Chưa nhuộm" />
+            </div>
+            <div class="curtain-divider" id="curtainDivider"></div>
+            <span class="corner-tag tag-left">Chưa nhuộm</span>
+            <span class="corner-tag tag-right">Nhuộm H&amp;E ảo</span>
+          </div>
+          <div class="slider-bar">
+            <span>Chưa nhuộm</span>
+            <input type="range" id="curtainRange" min="0" max="100" value="48" />
+            <span>H&amp;E ảo</span>
+          </div>
+        </div>
+
+        <div class="view-pane" id="viewSide">
+          <div class="side-grid">
+            <figure class="side-card">
+              <figcaption>Chưa nhuộm</figcaption>
+              <img id="sideInImg" alt="Chưa nhuộm" />
+            </figure>
+            <figure class="side-card">
+              <figcaption>Nhuộm H&amp;E ảo</figcaption>
+              <img id="sideHeImg" alt="Nhuộm H&E ảo" />
+            </figure>
+          </div>
+        </div>
+
+        <div class="view-pane" id="viewZoom">
+          <div class="zoom-controls">
+            <span>Tâm vùng soi (X / Y):</span>
+            <input type="range" id="zoomX" min="10" max="90" value="50" />
+            <input type="range" id="zoomY" min="10" max="90" value="50" />
+            <span id="zoomCoordLabel">(0, 0) px &middot; 420&times;420 px</span>
+          </div>
+          <div class="side-grid">
+            <figure class="side-card">
+              <figcaption>Gốc 1:1 &mdash; Chưa nhuộm</figcaption>
+              <div class="canvas-wrap">
+                <canvas id="canvasIn1to1" width="420" height="420"></canvas>
+              </div>
+            </figure>
+            <figure class="side-card">
+              <figcaption>Gốc 1:1 &mdash; Nhuộm H&amp;E ảo</figcaption>
+              <div class="canvas-wrap">
+                <canvas id="canvasHe1to1" width="420" height="420"></canvas>
+              </div>
+            </figure>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

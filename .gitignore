@@ -1,16 +1,8 @@
-# ==========================================
-# WSI Stitching Studio - .gitignore
-# ==========================================
+# =============================================================================
+# Unpaired Deep Generative Virtual H&E Staining — .gitignore
+# =============================================================================
 
-# Data directories (excluding sample_data)
-data/
-uploads/
-*.dzi
-*_files/
-*.tif
-*.tiff
-
-# Python Bytecode & Cache
+# Python bytecode & packaging caches
 __pycache__/
 *.py[cod]
 *$py.class
@@ -18,19 +10,55 @@ __pycache__/
 build/
 dist/
 *.egg-info/
+.pytest_cache/
+.mypy_cache/
 
-# Virtual Environments
+# Virtual environments
 .venv/
 venv/
 env/
 
-# IDE & OS Artifacts
+# IDE & OS artifacts
 .vscode/
 .idea/
 .DS_Store
 Thumbs.db
 *.log
 
-# Locally rendered JOSS artifacts
-paper/paper.pdf
-paper/jats/
+# Runtime outputs & raw image caches
+data/
+uploads/
+runtime_outputs/
+unpaired_virtual_he/webapp/runtime_outputs/
+*.tif
+*.tiff
+*.dzi
+*_files/
+
+# Model checkpoints & large binary artifacts (NEVER commit to Git)
+weights_archive/
+*.pth
+*.pt
+*.torch
+*.ckpt
+*.safetensors
+*.onnx
+*.bin
+*.npy
+*.npz
+*.h5
+
+# Security, credentials, cookies, tokens & local agent caches (NEVER commit)
+.env
+.env.*
+*secret*
+*cookie*
+*token*
+*credential*
+storage_state.json
+token.json
+accounts.json
+.notebooklm.json
+.nblm/
+.colab_scratch/
+.test_scratch/
