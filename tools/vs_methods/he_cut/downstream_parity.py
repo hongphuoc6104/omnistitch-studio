@@ -1344,6 +1344,7 @@ def evaluate_downstream_parity(
     eval_split: str = "val",
     sr_capture_mode: str = "auto",
     real_feat_patient_ids: Optional[Sequence[str]] = None,
+    paired_domains: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Run full Nuclear, Goblet-Mucin, Betti-1 Topology, HC-04 RBC & CP-PRDC/UOT Clinical Gate.
 
@@ -1782,6 +1783,7 @@ def evaluate_downstream_parity(
         external_metrics=ext_with_oracle,
         eval_split=eval_split,
         sr_capture_mode=sr_capture_mode,
+        paired_domains=paired_domains,
     )
 
     return {
@@ -1789,6 +1791,7 @@ def evaluate_downstream_parity(
         "profile": prof.name,
         "optical_mag": mag_key,
         "mode": mode_norm,
+        "paired_domains": gate.get("paired_domains"),
         "eval_split": str(eval_split).strip().lower(),
         "sr_capture_mode": gate.get("sr_capture_mode"),
         "n_pred": len(pred_nucs),
@@ -1826,6 +1829,7 @@ def evaluate_clinical_gate(
     external_metrics: Optional[Mapping[str, Any]] = None,
     eval_split: str = "val",
     sr_capture_mode: str = "auto",
+    paired_domains: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Evaluate strict clinical acceptance criteria -> ``PASS_CLINICAL_STUDIO`` or ``NEEDS_WAVE5_REFINEMENT``."""
     prof = resolve_profile(profile)
@@ -2039,10 +2043,18 @@ def evaluate_clinical_gate(
     else:
         eff_sr_mode = None
 
-    # Paired nuclear Dice (strictly enforced on LIVE_VIEW_STUDENT and 0-warp same_capture SR_25X;
-    # advisory on cross-capture 4X->10X SR where non-rigid cover-glass warp + 5.3x DOF mismatch apply).
+    eff_paired_domains: Optional[bool] = paired_domains
+    if eff_paired_domains is None and "paired_domains" in ext and ext["paired_domains"] is not None:
+        eff_paired_domains = bool(ext["paired_domains"])
+    # Cross-GAN Abbe diffraction regime: comparing two independent neural models (m_sr vs m_10x)
+    # across the 4X NA=0.10 cutoff where HF chromatin phase (>0.16 cyc/px) is statistically
+    # uncorrelated even at 0.00 px geometric registration (paired_domains=False).
+    is_cross_gan_sr = (prof.name == "SR_25X") and (eff_paired_domains is False)
+
+    # Paired nuclear Dice (strictly enforced on LIVE_VIEW_STUDENT and pixel-paired same_capture SR_25X;
+    # advisory on cross-capture or independent cross-GAN 4X->10X SR where Abbe NA=0.10 / DOF apply).
     if paired_spatial is not None and prof.min_paired_nuclear_dice_tol2 is not None:
-        if prof.name != "SR_25X" or eff_sr_mode == "same_capture":
+        if prof.name != "SR_25X" or (eff_sr_mode == "same_capture" and not is_cross_gan_sr):
             _add_ge(
                 "paired_nuclear_dice_tol2",
                 float(paired_spatial["paired_nuclear_dice_tol2"]),
@@ -2064,9 +2076,20 @@ def evaluate_clinical_gate(
             f"Run Wave-5 R3GAN-Proj + WiSE-FT refinement to push KID_PhikonV2 <= {kid_lim:.4f} ({kid_cal['source']}).",
         )
 
-    # Cross-FRC HF hallucination & passband checks (NX9 GATE-CAL-02)
+    # Cross-FRC HF hallucination & passband checks (NX9 GATE-CAL-02 & BUG-SR-FRC-01 1.0-offset fix)
+    # Note: sr_eval_metrics.py defines frc_hf_halluc_excess = incoh_power / hf_denom (1.0-centered
+    # power ratio) alongside 0.0-centered frc_hf_power_excess = max(0, ratio - 1.0). Therefore,
+    # whenever cross-capture, paired_domains=False (independent cross-GAN), or frc_hf_power_excess
+    # is present, enforce the 1.0-offset-aligned ceiling (1.35 == 1.0 + 0.35), while preserving the
+    # strict 0.35 oracle ceiling for legacy same-network pixel-paired inputs without power_excess.
     if "frc_hf_halluc_excess" in ext and prof.max_frc_hf_halluc_excess is not None:
-        if prof.name == "SR_25X" and eff_sr_mode == "same_capture" and prof.max_frc_hf_halluc_excess_same_capture is not None:
+        if (
+            prof.name == "SR_25X"
+            and eff_sr_mode == "same_capture"
+            and not is_cross_gan_sr
+            and "frc_hf_power_excess" not in ext
+            and prof.max_frc_hf_halluc_excess_same_capture is not None
+        ):
             hf_lim = float(prof.max_frc_hf_halluc_excess_same_capture)
         else:
             hf_lim = float(prof.max_frc_hf_halluc_excess)
@@ -2084,7 +2107,7 @@ def evaluate_clinical_gate(
             "Clamp 1.0-offset-corrected SR HF power excess <= 0.35 (blocks checkerboard/Mie-grit amplification without over-smoothing).",
         )
     if "frc_sr_band_auc" in ext and prof.min_frc_sr_band_auc is not None:
-        if prof.name != "SR_25X" or eff_sr_mode == "same_capture":
+        if prof.name != "SR_25X" or (eff_sr_mode == "same_capture" and not is_cross_gan_sr):
             _add_ge(
                 "frc_sr_band_auc",
                 float(ext["frc_sr_band_auc"]),
@@ -2200,6 +2223,7 @@ def evaluate_clinical_gate(
     return {
         "profile": prof.name,
         "sr_capture_mode": eff_sr_mode,
+        "paired_domains": eff_paired_domains,
         "kid_calibration": kid_cal,
         "verdict": verdict,
         "passed_checks": passed_cnt,

@@ -733,6 +733,188 @@ class TestNX9GateCalibration(unittest.TestCase):
         self.assertIn("cmcc_4x_to_10x_comp_max_de00", drift_fails)
         self.assertIn("cmcc_sr_to_10x_comp_max_de00", drift_fails)
 
+    def test_wave56_sr_25x_cross_gan_paired_domains_false_and_bug_sr_frc_01(self) -> None:
+        """#800.3(c): Independent cross-GAN SR_25X (paired_domains=False) fixes BUG-SR-FRC-01 while failing closed."""
+        ref = _make_gi_mucosa_phantom(256, 256, mag="10X", seed=8031)
+        # Integer 4-px spatial roll preserves exact 1:1 sharpness & nuclear morphometry while breaking pixelwise
+        # nuclear overlap (paired_nuclear_dice_tol2 < 0.65), mirroring independent cross-GAN phase offset.
+        pred_shifted = np.roll(ref, shift=4, axis=1)
+
+        # 1. Cross-GAN SR_25X (paired_domains=False) via BOTH evaluate_downstream_parity & suite_gate_runner
+        ext_cross_gan_ok = {
+            "paired_domains": False,
+            "frc_sr_band_auc": 0.045,
+            "delta_frc_sr_band_auc": 0.012,
+            "frc_hf_halluc_excess": 0.942,
+            "frc_hf_power_excess": 0.0,
+            "reproj_4x_l1": 0.022,
+            "squirrel_rsp_4x": 0.95,
+            "nuclear_density_corr_32": 0.76,
+            "white_area_dice_tol2": 0.72,
+            "sr_nuclear_frac_abs_err": 0.04,
+        }
+        rep_ok = evaluate_downstream_parity(
+            [pred_shifted],
+            [ref],
+            profile="SR_25X",
+            mode="paired",
+            paired_domains=False,
+            sr_capture_mode="same_capture",
+            external_metrics=ext_cross_gan_ok,
+        )
+        self.assertEqual(rep_ok["verdict"], VERDICT_PASS, msg=f"Cross-GAN SR failed: {rep_ok['failed_checks']}")
+        self.assertFalse(rep_ok["paired_domains"])
+        self.assertLess(float(rep_ok["paired_spatial"]["paired_nuclear_dice_tol2"]), 0.65)
+        checked_metrics = {c["metric"] for c in rep_ok["checks"]}
+        self.assertIn("delta_frc_sr_band_auc", checked_metrics)
+        self.assertIn("frc_hf_halluc_excess", checked_metrics)
+        self.assertIn("frc_hf_power_excess", checked_metrics)
+        self.assertNotIn("paired_nuclear_dice_tol2", checked_metrics)
+
+        # Same propagation through evaluate_single_track (external_metrics['paired_domains']=False)
+        track_ok = evaluate_single_track(
+            "SR_25X",
+            {
+                "mode": "paired",
+                "sr_capture_mode": "same_capture",
+                "pred_images": [pred_shifted],
+                "real_images": [ref],
+                "external_metrics": ext_cross_gan_ok,
+            },
+            allow_partial_pillars=True,
+        )
+        self.assertEqual(track_ok["verdict"], VERDICT_PASS, msg=f"Track SR failed: {track_ok['failed_checks']}")
+
+        # 2. Fail-closed probes under cross-GAN SR_25X (paired_domains=False):
+        #    (a) Checkerboard / HF ringing (>1.35 / >0.35), (b) negative delta_frc_sr_band_auc, (c) bad reproj_4x/RSP
+        ext_bad = dict(ext_cross_gan_ok)
+        ext_bad.update(
+            {
+                "frc_hf_halluc_excess": 1.80,
+                "frc_hf_power_excess": 0.80,
+                "delta_frc_sr_band_auc": -0.005,
+                "reproj_4x_l1": 0.045,
+                "squirrel_rsp_4x": 0.72,
+            }
+        )
+        rep_bad = evaluate_downstream_parity(
+            [pred_shifted],
+            [ref],
+            profile="SR_25X",
+            mode="paired",
+            paired_domains=False,
+            sr_capture_mode="same_capture",
+            external_metrics=ext_bad,
+        )
+        self.assertEqual(rep_bad["verdict"], VERDICT_REFINE)
+        bad_fails = {c["metric"] for c in rep_bad["failed_checks"]}
+        for m_name in (
+            "frc_hf_halluc_excess",
+            "frc_hf_power_excess",
+            "delta_frc_sr_band_auc",
+            "reproj_4x_l1",
+            "squirrel_rsp_4x",
+        ):
+            self.assertIn(m_name, bad_fails)
+
+        # 3. Legacy same-network pixel-paired oracle (paired_domains=True, no frc_hf_power_excess) keeps 0.35 ceiling
+        rep_legacy = evaluate_downstream_parity(
+            [ref],
+            [ref],
+            profile="SR_25X",
+            mode="paired",
+            paired_domains=True,
+            sr_capture_mode="same_capture",
+            external_metrics={"frc_sr_band_auc": 0.10, "frc_hf_halluc_excess": 0.48, "reproj_4x_l1": 0.020},
+        )
+        self.assertEqual(rep_legacy["verdict"], VERDICT_REFINE)
+        leg_fails = {c["metric"] for c in rep_legacy["failed_checks"]}
+        self.assertIn("frc_hf_halluc_excess", leg_fails)
+        self.assertIn("frc_sr_band_auc", leg_fails)
+
+    def test_wave56_cmcc_cross_gan_compartment_anchored_solver_and_zoom_windows(self) -> None:
+        """#800.3(b): Upgraded CMCC-v3 cures EIV stroma attenuation on shifted noisy cross-GANs & balances zoom windows."""
+        from tests.test_he_cut_cross_mag_color import _synthesize_gi_biopsy_pair
+        from tools.vs_methods.he_cut.cross_mag_color import (
+            compute_cross_mag_zoom_weights,
+            estimate_kohler_flatfield_grid,
+            export_cmcc_webgl2_profile_json,
+            fit_cmcc_w_delta,
+            linear_to_srgb,
+            srgb_to_linear,
+            warp_4x_to_10x_phase_locked,
+        )
+
+        cal = _synthesize_gi_biopsy_pair(size_10x=200, seed=8041)
+        ev = _synthesize_gi_biopsy_pair(size_10x=200, seed=8042)
+
+        def _shift_and_noise(
+            img_f: np.ndarray,
+            flat_true: np.ndarray,
+            gamma_rgb: tuple[float, float, float],
+            sigma: float,
+            seed_off: int,
+        ) -> np.ndarray:
+            r = np.random.default_rng(8043 + seed_off)
+            fl = np.maximum(srgb_to_linear(flat_true), 1e-4)
+            trans = np.clip(srgb_to_linear(img_f) / fl, 1e-4, 1.0)
+            od = -np.log10(trans)
+            tis = (np.linalg.norm(od, axis=-1, keepdims=True) > 0.05).astype(np.float64)
+            od_s = np.clip(od * np.asarray(gamma_rgb, dtype=np.float64)[None, None, :], 0.0, 2.2)
+            out = linear_to_srgb(np.clip(fl * (10.0 ** (-od_s)), 0.0, 1.0))
+            return np.clip(out + tis * r.normal(0.0, sigma, size=out.shape), 0.0, 1.0).astype(np.float32)
+
+        c4 = _shift_and_noise(cal["img_4x"], cal["flat_4_true"], (1.18, 0.88, 1.14), 0.045, 1)
+        e4 = _shift_and_noise(ev["img_4x"], ev["flat_4_true"], (1.18, 0.88, 1.14), 0.045, 2)
+        csr = _shift_and_noise(cal["img_sr"], cal["flat_10_true"], (1.10, 0.93, 1.09), 0.045, 3)
+        esr = _shift_and_noise(ev["img_sr"], ev["flat_10_true"], (1.10, 0.93, 1.09), 0.045, 4)
+        c10 = _shift_and_noise(cal["img_10x"], cal["flat_10_true"], (1.0, 1.0, 1.0), 0.045, 5)
+        e10 = _shift_and_noise(ev["img_10x"], ev["flat_10_true"], (1.0, 1.0, 1.0), 0.045, 6)
+
+        # 1. Regime auto-detection in fit_cmcc_w_delta
+        f_c4 = estimate_kohler_flatfield_grid(c4)
+        f_c10 = estimate_kohler_flatfield_grid(c10)
+        c4_w = warp_4x_to_10x_phase_locked(c4, c10.shape[:2])
+        W4, diag4 = fit_cmcc_w_delta(c4_w, c10, src_mag="4X", src_flat_grid=f_c4, ref_flat_grid=f_c10)
+        self.assertEqual(diag4["regime"], "cross_model_gan")
+        self.assertTrue(np.all(np.isfinite(W4)))
+
+        # 2. Full 8/8 zero-shot unseen CMCC-v3 PASS with strict pixel & compartment improvement
+        rep = evaluate_cross_mag_color_continuity(
+            calib_4x=c4,
+            calib_10x=c10,
+            calib_sr=csr,
+            eval_4x=e4,
+            eval_10x=e10,
+            eval_sr=esr,
+            zoom_steps=11,
+            eval_mode="cross_model_gan",
+            require_sr=True,
+            require_glass=True,
+        )
+        self.assertTrue(rep["passed"], msg=f"Shifted cross-GAN CMCC failed: {rep['failed_checks']}")
+        m = rep["metrics"]
+        self.assertLess(m["cmcc_4x_to_10x_mean_de00"], m["unharm_4x_to_10x_mean_de00"])
+        self.assertLess(m["cmcc_sr_to_10x_mean_de00"], m["unharm_sr_to_10x_mean_de00"])
+        self.assertLessEqual(m["cmcc_4x_to_10x_comp_max_de00"], 2.0)
+        self.assertLessEqual(m["cmcc_sr_to_10x_comp_max_de00"], 2.0)
+        self.assertLessEqual(m["cmcc_4x_to_10x_glass_comp_de00"], 1.0)
+        self.assertLessEqual(m["cmcc_sr_to_10x_glass_comp_de00"], 1.0)
+        self.assertLessEqual(m["cmcc_zoom_max_step_comp_de00"], 0.80)
+        self.assertLessEqual(m["cmcc_webgl2_mat3_pack_err"], 1e-5)
+
+        # 3. Balanced ln(z) default zoom windows exported in WebGL2 profile & distributed over >= 4 steps
+        prof = export_cmcc_webgl2_profile_json(W_delta_4x=W4, W_delta_sr=W4)
+        self.assertEqual(prof["zoom_windows"]["4x_to_sr"], [1.2, 1.95])
+        self.assertEqual(prof["zoom_windows"]["sr_to_10x"], [1.85, 2.5])
+        zs = np.geomspace(1.0, 2.5, 11)
+        z_sr_lo, z_sr_hi = prof["zoom_windows"]["4x_to_sr"]
+        z_10_lo, z_10_hi = prof["zoom_windows"]["sr_to_10x"]
+        w_sr = [compute_cross_mag_zoom_weights(float(z), z_start=z_sr_lo, z_end=z_sr_hi)[0] for z in zs]
+        w_10 = [compute_cross_mag_zoom_weights(float(z), z_start=z_10_lo, z_end=z_10_hi)[0] for z in zs]
+        self.assertGreaterEqual(sum(1 for w in w_sr if 0.0 < w < 1.0), 4)
+        self.assertGreaterEqual(sum(1 for w in w_10 if 0.0 < w < 1.0), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

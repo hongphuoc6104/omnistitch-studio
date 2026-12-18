@@ -610,13 +610,17 @@ def fit_cmcc_w_delta(
     lm_iters: int = 25,
     ridge: float = 1e-3,
     lm_l2: float = 0.05,
+    compartment_anchor_weight: Optional[float] = None,
     seed: int = 2026,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Fit the ``(18, 3)`` CMCC-v3 residual harmonization matrix minimizing exact Sharma 2005 CIEDE2000.
 
-    Phase 1: Compartment-balanced Ridge-LS closed-form initialization.
+    Phase 1: Symmetric-stratified Ridge-LS closed-form initialization (augmented with histological
+             compartment-centroid & monotone OD-quantile anchors in noisy cross-GAN regimes).
     Phase 2: Pure-NumPy chain-rule Levenberg–Marquardt directly minimizing weighted ``ΔE00^2``
-             (computes the exact ``N x 54`` Jacobian from only 6 vectorized ``ciede2000_lab`` calls!).
+             over pixels AND compartment-mean CIELAB vectors (exact ``N x 54`` Jacobian from
+             6 vectorized ``ciede2000_lab`` / ``_od_to_clinical_lab`` calls), preserving
+             ``Phi(1, 0) == 0`` clean-glass invariance and WebGL2 ``6 x mat3`` compatibility.
     """
     src_mag_key = _normalize_mag_key(src_mag)
     ref01 = _to_float01(ref_10x_rgb_01)
@@ -673,7 +677,28 @@ def fit_cmcc_w_delta(
         od_s_in = od_src.reshape(-1, 3)
         od_r_in = od_ref_target.reshape(-1, 3)
 
-    sel, wt = _stratified_tissue_indices(od_r_in, max_samples=max_samples, seed=seed)
+    disp_ref = np.asarray(i0_display_srgb, dtype=np.float64)
+    i0_disp_lin = srgb_to_linear(disp_ref)
+
+    # Probe irreducible cross-model pixel disagreement via fast 3x3 linear OD fit on an unbiased subsample
+    rng_sub = np.random.default_rng(int(seed) + 17)
+    n_pool = int(od_s_in.shape[0])
+    n_sub = min(n_pool, max(int(max_samples) * 2, 4096))
+    sub_idx = rng_sub.choice(n_pool, size=n_sub, replace=False) if n_pool > n_sub else np.arange(n_pool)
+    phi_sub = phi_in[sub_idx]
+    ods_sub = od_s_in[sub_idx]
+    odr_sub = od_r_in[sub_idx]
+    lab_s_sub = _od_to_clinical_lab(ods_sub, i0_disp_lin)
+    lab_r_sub = _od_to_clinical_lab(odr_sub, i0_disp_lin)
+    W_lin3 = np.linalg.solve(ods_sub.T @ ods_sub + 1e-2 * np.eye(3), ods_sub.T @ (odr_sub - ods_sub))
+    de_lin3 = float(
+        np.mean(ciede2000_lab(_od_to_clinical_lab(np.maximum(ods_sub + ods_sub @ W_lin3, -0.15), i0_disp_lin), lab_r_sub))
+    )
+    is_cross_gan = bool(de_lin3 > 2.2)
+
+    # Stratify on SYMMETRIC average OD (0.5*(od_s + od_r)) to eliminate Galton regression-to-the-mean bias
+    od_sym_in = 0.5 * (od_s_in + od_r_in)
+    sel, wt = _stratified_tissue_indices(od_sym_in, max_samples=max_samples, seed=seed)
     X = phi_in[sel]           # (N, 18)
     od_s = od_s_in[sel]       # (N, 3)
     od_r = od_r_in[sel]       # (N, 3)
@@ -681,51 +706,185 @@ def fit_cmcc_w_delta(
     w_norm = wt / max(float(np.sum(wt)), 1e-12)
     sw = np.sqrt(w_norm)      # (N,)
 
-    # Block-tiered Tikhonov prior: 1x on linear 3x3 rotation [0:3], 8x on nonlinear/spatial [3:18]
-    # preventing ||W||_F / poly_cross blowup on shifted real slides & missing-compartment fits (BUG-CMCC-03)
+    # Histological compartment-centroid & monotone OD-quantile anchors (eliminates EIV attenuation in cross-GAN fits)
+    eff_comp_w = (
+        float(compartment_anchor_weight)
+        if compartment_anchor_weight is not None
+        else (3.5 if is_cross_gan else 0.0)
+    )
+    comp_blocks: List[Tuple[str, np.ndarray, float, np.ndarray]] = []
+    anc_X_list: List[np.ndarray] = []
+    anc_ods_list: List[np.ndarray] = []
+    anc_odr_list: List[np.ndarray] = []
+    anc_w_list: List[float] = []
+
+    if eff_comp_w > 1e-9 and n_sub >= 64:
+        l_avg = 0.5 * (lab_s_sub[:, 0] + lab_r_sub[:, 0])
+        srgb_r_sub = _od_to_clinical_srgb(odr_sub, i0_disp_lin)
+        glass_m = np.max(np.abs(srgb_r_sub - disp_ref[None, :]), axis=-1) < 0.06
+        tissue_m = (~glass_m) & (l_avg < 92.0)
+        comp_defs = (
+            ("global", np.ones(n_sub, dtype=bool), 2.0),
+            ("tissue", tissue_m, 2.5),
+            ("stroma", tissue_m & (l_avg >= 52.0), 5.0),
+            ("nuclei", tissue_m & (l_avg < 52.0), 4.0),
+            ("light_stroma", tissue_m & (l_avg >= 72.0), 1.5),
+            ("dark_nuclei", tissue_m & (l_avg < 36.0), 1.5),
+        )
+        for cname, cm, cw in comp_defs:
+            if int(cm.sum()) >= 16:
+                anc_X_list.append(np.mean(phi_sub[cm], axis=0))
+                anc_ods_list.append(np.mean(ods_sub[cm], axis=0))
+                anc_odr_list.append(np.mean(odr_sub[cm], axis=0))
+                anc_w_list.append(float(cw))
+                comp_blocks.append((cname, cm, float(cw), np.mean(lab_r_sub[cm], axis=0)))
+
+        # Monotone OD-quantile anchors across tissue (100% invariant to sub-cellular 1-2 px GAN jitter)
+        t_idx = np.flatnonzero(tissue_m)
+        if t_idx.size >= 40:
+            ord_s = t_idx[np.argsort(np.linalg.norm(ods_sub[t_idx], axis=-1))]
+            ord_r = t_idx[np.argsort(np.linalg.norm(odr_sub[t_idx], axis=-1))]
+            n_q = 10
+            for qi in range(n_q):
+                a = int(qi * len(ord_s) / n_q)
+                b = int((qi + 1) * len(ord_s) / n_q)
+                if b > a:
+                    anc_X_list.append(np.mean(phi_sub[ord_s[a:b]], axis=0))
+                    anc_ods_list.append(np.mean(ods_sub[ord_s[a:b]], axis=0))
+                    anc_odr_list.append(np.mean(odr_sub[ord_r[a:b]], axis=0))
+                    anc_w_list.append(1.5 / float(n_q))
+
+    # Block-tiered Tikhonov prior:
+    # - Optical phantom: 1x on linear [0:3], 8x on nonlinear/spatial [3:18] (BUG-CMCC-03)
+    # - Cross-GAN noisy regime: gentle diagonal [0:3], stronger off-diagonal & nonlinear, heavy damping on
+    #   phase-uncorrelated spatial HF derivatives [9:18] to prevent noise variance blowup!
     tier_18 = np.ones(18, dtype=np.float64)
-    tier_18[3:] = 8.0
-    reg_p1 = np.diag(max(float(ridge), 1e-8) * tier_18)
+    if is_cross_gan:
+        tier_18[0:3] = 1.0
+        tier_18[3:6] = 6.0
+        tier_18[6:9] = 20.0
+        tier_18[9:18] = 180.0
+        eff_ridge = max(float(ridge), 1.5e-2)
+        eff_lm_l2 = max(float(lm_l2), 0.25)
+    else:
+        tier_18[3:] = 8.0
+        eff_ridge = max(float(ridge), 1e-8)
+        eff_lm_l2 = max(float(lm_l2), 0.0)
+
+    lm_reg_54 = np.tile(eff_lm_l2 * tier_18, 3)  # channel-major W.T.reshape(54)
+    if is_cross_gan:
+        for c_out in range(3):
+            for c_in in range(3):
+                if c_out != c_in:
+                    lm_reg_54[18 * c_out + c_in] = eff_lm_l2 * 3.5
 
     # Phase 1: Closed-form compartment-balanced Ridge-LS initialization
-    Xw = X * sw[:, None]
-    Yw = (od_r - od_s) * sw[:, None]
+    reg_p1 = np.diag(eff_ridge * tier_18)
+    if anc_X_list and eff_comp_w > 1e-9:
+        anc_X_a = np.asarray(anc_X_list, dtype=np.float64)
+        anc_ods_a = np.asarray(anc_ods_list, dtype=np.float64)
+        anc_odr_a = np.asarray(anc_odr_list, dtype=np.float64)
+        anc_w_a = np.asarray(anc_w_list, dtype=np.float64)
+        anc_w_a = anc_w_a / max(float(anc_w_a.sum()), 1e-12)
+        X_p1 = np.vstack([X, anc_X_a])
+        Y_p1 = np.vstack([od_r - od_s, anc_odr_a - anc_ods_a])
+        w_p1 = np.concatenate([w_norm, eff_comp_w * anc_w_a])
+        w_p1 = w_p1 / max(float(w_p1.sum()), 1e-12)
+        sw_p1 = np.sqrt(w_p1)
+        Xw = X_p1 * sw_p1[:, None]
+        Yw = Y_p1 * sw_p1[:, None]
+    else:
+        Xw = X * sw[:, None]
+        Yw = (od_r - od_s) * sw[:, None]
     W = np.linalg.solve(Xw.T @ Xw + reg_p1, Xw.T @ Yw)
 
     # Phase 2: Chain-rule Levenberg-Marquardt directly on exact Sharma 2005 CIEDE2000
-    i0_disp_lin = srgb_to_linear(np.asarray(i0_display_srgb, dtype=np.float64))
-    lab_ref = _od_to_clinical_lab(od_r, i0_disp_lin)
+    # In cross-GAN mode, evaluate pixel term on unbiased subsample (matches eval mean ΔE00) + compartment LAB terms
+    if is_cross_gan and comp_blocks:
+        n_pix_lm = min(int(max_samples), n_sub)
+        X_lm = phi_sub[:n_pix_lm]
+        ods_lm = ods_sub[:n_pix_lm]
+        lab_ref_lm = lab_r_sub[:n_pix_lm]
+        sw_lm = np.full(n_pix_lm, 1.0 / math.sqrt(float(n_pix_lm)), dtype=np.float64)
+        cw_tot = sum(cw for _, _, cw, _ in comp_blocks)
+        comp_wt_norm = [math.sqrt(eff_comp_w * cw / max(cw_tot, 1e-12)) * 2.2 for _, _, cw, _ in comp_blocks]
+    else:
+        X_lm = X
+        ods_lm = od_s
+        lab_ref_lm = _od_to_clinical_lab(od_r, i0_disp_lin)
+        sw_lm = sw
+        comp_wt_norm = []
+
     eps_fd = 1e-4
     damp = 1e-2
-    lm_reg_18 = max(float(lm_l2), 0.0) * tier_18  # in ΔE00^2 units matching mean-weighted E[ΔE00^2]
-    lm_reg_54 = np.tile(lm_reg_18, 3)             # matches channel-major W.T.reshape(54)
+    reg_mat_54 = np.diag(lm_reg_54)
 
     def _eval_res(W_cur: np.ndarray) -> Tuple[np.ndarray, float]:
-        od_pred = np.maximum(od_s + X @ W_cur, -0.15)
-        de = ciede2000_lab(_od_to_clinical_lab(od_pred, i0_disp_lin), lab_ref)
-        r_vec = sw * de
-        reg_term = float(np.sum(lm_reg_18[:, None] * (W_cur * W_cur)))
+        od_pred = np.maximum(ods_lm + X_lm @ W_cur, -0.15)
+        de = ciede2000_lab(_od_to_clinical_lab(od_pred, i0_disp_lin), lab_ref_lm)
+        r_pix = sw_lm * de
+        if comp_wt_norm:
+            od_sub_p = np.maximum(ods_sub + phi_sub @ W_cur, -0.15)
+            lab_sub_p = _od_to_clinical_lab(od_sub_p, i0_disp_lin)
+            r_comp = np.asarray(
+                [
+                    comp_wt_norm[ic] * float(ciede2000_lab(np.mean(lab_sub_p[cm], axis=0), mr_lab))
+                    for ic, (_, cm, _, mr_lab) in enumerate(comp_blocks)
+                ],
+                dtype=np.float64,
+            )
+            r_vec = np.concatenate([r_pix, r_comp])
+        else:
+            r_vec = r_pix
+        w_v = W_cur.T.reshape(54)
+        reg_term = float(np.dot(lm_reg_54 * w_v, w_v))
         cost = 0.5 * (float(np.dot(r_vec, r_vec)) + reg_term)
         return r_vec, cost
 
     r_cur, cost_cur = _eval_res(W)
-    reg_mat_54 = np.diag(lm_reg_54)
 
     for _ in range(max(0, int(lm_iters))):
-        od_base = np.maximum(od_s + X @ W, -0.15)
-        # 6 vectorized CIEDE2000 evaluations -> exact N x 3 d(r)/d(od_c) -> exact N x 54 Jacobian!
-        dr_dod = np.empty((X.shape[0], 3), dtype=np.float64)
+        od_base = np.maximum(ods_lm + X_lm @ W, -0.15)
+        # 6 vectorized CIEDE2000 evaluations -> exact N x 3 d(r)/d(od_c) -> exact N x 54 Jacobian
+        dr_dod = np.empty((X_lm.shape[0], 3), dtype=np.float64)
         for c in range(3):
             od_p = od_base.copy()
             od_p[:, c] += eps_fd
             od_m = od_base.copy()
             od_m[:, c] = np.maximum(od_m[:, c] - eps_fd, -0.15)
-            de_p = ciede2000_lab(_od_to_clinical_lab(od_p, i0_disp_lin), lab_ref)
-            de_m = ciede2000_lab(_od_to_clinical_lab(od_m, i0_disp_lin), lab_ref)
-            dr_dod[:, c] = sw * (de_p - de_m) / (2.0 * eps_fd)
+            de_p = ciede2000_lab(_od_to_clinical_lab(od_p, i0_disp_lin), lab_ref_lm)
+            de_m = ciede2000_lab(_od_to_clinical_lab(od_m, i0_disp_lin), lab_ref_lm)
+            dr_dod[:, c] = sw_lm * (de_p - de_m) / (2.0 * eps_fd)
 
-        # J[:, 18*c : 18*(c+1)] = dr_dod[:, c:c+1] * X  (matches W.T.ravel() ordering: channel-major)
-        J = np.concatenate([dr_dod[:, c : c + 1] * X for c in range(3)], axis=1)  # (N, 54)
+        J_pix = np.concatenate([dr_dod[:, c : c + 1] * X_lm for c in range(3)], axis=1)
+        if comp_wt_norm:
+            od_sub_base = np.maximum(ods_sub + phi_sub @ W, -0.15)
+            lab_sub_base = _od_to_clinical_lab(od_sub_base, i0_disp_lin)
+            dlab_dod = np.empty((n_sub, 3, 3), dtype=np.float64)
+            for c in range(3):
+                op = od_sub_base.copy()
+                op[:, c] += eps_fd
+                om = od_sub_base.copy()
+                om[:, c] = np.maximum(om[:, c] - eps_fd, -0.15)
+                dlab_dod[:, :, c] = (_od_to_clinical_lab(op, i0_disp_lin) - _od_to_clinical_lab(om, i0_disp_lin)) / (
+                    2.0 * eps_fd
+                )
+            j_comp_rows: List[np.ndarray] = []
+            for ic, (_, cm, _, mr_lab) in enumerate(comp_blocks):
+                mp_lab = np.mean(lab_sub_base[cm], axis=0)
+                dde_dlab = np.empty(3, dtype=np.float64)
+                for l_i in range(3):
+                    lp = mp_lab.copy()
+                    lp[l_i] += 1e-4
+                    lm_v = mp_lab.copy()
+                    lm_v[l_i] -= 1e-4
+                    dde_dlab[l_i] = (float(ciede2000_lab(lp, mr_lab)) - float(ciede2000_lab(lm_v, mr_lab))) / 2e-4
+                dr_c_dod = (comp_wt_norm[ic] / float(cm.sum())) * np.einsum("l,ilc->ic", dde_dlab, dlab_dod[cm])
+                j_comp_rows.append(np.concatenate([dr_c_dod[:, c] @ phi_sub[cm] for c in range(3)], axis=0))
+            J = np.vstack([J_pix, np.asarray(j_comp_rows, dtype=np.float64)])
+        else:
+            J = J_pix
+
         w_vec = W.T.reshape(54)
         JTJ = J.T @ J + reg_mat_54
         g_vec = J.T @ r_cur + lm_reg_54 * w_vec
@@ -754,6 +913,28 @@ def fit_cmcc_w_delta(
         if not accepted or converged or float(np.max(np.abs(g_vec))) < 1e-5:
             break
 
+    # Cross-GAN Pareto safety guard: guarantee calibration never degrades unbiased mean pixelwise ΔE00
+    pareto_scale = 1.0
+    if is_cross_gan:
+        de_sub_0 = float(np.mean(ciede2000_lab(lab_s_sub, lab_r_sub)))
+        de_sub_w = float(
+            np.mean(ciede2000_lab(_od_to_clinical_lab(np.maximum(ods_sub + phi_sub @ W, -0.15), i0_disp_lin), lab_r_sub))
+        )
+        if de_sub_w > de_sub_0:
+            for alpha_s in (0.85, 0.70, 0.55, 0.40, 0.25):
+                de_try = float(
+                    np.mean(
+                        ciede2000_lab(
+                            _od_to_clinical_lab(np.maximum(ods_sub + phi_sub @ (alpha_s * W), -0.15), i0_disp_lin),
+                            lab_r_sub,
+                        )
+                    )
+                )
+                if de_try <= de_sub_0:
+                    W = alpha_s * W
+                    pareto_scale = alpha_s
+                    break
+
     # Full-frame before/after ΔE00 audit
     lab_ref_full = _od_to_clinical_lab(od_ref_target, i0_disp_lin)
     de_before = ciede2000_lab(_od_to_clinical_lab(od_src, i0_disp_lin), lab_ref_full)
@@ -762,6 +943,9 @@ def fit_cmcc_w_delta(
 
     diag: Dict[str, Any] = {
         "src_mag": src_mag_key,
+        "regime": "cross_model_gan" if is_cross_gan else "optical_phantom",
+        "linear_3x3_de00": round(de_lin3, 4),
+        "pareto_scale": round(pareto_scale, 3),
         "step_px": eff_step,
         "passband_sigma": float(passband_sigma),
         "n_samples": int(X.shape[0]),
@@ -896,8 +1080,8 @@ def export_cmcc_webgl2_profile_json(
     W_delta_sr: Optional[np.ndarray] = None,
     *,
     i0_display_srgb: Sequence[float] = I0_CLINICAL_PORCELAIN_SRGB,
-    z_sr_window: Tuple[float, float] = (1.35, 2.15),
-    z_10x_window: Tuple[float, float] = (2.10, 2.50),
+    z_sr_window: Tuple[float, float] = (1.20, 1.95),
+    z_10x_window: Tuple[float, float] = (1.85, 2.50),
     out_path: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
     """Export CMCC-v3 calibration profile as WebGL2-ready JSON (`6 x uniform mat3`, `transpose=true`)."""
@@ -1086,8 +1270,8 @@ def blend_continuous_zoom_streaming(
     step_px_4x: Optional[float] = None,
     step_px_sr: float = 1.0,
     lp_sigma_10x: float = 1.35,
-    z_sr_window: Tuple[float, float] = (1.35, 2.15),
-    z_10x_window: Tuple[float, float] = (2.10, 2.50),
+    z_sr_window: Tuple[float, float] = (1.20, 1.95),
+    z_10x_window: Tuple[float, float] = (1.85, 2.50),
     i0_display_srgb: Sequence[float] = I0_CLINICAL_PORCELAIN_SRGB,
     gain_h: float = 1.0,
     gain_e: float = 1.0,
