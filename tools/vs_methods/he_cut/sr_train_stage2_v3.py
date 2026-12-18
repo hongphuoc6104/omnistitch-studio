@@ -49,7 +49,7 @@ from torch.utils.data import DataLoader
 
 from tools.vs_bench.data import compute_adaptive_tissue_glass_masks
 
-from .distill_realtime import tissue_log_lapvar_loss
+from .distill_realtime import BeerLambertHematoxylinProminenceLoss, tissue_log_lapvar_loss
 from .losses import lsgan_d_loss, lsgan_g_loss
 from .patch_bank import crop_laplacian_var
 from .sota_plugins import (
@@ -163,6 +163,23 @@ class SRStage2V3Trainer(SRTrainer):
                 p.requires_grad_(False)
             print(f"[sr_v3_init] warm-start Stage-2 from {rep}", flush=True)
 
+        # Optional Wave-5.4 hot-swap of frozen_4x_base (e.g. wiseft_4x_v54 -> zero 4X-to-SR color jump!)
+        replace_4x = str(getattr(a, "replace_frozen_4x_base", "") or "").strip()
+        if replace_4x:
+            r_path = Path(replace_4x)
+            if not r_path.is_file():
+                raise FileNotFoundError(f"--replace-frozen-4x-base checkpoint not found: {r_path}")
+            if not hasattr(self.G, "load_from_resnet_generator"):
+                raise RuntimeError(
+                    f"SR arch {type(self.G).__name__} does not support --replace-frozen-4x-base"
+                )
+            swap_rep = self.G.load_from_resnet_generator(r_path)
+            self.G = self.G.to(self.dev)
+            self.G_ema = copy.deepcopy(self.G).eval()
+            for p in self.G_ema.parameters():
+                p.requires_grad_(False)
+            print(f"[sr_v3_init] replaced frozen_4x_base from {r_path} -> {swap_rep}", flush=True)
+
         # Honor trunk_lr_mult across ALL 3 SR architectures (convnext_liif_25x, rrdb_25x, resnet_ps)
         self.opt_g = torch.optim.Adam(
             self.G.param_groups(float(a.lr), trunk_lr_mult=float(a.trunk_lr_mult)),
@@ -231,6 +248,10 @@ class SRStage2V3Trainer(SRTrainer):
             mag="10X",
             deadzone=float(getattr(a, "gi_cytology_deadzone", 0.06)),
         ).to(self.dev)
+        self.ch_prom_loss = BeerLambertHematoxylinProminenceLoss(
+            mag="10X",
+            paired_mode=False,
+        ).to(self.dev)
 
         # Mutable Stage-2 weights (adjusted automatically if Auto-Damp triggers!)
         self.eff_lambda_l1 = float(a.lambda_l1)
@@ -249,6 +270,8 @@ class SRStage2V3Trainer(SRTrainer):
         self.eff_lambda_fold_cap = float(getattr(a, "lambda_fold_cap", 0.15))
         self.eff_lambda_gi_cytology = float(getattr(a, "lambda_gi_cytology", 0.15))
         self.eff_w_tissue_lapvar = max(0.0, float(getattr(a, "w_tissue_lapvar", 0.20)))
+        self.eff_w_ch_prom = max(0.0, float(getattr(a, "w_ch_prom", 0.35)))
+        self.eff_lambda_base_reproj = max(0.0, float(getattr(a, "lambda_base_reproj", 1.50)))
 
         self.d_burnin_iters = max(0, int(getattr(a, "d_burnin_iters", 300)))
         self.adv_ramp_start = int(getattr(a, "adv_ramp_start", 300))
@@ -319,6 +342,8 @@ class SRStage2V3Trainer(SRTrainer):
                     "swd": self.eff_lambda_swd,
                     "frc_delta_band": self.eff_frc_delta_band,
                     "w_tissue_lapvar": self.eff_w_tissue_lapvar,
+                    "w_ch_prom": self.eff_w_ch_prom,
+                    "lambda_base_reproj": self.eff_lambda_base_reproj,
                 },
             }
         )
@@ -412,6 +437,8 @@ class SRStage2V3Trainer(SRTrainer):
             self.eff_lambda_swd = float(ew.get("swd", self.eff_lambda_swd))
             self.eff_frc_delta_band = float(ew.get("frc_delta_band", self.eff_frc_delta_band))
             self.eff_w_tissue_lapvar = float(ew.get("w_tissue_lapvar", self.eff_w_tissue_lapvar))
+            self.eff_w_ch_prom = float(ew.get("w_ch_prom", self.eff_w_ch_prom))
+            self.eff_lambda_base_reproj = float(ew.get("lambda_base_reproj", self.eff_lambda_base_reproj))
         print(
             f"[sr_v3_resume] from {best_src} at iter {self.it} "
             f"(auto_damp={self.auto_damp_count}, warm_started={self._warm_started})",
@@ -472,7 +499,11 @@ class SRStage2V3Trainer(SRTrainer):
         ac = torch.autocast(self.dev.type, dtype=self.amp_dtype, enabled=self.amp)
 
         with torch.set_grad_enabled(not in_burnin), ac:
-            pred_10x = self.G(x4)
+            if hasattr(self.G, "forward_with_base"):
+                pred_10x, base_4x_pred = self.G.forward_with_base(x4)
+            else:
+                pred_10x = self.G(x4)
+                base_4x_pred = None
 
         # Build 70% Real 10X H&E + 30% Teacher 10X D target and 100% Real 10X H&E SWD target
         if real_10x_he is not None and real_10x_he.shape[0] > 0:
@@ -581,12 +612,15 @@ class SRStage2V3Trainer(SRTrainer):
         l_fold = torch.zeros((), device=self.dev)
         l_gi = torch.zeros((), device=self.dev)
         l_tis_lap = torch.zeros((), device=self.dev)
+        l_ch_prom = torch.zeros((), device=self.dev)
+        l_base_reproj = torch.zeros((), device=self.dev)
         loss_g = torch.zeros((), device=self.dev)
         chrom_logs: Dict[str, float] = {}
         fold_logs: Dict[str, float] = {}
         gi_logs: Dict[str, float] = {}
         sq_logs: Dict[str, float] = {}
         tis_lap_logs: Dict[str, float] = {}
+        ch_prom_logs: Dict[str, float] = {}
         adv_mult = self._adv_ramp_mult(self.it)
 
         if in_burnin:
@@ -717,10 +751,18 @@ class SRStage2V3Trainer(SRTrainer):
                     l_tis_lap, tis_lap_logs = tissue_log_lapvar_loss(
                         pred_10x, y10_sup, m_tissue=m_tis_sup, mag="10X"
                     )
+                if self.eff_w_ch_prom > 0.0:
+                    l_ch_prom, ch_prom_logs = self.ch_prom_loss(
+                        pred_10x, y10_sup, m_tissue=m_tis_sup, m_glass=m_glass_sup
+                    )
+                if base_4x_pred is not None and self.eff_lambda_base_reproj > 0.0:
+                    pred_4x_down = self.opt_cons_loss.downsample_to_4x(pred_10x, lr_hw)
+                    l_base_reproj = F.l1_loss(pred_4x_down, base_4x_pred.detach().float())
 
                 loss_g = (
                     self.eff_lambda_l1 * l_l1.float()
                     + self.eff_lambda_opt * l_opt.float()
+                    + self.eff_lambda_base_reproj * l_base_reproj.float()
                     + self.eff_lambda_tail_squirrel * l_sq.float()
                     + self.eff_lambda_glass * l_glass.float()
                     + self.eff_lambda_dists * l_dists.float()
@@ -732,6 +774,7 @@ class SRStage2V3Trainer(SRTrainer):
                     + self.eff_lambda_fold_cap * l_fold.float()
                     + self.eff_lambda_gi_cytology * l_gi.float()
                     + self.eff_w_tissue_lapvar * l_tis_lap.float()
+                    + self.eff_w_ch_prom * l_ch_prom.float()
                 )
 
             self.opt_g.zero_grad(set_to_none=True)
@@ -760,6 +803,8 @@ class SRStage2V3Trainer(SRTrainer):
             "fold_cap": float(l_fold.detach().item()),
             "gi_cyto": float(l_gi.detach().item()),
             "tis_lapvar": float(l_tis_lap.detach().item()),
+            "ch_prom": float(l_ch_prom.detach().item()),
+            "base_reproj": float(l_base_reproj.detach().item()),
             "burnin": 1.0 if in_burnin else 0.0,
             "lr": lr,
         }
@@ -769,6 +814,7 @@ class SRStage2V3Trainer(SRTrainer):
         vals.update(fold_logs)
         vals.update(gi_logs)
         vals.update(tis_lap_logs)
+        vals.update(ch_prom_logs)
         self.it += 1
         if not all(math.isfinite(v) for v in vals.values()):
             raise FloatingPointError(f"non-finite Stage-2 SR loss at iter {self.it}: {vals}")
@@ -785,6 +831,7 @@ class SRStage2V3Trainer(SRTrainer):
         l1s: List[float] = []
         psnrs: List[float] = []
         opt_l1s: List[float] = []
+        base_reproj_l1s: List[float] = []
         lap_pred: List[float] = []
         lap_teach: List[float] = []
         tis_lap_pred: List[float] = []
@@ -807,7 +854,11 @@ class SRStage2V3Trainer(SRTrainer):
             mt = torch.stack([it["m_tissue"] for it in items])
             mg = torch.stack([it["m_glass"] for it in items])
             with ac:
-                pred = self.G_ema(x4)
+                if hasattr(self.G_ema, "forward_with_base"):
+                    pred, base_4x_eval = self.G_ema.forward_with_base(x4)
+                else:
+                    pred = self.G_ema(x4)
+                    base_4x_eval = None
             pred_f = pred.float().clamp(-1.0, 1.0)
             y10_f = y10.float().clamp(-1.0, 1.0)
             p01 = (pred_f + 1.0) * 0.5
@@ -815,9 +866,13 @@ class SRStage2V3Trainer(SRTrainer):
             l1s.append(float((p01 - t01).abs().mean().item()))
             mse = float(((p01 - t01) ** 2).mean().item())
             psnrs.append(float(-10.0 * math.log10(max(mse, 1e-10))))
-            opt_l1s.append(
-                float(self.opt_cons_loss(pred_f, y10_f, lr_hw=(int(x4.shape[-2]), int(x4.shape[-1]))).item()) * 0.5
-            )
+            lr_hw_eval = (int(x4.shape[-2]), int(x4.shape[-1]))
+            opt_l1s.append(float(self.opt_cons_loss(pred_f, y10_f, lr_hw=lr_hw_eval).item()) * 0.5)
+            if base_4x_eval is not None:
+                pred_4x_e = self.opt_cons_loss.downsample_to_4x(pred_f, lr_hw_eval)
+                base_reproj_l1s.append(
+                    float(F.l1_loss(pred_4x_e, base_4x_eval.float().clamp(-1.0, 1.0)).item()) * 0.5
+                )
             for b_i in range(pred_f.shape[0]):
                 p_u8 = _to_u8(pred_f[b_i])
                 t_u8 = _to_u8(y10_f[b_i])
@@ -855,6 +910,7 @@ class SRStage2V3Trainer(SRTrainer):
         )
         val_l1 = float(np.mean(l1s))
         val_opt = float(np.mean(opt_l1s))
+        val_base_reproj = float(np.mean(base_reproj_l1s)) if base_reproj_l1s else val_opt
         val_frc_auc = float(np.mean(frc_aucs)) if frc_aucs else 0.0
         val_hf_halluc = float(np.mean(hf_hallucs)) if hf_hallucs else 0.0
         val_nuc_dice = float(np.mean(nuc_dices)) if nuc_dices else 0.0
@@ -889,6 +945,7 @@ class SRStage2V3Trainer(SRTrainer):
             "val_l1": round(val_l1, 5),
             "val_psnr": round(float(np.mean(psnrs)), 3),
             "val_opt4x_l1": round(val_opt, 5),
+            "val_base_reproj_l1": round(val_base_reproj, 5),
             "val_lap_pred": round(med_pred, 3),
             "val_lap_teacher": round(med_teach, 3),
             "val_lap_ratio": round(val_lap_ratio, 4),
@@ -1059,6 +1116,11 @@ def build_argparser() -> argparse.ArgumentParser:
         save_every=500,
     )
     ap.add_argument("--init-sr-ckpt", default="", help="Stage-1 converged SR checkpoint (g_ema_best.pth)")
+    ap.add_argument(
+        "--replace-frozen-4x-base",
+        default="",
+        help="Wave-5.4 hot-swap frozen_4x_base ResnetGenerator (e.g. wiseft_4x_v54) inside G & G_ema",
+    )
     ap.add_argument("--gan-loss", choices=["r3gan", "lsgan"], default="r3gan")
     ap.add_argument("--r3-gp-mode", choices=["split_exact", "approx_ar12"], default="split_exact")
     ap.add_argument("--r3-reg-every", type=int, default=8)
@@ -1115,6 +1177,18 @@ def build_argparser() -> argparse.ArgumentParser:
         type=float,
         default=0.20,
         help="1:1 shift-invariant tissue log-LapVar loss anchored to 10X Teacher chromatin sharpness",
+    )
+    ap.add_argument(
+        "--w-ch-prom",
+        type=float,
+        default=0.35,
+        help="Wave-5.4 shift-tolerant Macenko C_H nuclear prominence, H/E ratio & 32x32 density corr loss weight",
+    )
+    ap.add_argument(
+        "--lambda-base-reproj",
+        type=float,
+        default=1.50,
+        help="Direct 4X passband reprojection lock against G.frozen_4x_base (keeps reproj_4x_l1 <= 0.015)",
     )
     ap.add_argument("--max-pareto-reproj-l1", type=float, default=0.030)
     return ap

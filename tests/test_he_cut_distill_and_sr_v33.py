@@ -17,6 +17,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from tools.vs_methods.he_cut.distill_realtime import (  # noqa: E402
+    BeerLambertHematoxylinProminenceLoss,
     BeerLambertODGradHaarLoss,
     RealtimeDistillTrainer,
     build_argparser as build_distill_argparser,
@@ -393,6 +394,184 @@ class TestDistillSharpnessAndSRv33(unittest.TestCase):
             tr2 = SRStage2V3Trainer(args)
             self.assertTrue(tr2.try_resume())
             self.assertAlmostEqual(tr2.eff_w_tissue_lapvar, tr.eff_w_tissue_lapvar, places=5)
+
+    def test_beer_lambert_hematoxylin_prominence_loss_paired_and_shift_tolerant_zero_glass_grad(self) -> None:
+        target_m11, m_tis, m_glass = _make_synthetic_he_half_glass_half_tissue(96, 96)
+
+        for paired_mode in (True, False):
+            crit = BeerLambertHematoxylinProminenceLoss(mag="10X", paired_mode=paired_mode)
+
+            # Identical target -> exact zero loss
+            l_id, logs_id = crit(target_m11, target_m11, m_tissue=m_tis, m_glass=m_glass)
+            self.assertAlmostEqual(float(l_id.item()), 0.0, places=5)
+            self.assertAlmostEqual(logs_id["ch_prom_he"], 0.0, places=5)
+
+            # Blurred + Hematoxylin-attenuated prediction (simulating student chromatin wash-out)
+            t_np = ((target_m11[0].permute(1, 2, 0).numpy() + 1.0) * 0.5).astype(np.float32)
+            blur_np = cv2.GaussianBlur(t_np, (7, 7), 1.8)
+            # Blend tissue toward pale pink Eosin to reduce C_H peak & H/E ratio
+            blur_np[:, 48:] = 0.65 * blur_np[:, 48:] + 0.35 * np.array([0.82, 0.50, 0.70], dtype=np.float32)
+            blur_np[:, :44] = t_np[:, :44]
+            pred_m11 = (torch.from_numpy(blur_np.transpose(2, 0, 1)).unsqueeze(0) * 2.0 - 1.0).requires_grad_(True)
+
+            loss_b, logs_b = crit(pred_m11, target_m11, m_tissue=m_tis, m_glass=m_glass)
+            loss_b.backward()
+            self.assertGreater(float(loss_b.item()), 0.05)
+            self.assertGreater(logs_b["ch_prom_q92"], 0.02)
+            self.assertGreater(logs_b["ch_prom_he"], 0.02)
+
+            # EXACT 0.0 gradient on ALL open brightfield glass pixels (even within sigma=3.0 radius!)
+            assert pred_m11.grad is not None
+            glass_grad_max = float(pred_m11.grad[:, :, :, :46].abs().max().item())
+            tis_grad_max = float(pred_m11.grad[:, :, 6:90, 52:90].abs().max().item())
+            self.assertEqual(glass_grad_max, 0.0)
+            self.assertGreater(tis_grad_max, 1e-4)
+
+            # Glass-only & extreme pitch-black OD=3.5 fold remain 100% finite
+            g_only = torch.full((1, 3, 64, 64), 0.44, requires_grad=True)
+            lg, _ = crit(
+                g_only, g_only.detach(), m_tissue=torch.zeros(1, 1, 64, 64), m_glass=torch.ones(1, 1, 64, 64)
+            )
+            lg.backward()
+            self.assertEqual(float(lg.item()), 0.0)
+            assert g_only.grad is not None
+            self.assertEqual(float(g_only.grad.abs().max().item()), 0.0)
+
+            dark_fold = torch.full_like(target_m11, -1.0, requires_grad=True)
+            ld, _ = crit(dark_fold, target_m11, m_tissue=m_tis, m_glass=m_glass)
+            ld.backward()
+            self.assertTrue(bool(torch.isfinite(ld).item()))
+            assert dark_fold.grad is not None
+            self.assertTrue(bool(torch.isfinite(dark_fold.grad).all().item()))
+
+        # Shift-tolerance check: 2-px shifted sharp H&E has low loss in paired_mode=False
+        crit_st = BeerLambertHematoxylinProminenceLoss(mag="10X", paired_mode=False)
+        shifted = torch.roll(target_m11, shifts=(2, 2), dims=(-2, -1))
+        m_tis_shift = m_tis.clone()
+        m_tis_shift[:, :, :, :52] = 0.0
+        l_shift, _ = crit_st(shifted, target_m11, m_tissue=m_tis_shift, m_glass=m_glass)
+        self.assertLess(float(l_shift.item()), 0.08)
+
+    def test_distill_v4_chromatin_and_sr_v34_replace_frozen_4x_base_e2e(self) -> None:
+        torch.manual_seed(505)
+        with tempfile.TemporaryDirectory(prefix="test_w54_e2e_") as tmp:
+            root = Path(tmp)
+            # 1) Distill CLI default --w-ch-prom 0.45 & live logging
+            ap_d = build_distill_argparser()
+            d_bank = root / "d_bank"
+            d_bank.mkdir(parents=True)
+            y10_t, mt_t, mg_t = _make_synthetic_he_half_glass_half_tissue(80, 80)
+            y10_u8 = np.clip(((y10_t[0].permute(1, 2, 0).numpy() + 1.0) * 127.5), 0.0, 255.0).astype(np.uint8)
+            np.save(d_bank / "train_tho.npy", np.stack([y10_u8[:64, :64]] * 2, axis=0))
+            np.save(d_bank / "val_tho.npy", np.stack([y10_u8[:64, :64]] * 2, axis=0))
+
+            teacher = ResnetGenerator(ngf=16, n_blocks=2, antialias=True).eval()
+            with torch.no_grad():
+                for m in reversed(list(teacher.modules())):
+                    if isinstance(m, torch.nn.Conv2d) and m.out_channels == 3 and m.bias is not None:
+                        m.bias.copy_(torch.tensor([0.35, -0.35, 0.30]))
+                        m.weight.mul_(3.5)
+                        break
+            t_ckpt = root / "teacher_10x.pth"
+            torch.save(
+                {"it": 5000, "G_ema": teacher.state_dict(), "args": {"ngf": 16, "n_blocks": 2, "antialias": 1}},
+                t_ckpt,
+            )
+            a_d = ap_d.parse_args(
+                [
+                    "--arch", "micro_webgpu", "--mag", "10X",
+                    "--teacher-ckpt", str(t_ckpt), "--bank-dir", str(d_bank),
+                    "--run-dir", str(root / "run_d_v4"), "--iters", "1", "--batch", "2",
+                    "--crop", "64", "--dust-lock", "0", "--amp", "0", "--workers", "0",
+                    "--log-every", "1", "--eval-every", "1", "--ckpt-every", "1",
+                    "--onnx-h", "64", "--onnx-w", "64",
+                ]
+            )
+            self.assertAlmostEqual(a_d.w_ch_prom, 0.45, places=4)
+            tr_d = RealtimeDistillTrainer(a_d)
+            tr_d.fit()
+            d_log = json.loads((root / "run_d_v4" / "log.jsonl").read_text(encoding="utf-8").strip().splitlines()[-1])
+            self.assertIn("ch_prom", d_log)
+            self.assertIn("ch_prom_q92", d_log)
+            self.assertGreaterEqual(d_log["ch_prom"], 0.0)
+
+            # 2) SR Stage-2 --replace-frozen-4x-base bit-exact swap + ch_prom + base_reproj live E2E
+            sr_bank = root / "sr_bank"
+            real_bank = root / "real_10x"
+            sr_bank.mkdir(parents=True)
+            real_bank.mkdir(parents=True)
+            rng = np.random.default_rng(505)
+            x4 = rng.integers(80, 190, size=(4, 32, 32, 3), dtype=np.uint8)
+            y10 = np.stack([y10_u8] * 4, axis=0)
+            mt_u8 = np.stack([(mt_t[0, 0].numpy() * 255.0).astype(np.uint8)] * 4, axis=0)
+            mg_u8 = np.stack([(mg_t[0, 0].numpy() * 255.0).astype(np.uint8)] * 4, axis=0)
+            for sp in ("train", "val"):
+                np.save(sr_bank / f"{sp}_sr_x4x.npy", x4)
+                np.save(sr_bank / f"{sp}_sr_y10x_he.npy", y10)
+                np.save(sr_bank / f"{sp}_sr_m_tissue.npy", mt_u8)
+                np.save(sr_bank / f"{sp}_sr_m_glass.npy", mg_u8)
+            np.save(real_bank / "train_he.npy", y10)
+
+            old_base = ResnetGenerator(ngf=8, n_blocks=2, antialias=True).eval()
+            new_base = ResnetGenerator(ngf=8, n_blocks=2, antialias=True).eval()
+            with torch.no_grad():
+                for p in new_base.parameters():
+                    p.fill_(0.1234)
+            sr_net = build_sr_generator("convnext_liif_25x", ngf=16, n_blocks=2, scale=2.5, use_base_head=True).eval()
+            sr_net.attach_frozen_4x_base(old_base)
+            sr_ckpt = root / "sr_v33.pth"
+            new_base_ckpt = root / "wiseft_4x_v54.pth"
+            torch.save({"it": 2500, "G_ema": sr_net.state_dict()}, sr_ckpt)
+            torch.save({"it": 2500, "G_ema": new_base.state_dict()}, new_base_ckpt)
+
+            ap_sr = build_sr_v3_argparser()
+            a_sr = ap_sr.parse_args(
+                [
+                    "--sr-arch", "convnext_liif_25x",
+                    "--init-sr-ckpt", str(sr_ckpt),
+                    "--replace-frozen-4x-base", str(new_base_ckpt),
+                    "--bank-dir", str(sr_bank),
+                    "--real-10x-bank-dir", str(real_bank),
+                    "--run-dir", str(root / "run_sr_v34"),
+                    "--iters", "2", "--batch", "2", "--workers", "0",
+                    "--ngf", "16", "--n-blocks", "2", "--ndf", "16",
+                    "--d-type", "both", "--proj-backbone", "tiny", "--proj-head-ch", "16",
+                    "--proj-input-size", "48", "--proj-dual-scale", "1", "--proj-shift-jitter", "3",
+                    "--d-wavelet", "1", "--d-burnin-iters", "0", "--freeze-trunk-iters", "1",
+                    "--adv-ramp-start", "0", "--adv-ramp-end", "1", "--r3-reg-every", "1",
+                    "--lambda-dists", "0.0", "--lambda-swd", "0.20", "--swd-proj", "16", "--swd-quantiles", "16",
+                    "--focus-gate-drop-pct", "0.0", "--log-every", "1", "--panel-every", "2",
+                    "--eval-every", "2", "--save-every", "2", "--amp", "0",
+                ]
+            )
+            self.assertAlmostEqual(a_sr.w_ch_prom, 0.35, places=4)
+            self.assertAlmostEqual(a_sr.lambda_base_reproj, 1.50, places=4)
+
+            tr_sr = SRStage2V3Trainer(a_sr)
+            # Bit-exact verification that BOTH G & G_ema now hold new_base (NOT old_base) and remain frozen!
+            self.assertIsNotNone(tr_sr.G.frozen_4x_base)
+            self.assertIsNotNone(tr_sr.G_ema.frozen_4x_base)
+            for p_g, p_ema, p_ref in zip(
+                tr_sr.G.frozen_4x_base.parameters(),
+                tr_sr.G_ema.frozen_4x_base.parameters(),
+                new_base.parameters(),
+            ):
+                self.assertFalse(p_g.requires_grad)
+                self.assertFalse(p_ema.requires_grad)
+                self.assertEqual(float((p_g.detach() - p_ref.detach()).abs().max().item()), 0.0)
+                self.assertEqual(float((p_ema.detach() - p_ref.detach()).abs().max().item()), 0.0)
+
+            tr_sr.fit()
+            sr_log = json.loads((root / "run_sr_v34" / "log.jsonl").read_text(encoding="utf-8").strip().splitlines()[-1])
+            self.assertIn("ch_prom", sr_log)
+            self.assertIn("base_reproj", sr_log)
+            self.assertGreater(sr_log["ch_prom"], 0.0)
+            self.assertGreaterEqual(sr_log["base_reproj"], 0.0)
+            sr_eval = json.loads((root / "run_sr_v34" / "eval.jsonl").read_text(encoding="utf-8").strip().splitlines()[-1])
+            self.assertIn("val_base_reproj_l1", sr_eval)
+            # Frozen 4X base must remain bit-unchanged after training steps!
+            for p_g, p_ref in zip(tr_sr.G.frozen_4x_base.parameters(), new_base.parameters()):
+                self.assertEqual(float((p_g.detach() - p_ref.detach()).abs().max().item()), 0.0)
 
 
 if __name__ == "__main__":

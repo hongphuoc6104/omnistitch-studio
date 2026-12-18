@@ -802,6 +802,253 @@ class BeerLambertODGradHaarLoss(nn.Module):
         }
 
 
+def _make_gaussian_1d_kernel(sigma: float) -> torch.Tensor:
+    s = max(0.25, float(sigma))
+    rad = max(1, int(math.ceil(2.5 * s)))
+    coords = torch.arange(-rad, rad + 1, dtype=torch.float32)
+    k = torch.exp(-0.5 * (coords / s) ** 2)
+    return k / k.sum().clamp_min(1e-8)
+
+
+class BeerLambertHematoxylinProminenceLoss(nn.Module):
+    """Macenko Beer-Lambert Hematoxylin DoG prominence, chromatin rim, q92(C_H) & H/E ratio loss.
+
+    Targets the exact ``downstream_parity.py`` nuclear-Hematoxylin morphometry contract while
+    enforcing **exact 0.0 gradient** on open brightfield glass (pre-masking ``C_H/C_E`` by the
+    detached tissue mask before every spatial convolution):
+
+    - ``paired_mode=True`` (Live-View Student distillation, 0.00 px aligned): pixelwise multi-scale
+      DoG prominence ``(C_H - Gaussian(C_H, sigma))`` weighted on nuclear peaks (``prom > prom_thr``),
+      isotropic Scharr chromatin rim contrast, per-image ``q92(C_H)`` / ``q92(prom)`` tail anchor,
+      and physiological ``C_H / (C_E + 0.05)`` balance.
+    - ``paired_mode=False`` (Stage-2 SR 2.5x, shift-tolerant across 1-2 px elastic cross-capture
+      warps): shift-invariant ``q92(C_H)`` / ``q92(prom)`` / mean positive prominence / chromatin
+      rim gradient distribution matching, physiological ``H/E`` ratio, plus coarse ``32x32``
+      local nuclear-prominence correlation directly lifting ``nuclear_density_corr_32``.
+    """
+
+    _MACENKO_VH_VE: Dict[str, Tuple[Tuple[float, float, float], Tuple[float, float, float]]] = {
+        "10X": ((0.6545, 0.6515, 0.3837), (0.2141, 0.9750, 0.0588)),
+        "4X": ((0.6872, 0.6128, 0.3902), (0.1515, 0.9877, 0.0376)),
+    }
+
+    def __init__(
+        self,
+        *,
+        mag: str = "10X",
+        eps_od: float = 0.03,
+        erode_px: int = 2,
+        paired_mode: bool = True,
+    ) -> None:
+        super().__init__()
+        self.mag = "4X" if str(mag).strip().upper().startswith("4X") else "10X"
+        self.eps_od = float(eps_od)
+        self.erode_px = max(0, int(erode_px))
+        self.paired_mode = bool(paired_mode)
+        self.prom_thr = 0.025 if self.mag == "4X" else 0.030
+        self.sigmas: Tuple[float, ...] = (0.85, 1.75) if self.mag == "4X" else (1.5, 3.0)
+
+        vh_raw, ve_raw = self._MACENKO_VH_VE[self.mag]
+        vh = np.asarray(vh_raw, dtype=np.float64)
+        vh = vh / np.linalg.norm(vh)
+        ve = np.asarray(ve_raw, dtype=np.float64)
+        ve = ve / np.linalg.norm(ve)
+        m_mat = np.stack([vh, ve], axis=1)  # (3, 2)
+        m_pinv = np.linalg.pinv(m_mat).astype(np.float32)  # (2, 3)
+        self.register_buffer("m_pinv", torch.from_numpy(m_pinv))
+
+        kx = torch.tensor(
+            [[-3.0, 0.0, 3.0], [-10.0, 0.0, 10.0], [-3.0, 0.0, 3.0]],
+            dtype=torch.float32,
+        ) / 32.0
+        ky = kx.t().contiguous()
+        self.register_buffer("kx", kx.view(1, 1, 3, 3))
+        self.register_buffer("ky", ky.view(1, 1, 3, 3))
+
+        for idx, s in enumerate(self.sigmas):
+            k1d = _make_gaussian_1d_kernel(s)
+            self.register_buffer(f"g1d_h_{idx}", k1d.view(1, 1, 1, -1))
+            self.register_buffer(f"g1d_v_{idx}", k1d.view(1, 1, -1, 1))
+
+    def _unmix_ch_ce(self, rgb_01: torch.Tensor, i0: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        eps = self.eps_od
+        num = rgb_01.clamp(0.0, 1.0) + eps
+        den = (i0 + eps).clamp_min(eps + 0.1)
+        # No upper clamp at 1.0 so bright pink stroma (R > I0_R) keeps live gradients back toward Hematoxylin
+        od = -torch.log10((num / den).clamp_min(1e-4))  # (B, 3, H, W)
+        pinv = self.m_pinv.to(device=od.device, dtype=torch.float32)
+        c_h_lin = pinv[0, 0] * od[:, 0:1] + pinv[0, 1] * od[:, 1:2] + pinv[0, 2] * od[:, 2:3]
+        c_e_lin = pinv[1, 0] * od[:, 0:1] + pinv[1, 1] * od[:, 1:2] + pinv[1, 2] * od[:, 2:3]
+        # Leaky-positive projection prevents dead-ReLU zero-gradient traps on pink-washed student nuclei
+        c_h = F.leaky_relu(c_h_lin, negative_slope=0.10)
+        c_e = F.softplus(c_e_lin, beta=12.0)
+        return c_h, c_e
+
+    def _gauss_blur(self, x: torch.Tensor, idx: int) -> torch.Tensor:
+        kh = getattr(self, f"g1d_h_{idx}").to(device=x.device, dtype=x.dtype)
+        kv = getattr(self, f"g1d_v_{idx}").to(device=x.device, dtype=x.dtype)
+        rad = int(kh.shape[-1]) // 2
+        h = F.pad(x, (rad, rad, 0, 0), mode="replicate")
+        h = F.conv2d(h, kh)
+        h = F.pad(h, (0, 0, rad, rad), mode="replicate")
+        return F.conv2d(h, kv)
+
+    def _scharr_mag(self, x: torch.Tensor) -> torch.Tensor:
+        pad = F.pad(x, (1, 1, 1, 1), mode="replicate")
+        gx = F.conv2d(pad, self.kx.to(device=x.device, dtype=x.dtype))
+        gy = F.conv2d(pad, self.ky.to(device=x.device, dtype=x.dtype))
+        return torch.sqrt(gx * gx + gy * gy + 1e-6)
+
+    def forward(
+        self,
+        pred_m11: torch.Tensor,
+        target_m11: torch.Tensor,
+        *,
+        m_tissue: Optional[torch.Tensor] = None,
+        m_glass: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        p01 = (pred_m11.float().clamp(-1.0, 1.0) + 1.0) * 0.5
+        t01 = (target_m11.detach().float().clamp(-1.0, 1.0) + 1.0) * 0.5
+
+        if m_tissue is None or m_glass is None:
+            mg_auto, mt_auto = _compute_he_tissue_glass_masks_detached(target_m11)
+            m_tis_in = mt_auto if m_tissue is None else m_tissue.detach().float()
+            m_glass_in = mg_auto if m_glass is None else m_glass.detach().float()
+        else:
+            m_tis_in = m_tissue.detach().float()
+            m_glass_in = m_glass.detach().float()
+
+        m_tis_bin = (m_tis_in >= 0.5).float()
+        m_core = _erode_binary_mask_2d(m_tis_bin, erode_px=self.erode_px)
+        tis_px = float(m_core.sum().item())
+        if tis_px < 64.0:
+            zero = 0.0 * pred_m11.float().sum()
+            return zero, {
+                "ch_prom_dog": 0.0,
+                "ch_prom_rim": 0.0,
+                "ch_prom_q92": 0.0,
+                "ch_prom_he": 0.0,
+                "ch_prom_corr32": 0.0,
+            }
+
+        i0 = _estimate_i0_per_image_detached(t01, m_glass_in, mag=self.mag)
+        c_h_p_raw, c_e_p_raw = self._unmix_ch_ce(p01, i0)
+        c_h_t_raw, c_e_t_raw = self._unmix_ch_ce(t01, i0)
+
+        # Pre-mask BEFORE any Gaussian/Scharr conv -> mathematically exact 0.0 glass gradient!
+        c_h_p = c_h_p_raw * m_tis_bin
+        c_e_p = c_e_p_raw * m_tis_bin
+        c_h_t = (c_h_t_raw * m_tis_bin).detach()
+        c_e_t = (c_e_t_raw * m_tis_bin).detach()
+
+        prom_p_list: List[torch.Tensor] = []
+        prom_t_list: List[torch.Tensor] = []
+        for idx in range(len(self.sigmas)):
+            prom_p_list.append(c_h_p - self._gauss_blur(c_h_p, idx))
+            prom_t_list.append((c_h_t - self._gauss_blur(c_h_t, idx)).detach())
+
+        prom_max_p = torch.stack(prom_p_list, dim=0).amax(dim=0)
+        prom_max_t = torch.stack(prom_t_list, dim=0).amax(dim=0).detach()
+        grad_ch_p = self._scharr_mag(c_h_p)
+        grad_ch_t = self._scharr_mag(c_h_t).detach()
+
+        # Per-image q92(C_H), q92(prom) & physiological H/E ratio C_H / (C_E + 0.05)
+        q92_terms: List[torch.Tensor] = []
+        he_terms: List[torch.Tensor] = []
+        dist_prom_terms: List[torch.Tensor] = []
+        dist_rim_terms: List[torch.Tensor] = []
+        for bi in range(int(pred_m11.shape[0])):
+            sel = m_core[bi, 0] > 0.5
+            cnt = int(sel.sum().item())
+            if cnt < 64:
+                continue
+            ch_p_b = c_h_p[bi, 0, sel]
+            ch_t_b = c_h_t[bi, 0, sel]
+            ce_p_b = c_e_p[bi, 0, sel]
+            ce_t_b = c_e_t[bi, 0, sel]
+            pm_p_b = F.relu(prom_max_p[bi, 0, sel])
+            pm_t_b = F.relu(prom_max_t[bi, 0, sel])
+
+            q92_ch_p = torch.quantile(ch_p_b, 0.92)
+            q92_ch_t = torch.quantile(ch_t_b, 0.92)
+            q92_pm_p = torch.quantile(pm_p_b, 0.92)
+            q92_pm_t = torch.quantile(pm_t_b, 0.92)
+            q92_terms.append(torch.abs(q92_ch_p - q92_ch_t) + torch.abs(q92_pm_p - q92_pm_t))
+
+            he_p = F.softplus(ch_p_b, beta=12.0).mean() / (ce_p_b.mean() + 0.05)
+            he_t = F.softplus(ch_t_b, beta=12.0).mean() / (ce_t_b.mean() + 0.05)
+            he_terms.append(torch.abs(he_p - he_t))
+
+            if not self.paired_mode:
+                dist_prom_terms.append(torch.abs(pm_p_b.mean() - pm_t_b.mean()))
+                g_p_b = grad_ch_p[bi, 0, sel]
+                g_t_b = grad_ch_t[bi, 0, sel]
+                dist_rim_terms.append(
+                    torch.abs(g_p_b.mean() - g_t_b.mean())
+                    + 0.5 * torch.abs(torch.quantile(g_p_b, 0.90) - torch.quantile(g_t_b, 0.90))
+                )
+
+        if not q92_terms:
+            zero = 0.0 * pred_m11.float().sum()
+            return zero, {
+                "ch_prom_dog": 0.0,
+                "ch_prom_rim": 0.0,
+                "ch_prom_q92": 0.0,
+                "ch_prom_he": 0.0,
+                "ch_prom_corr32": 0.0,
+            }
+
+        l_q92 = torch.stack(q92_terms).mean()
+        l_he = torch.stack(he_terms).mean()
+        l_corr32 = torch.zeros((), device=pred_m11.device, dtype=torch.float32)
+
+        if self.paired_mode:
+            dog_terms: List[torch.Tensor] = []
+            pos_terms: List[torch.Tensor] = []
+            for pp, pt in zip(prom_p_list, prom_t_list):
+                w_nuc = (1.0 + 3.0 * (pt > self.prom_thr).float()) * m_core
+                denom = w_nuc.sum().clamp_min(1.0)
+                dog_terms.append(((pp - pt).abs() * w_nuc).sum() / denom)
+                pos_terms.append(((F.relu(pp) - F.relu(pt)).abs() * w_nuc).sum() / denom)
+            l_dog = torch.stack(dog_terms).mean() + 0.7 * torch.stack(pos_terms).mean()
+
+            w_rim = (1.0 + 3.0 * (grad_ch_t > 0.04).float()) * m_core
+            l_rim = ((grad_ch_p - grad_ch_t).abs() * w_rim).sum() / w_rim.sum().clamp_min(1.0)
+            total = 0.75 * l_dog + 0.80 * l_rim + 0.60 * l_q92 + 0.50 * l_he
+        else:
+            l_dog = torch.stack(dist_prom_terms).mean()
+            l_rim = torch.stack(dist_rim_terms).mean()
+            # Coarse 32x32 local nuclear prominence correlation (directly lifts nuclear_density_corr_32)
+            h_img, w_img = int(prom_max_p.shape[-2]), int(prom_max_p.shape[-1])
+            cell = 32 if min(h_img, w_img) >= 96 else max(8, min(h_img, w_img) // 3)
+            p_cell = F.avg_pool2d(F.relu(prom_max_p) * m_core, kernel_size=cell, stride=cell)
+            t_cell = F.avg_pool2d(F.relu(prom_max_t) * m_core, kernel_size=cell, stride=cell)
+            m_cell = F.avg_pool2d(m_core, kernel_size=cell, stride=cell)
+            corr_terms: List[torch.Tensor] = []
+            for bi in range(int(pred_m11.shape[0])):
+                sel_c = m_cell[bi, 0] >= 0.25
+                if int(sel_c.sum().item()) >= 4:
+                    vp = p_cell[bi, 0, sel_c]
+                    vt = t_cell[bi, 0, sel_c]
+                    vt_c = vt - vt.mean()
+                    if float(vt_c.std(unbiased=False).item()) > 1e-4:
+                        vp_c = vp - vp.mean()
+                        denom = torch.sqrt((vp_c * vp_c).sum().clamp_min(1e-8) * (vt_c * vt_c).sum().clamp_min(1e-8))
+                        corr = ((vp_c * vt_c).sum() / denom).clamp(-1.0, 1.0)
+                        corr_terms.append(1.0 - corr)
+            if corr_terms:
+                l_corr32 = torch.stack(corr_terms).mean()
+            total = 0.80 * l_q92 + 0.60 * l_dog + 0.60 * l_rim + 0.80 * l_he + 0.35 * l_corr32
+
+        return total, {
+            "ch_prom_dog": float(l_dog.detach().item()),
+            "ch_prom_rim": float(l_rim.detach().item()),
+            "ch_prom_q92": float(l_q92.detach().item()),
+            "ch_prom_he": float(l_he.detach().item()),
+            "ch_prom_corr32": float(l_corr32.detach().item()),
+        }
+
+
 def tissue_log_lapvar_loss(
     pred_m11: torch.Tensor,
     target_m11: torch.Tensor,
@@ -1403,8 +1650,10 @@ class RealtimeDistillTrainer:
             ll_weight=float(getattr(a, "lambda_haar_ll", 0.25)),
         ).to(self.dev)
         self.od_grad_loss = BeerLambertODGradHaarLoss(mag=a.mag).to(self.dev)
+        self.ch_prom_loss = BeerLambertHematoxylinProminenceLoss(mag=a.mag, paired_mode=True).to(self.dev)
         self.w_od_grad = max(0.0, float(getattr(a, "w_od_grad", 0.50)))
         self.w_log_lapvar = max(0.0, float(getattr(a, "w_log_lapvar", 0.25)))
+        self.w_ch_prom = max(0.0, float(getattr(a, "w_ch_prom", 0.45)))
         self.lambda_l1 = float(getattr(a, "lambda_l1", 1.0))
         self.lambda_temp = float(getattr(a, "lambda_temp", 0.5))
         self.dust_lock_area = resolve_dust_lock_area(
@@ -1522,7 +1771,7 @@ class RealtimeDistillTrainer:
 
             m_glass_t: Optional[torch.Tensor] = None
             m_tis_t: Optional[torch.Tensor] = None
-            if self.w_od_grad > 0.0 or self.w_log_lapvar > 0.0:
+            if self.w_od_grad > 0.0 or self.w_log_lapvar > 0.0 or self.w_ch_prom > 0.0:
                 m_glass_t, m_tis_t = _compute_he_tissue_glass_masks_detached(y_tea)
 
             loss_od_grad = torch.zeros((), device=self.dev, dtype=torch.float32)
@@ -1537,6 +1786,19 @@ class RealtimeDistillTrainer:
             if self.w_log_lapvar > 0.0:
                 loss_log_lap, lap_logs = tissue_log_lapvar_loss(
                     y_stu, y_tea, m_tissue=m_tis_t, mag=self.a.mag
+                )
+
+            loss_ch_prom = torch.zeros((), device=self.dev, dtype=torch.float32)
+            ch_prom_logs: Dict[str, float] = {
+                "ch_prom_dog": 0.0,
+                "ch_prom_rim": 0.0,
+                "ch_prom_q92": 0.0,
+                "ch_prom_he": 0.0,
+                "ch_prom_corr32": 0.0,
+            }
+            if self.w_ch_prom > 0.0:
+                loss_ch_prom, ch_prom_logs = self.ch_prom_loss(
+                    y_stu, y_tea, m_tissue=m_tis_t, m_glass=m_glass_t
                 )
 
             loss_feat = torch.zeros((), device=self.dev, dtype=torch.float32)
@@ -1570,6 +1832,7 @@ class RealtimeDistillTrainer:
                 + loss_haar
                 + self.w_od_grad * loss_od_grad
                 + self.w_log_lapvar * loss_log_lap
+                + self.w_ch_prom * loss_ch_prom
                 + self.lambda_feat * loss_feat
                 + self.lambda_temp * loss_temp
             )
@@ -1598,6 +1861,7 @@ class RealtimeDistillTrainer:
             "l1": float(loss_l1.detach().item()),
             "od_grad": float(loss_od_grad.detach().item()),
             "log_lapvar": float(loss_log_lap.detach().item()),
+            "ch_prom": float(loss_ch_prom.detach().item()),
             "tissue_lap_ratio": float(lap_logs.get("tissue_lap_ratio", 1.0)),
             "feat": float(loss_feat.detach().item()),
             "temp": float(loss_temp.detach().item()),
@@ -1605,6 +1869,7 @@ class RealtimeDistillTrainer:
         }
         vals.update(haar_logs)
         vals.update(od_grad_logs)
+        vals.update(ch_prom_logs)
         self.it += 1
         if not all(math.isfinite(v) for v in vals.values()):
             raise FloatingPointError(f"non-finite distill loss at iter {self.it}: {vals}")
@@ -1951,6 +2216,12 @@ def build_argparser() -> argparse.ArgumentParser:
         type=float,
         default=0.25,
         help="1:1 tissue log-Laplacian-variance sharpness matching weight (cures L1 chromatin over-smoothing)",
+    )
+    ap.add_argument(
+        "--w-ch-prom",
+        type=float,
+        default=0.45,
+        help="Wave-5.4 Beer-Lambert Macenko C_H nuclear DoG prominence, chromatin rim, q92(C_H) & H/E loss weight (0.0 glass grad)",
     )
     ap.add_argument("--lambda-feat", type=float, default=0.5)
     ap.add_argument("--lambda-temp", type=float, default=0.5)
