@@ -297,6 +297,7 @@ def compute_selective_risk_coverage_curve(
 
     return {
         "n_samples": n,
+        "aurc_method": "discrete_geifman_el_yaniv_mean",
         "baseline_mean_error": round(baseline_risk, 6),
         "aurc": round(aurc, 6),
         "oracle_aurc": round(oracle_aurc, 6),
@@ -988,30 +989,58 @@ def render_ablation_markdown(table_doc: Mapping[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+_COMPACT_VERDICT_MAP: Dict[str, str] = {
+    "PASS_CLINICAL_STUDIO": "PASS",
+    "NEEDS_WAVE5_REFINEMENT": "REFINE",
+    "FAIL_CLINICAL_GATE": "FAIL",
+}
+
+
+def _compact_verdict_latex(verdict: Any) -> str:
+    raw = str(verdict).strip()
+    mapped = _COMPACT_VERDICT_MAP.get(raw.upper(), raw)
+    return _latex_escape(mapped)
+
+
 def render_ablation_latex_booktabs(
     table_doc: Mapping[str, Any],
     *,
     label: Optional[str] = None,
 ) -> str:
-    """Render a Q1-journal LaTeX ``booktabs`` table with escaped text and CLAIM-2024 footnote."""
+    """Render a Q1-journal LaTeX ``booktabs`` table sized to ``\\textwidth`` (0 Overfull ``\\hbox``)."""
     title_tex = _latex_escape(table_doc.get("table_title", "Hierarchical Ablation Study"))
     track_tex = _latex_escape(table_doc.get("track_label", ""))
     lbl = _sanitize_latex_label(label or f"tab:ablation_{str(table_doc.get('track_label', 'track')).lower()}")
+    rows = list(table_doc.get("rows", []))
+
+    has_sig = any(
+        (isinstance(r.get("delta_vs_base"), Mapping) and bool(r["delta_vs_base"].get("significant_better")))
+        or (isinstance(r.get("delta_vs_prev"), Mapping) and bool(r["delta_vs_prev"].get("significant_better")))
+        for r in rows
+    )
+    sig_clause = (
+        r" $^\dagger$ denotes statistically significant paired improvement ($\Delta\mathrm{KID}$ 95\% CI $< 0$)."
+        if has_sig
+        else ""
+    )
 
     lines: List[str] = [
         r"\begin{table*}[t]",
         r"\centering",
         f"\\caption{{{title_tex} ({track_tex}). Evaluated against the chemical H\\&E reference standard "
-        r"on the internal held-out cohort with patient-clustered Student-$t_{C-1}$ 95\% confidence intervals. "
-        r"$^\dagger$ denotes statistically significant paired improvement ($\Delta\text{KID}$ 95\% CI $< 0$).}",
+        r"on the internal held-out cohort with patient-clustered Student-$t_{C-1}$ 95\% confidence intervals."
+        f"{sig_clause}}}",
         f"\\label{{{lbl}}}",
-        r"\begin{tabular}{r l c c c c c l}",
+        r"\footnotesize",
+        r"\setlength{\tabcolsep}{4.5pt}",
+        r"\resizebox{\textwidth}{!}{%",
+        r"\begin{tabular}{r l c c c c c c l}",
         r"\toprule",
-        r"\# & Ablation Stage & $\mathrm{KID}$ [95\% CI] $\downarrow$ & $\Delta\mathrm{KID}_{\text{prev}}$ & "
-        r"$\Delta\mathrm{KID}_{\text{base}}$ & 1:1 LapVar & CP-Prec/Cov & Verdict \\",
+        r"\# & Ablation Stage & $\mathrm{KID}$ [95\% CI] $\downarrow$ & $\Delta\mathrm{KID}_{\mathrm{prev}}$ & "
+        r"$\Delta\mathrm{KID}_{\mathrm{base}}$ & 1:1 LapVar & CP-Prec/Cov & Betti-1 & Verdict \\",
         r"\midrule",
     ]
-    for r in table_doc.get("rows", []):
+    for r in rows:
         name_tex = r"\texttt{" + _latex_escape(r["name"]) + "}"
         if r.get("description"):
             name_tex += f" ({_latex_escape(r['description'])})"
@@ -1035,13 +1064,14 @@ def render_ablation_latex_booktabs(
             prdc_tex = f"${float(r['cp_precision']):.2f} / {float(r['cp_coverage']):.2f}$"
         else:
             prdc_tex = "--"
-        v_tex = _latex_escape(r["verdict"]) if "verdict" in r else "--"
+        b1_tex = f"${float(r['betti1_glass_artifact']):.3f}$" if "betti1_glass_artifact" in r else "--"
+        v_tex = _compact_verdict_latex(r["verdict"]) if "verdict" in r else "--"
         lines.append(
             f"{int(r['order'])} & {name_tex} & {kid_tex} & {_tex_delta(r.get('delta_vs_prev'))} & "
-            f"{_tex_delta(r.get('delta_vs_base'))} & {lap_tex} & {prdc_tex} & {v_tex} \\\\"
+            f"{_tex_delta(r.get('delta_vs_base'))} & {lap_tex} & {prdc_tex} & {b1_tex} & {v_tex} \\\\"
         )
 
-    lines.extend([r"\bottomrule", r"\end{tabular}", r"\end{table*}", ""])
+    lines.extend([r"\bottomrule", r"\end{tabular}%", r"}", r"\end{table*}", ""])
     return "\n".join(lines)
 
 
@@ -1158,11 +1188,102 @@ def compute_cross_frc_curve(
     }
 
 
+def compute_cohort_cross_frc_curve(
+    pred_images: Sequence[np.ndarray],
+    ref_images: Sequence[np.ndarray],
+    *,
+    pixel_size_um: float = 0.85,
+    tukey_alpha: float = 0.25,
+    sr_band: Tuple[float, float] = (0.16, 0.45),
+    max_side: int = 2048,
+    label: str = "Candidate",
+) -> Dict[str, Any]:
+    """Compute cohort-averaged Cross-FRC curve across paired ``(pred, ref)`` images (NX11-HIGH-01)."""
+    if len(pred_images) == 0 or len(pred_images) != len(ref_images):
+        raise ValueError(
+            f"pred_images and ref_images must be non-empty and equal length, got ({len(pred_images)}, {len(ref_images)})"
+        )
+    per_pair = [
+        compute_cross_frc_curve(
+            p_im,
+            r_im,
+            pixel_size_um=pixel_size_um,
+            tukey_alpha=tukey_alpha,
+            sr_band=sr_band,
+            max_side=max_side,
+            label=label,
+        )
+        for p_im, r_im in zip(pred_images, ref_images)
+    ]
+    if len(per_pair) == 1:
+        out = dict(per_pair[0])
+        out["n_pairs"] = 1
+        return out
+
+    # Align all radial curves onto the shortest common spatial-frequency grid
+    base_idx = int(np.argmin([len(c["freqs_cyc_px"]) for c in per_pair]))
+    freqs_ref = np.asarray(per_pair[base_idx]["freqs_cyc_px"], dtype=np.float64)
+    frc_stack: List[np.ndarray] = []
+    raw_stack: List[np.ndarray] = []
+    hb_stack: List[np.ndarray] = []
+    for c in per_pair:
+        f_i = np.asarray(c["freqs_cyc_px"], dtype=np.float64)
+        v_i = np.asarray(c["frc"], dtype=np.float64)
+        r_i = np.asarray(c["frc_raw"], dtype=np.float64)
+        h_i = np.asarray(c["thr_half_bit"], dtype=np.float64)
+        if f_i.shape == freqs_ref.shape and bool(np.allclose(f_i, freqs_ref, atol=1e-6)):
+            frc_stack.append(v_i)
+            raw_stack.append(r_i)
+            hb_stack.append(h_i)
+        else:
+            frc_stack.append(np.interp(freqs_ref, f_i, v_i))
+            raw_stack.append(np.interp(freqs_ref, f_i, r_i))
+            hb_stack.append(np.interp(freqs_ref, f_i, h_i))
+
+    frc_mean = np.mean(np.stack(frc_stack, axis=0), axis=0)
+    raw_mean = np.mean(np.stack(raw_stack, axis=0), axis=0)
+    hb_mean = np.mean(np.stack(hb_stack, axis=0), axis=0)
+
+    # Aggregate scalar summary fields across the cohort
+    summary_keys = sorted({k for c in per_pair for k in (c.get("summary") or {}).keys()})
+    agg_summary: Dict[str, Any] = {"n_pairs": len(per_pair)}
+    for k in summary_keys:
+        vals = [
+            float(c["summary"][k])
+            for c in per_pair
+            if isinstance(c.get("summary"), Mapping)
+            and c["summary"].get(k) is not None
+            and not isinstance(c["summary"].get(k), bool)
+            and isinstance(c["summary"].get(k), (int, float, np.number))
+            and math.isfinite(float(c["summary"][k]))
+        ]
+        if vals:
+            agg_summary[k] = round(float(np.mean(vals)), 6)
+
+    return {
+        "label": str(label),
+        "n_pairs": len(per_pair),
+        "pixel_size_um": float(pixel_size_um),
+        "freqs_cyc_px": [round(float(v), 5) for v in freqs_ref],
+        "frc": [round(float(v), 5) for v in frc_mean],
+        "frc_raw": [round(float(v), 5) for v in raw_mean],
+        "thr_half_bit": [round(float(v), 5) for v in hb_mean],
+        "summary": agg_summary,
+    }
+
+
 # =============================================================================
 # 5. Pure-Python Publication-Grade Vector SVG Plotters (Nature BME 183mm)
 # =============================================================================
 def _polyline_points(xs: Sequence[float], ys: Sequence[float]) -> str:
     return " ".join(f"{x:.2f},{y:.2f}" for x, y in zip(xs, ys))
+
+
+def _fmt_um_tick(res_um: float) -> str:
+    """Format physical resolution in Unicode ``µm`` preserving quarter-micron exactness (e.g. ``4.25 µm``)."""
+    if abs(res_um * 10.0 - round(res_um * 10.0)) > 1e-3:
+        return f"{res_um:.2f} \u00b5m"
+    return f"{res_um:.1f} \u00b5m"
 
 
 def render_cross_frc_svg(
@@ -1173,13 +1294,15 @@ def render_cross_frc_svg(
     panel_letter: str = "a",
     width_px: int = 720,
     height_px: int = 360,
+    nyquist_4x_cyc_px: float = 0.20,
     out_path: Optional[Union[str, Path]] = None,
 ) -> str:
-    """Render a publication-grade pure-SVG Cross-FRC spectral decay plot (zero matplotlib)."""
+    """Render a publication-grade pure-SVG Cross-FRC spectral decay plot (Okabe-Ito, 4X Nyquist 0.20)."""
     if not curves:
         raise ValueError("curves must be non-empty")
     if not math.isfinite(float(pixel_size_um)) or float(pixel_size_um) <= 0.0:
         raise ValueError(f"pixel_size_um must be finite and > 0, got {pixel_size_um}")
+    f_nyq_4x = float(np.clip(nyquist_4x_cyc_px, 0.17, 0.45))
     for c_i, c in enumerate(curves):
         fr_a = _require_finite_1d(c["freqs_cyc_px"], f"curves[{c_i}].freqs_cyc_px")
         fv_a = _require_finite_1d(c["frc"], f"curves[{c_i}].frc")
@@ -1206,13 +1329,15 @@ def render_cross_frc_svg(
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width_px}" height="{height_px}" '
         f'viewBox="0 0 {width_px} {height_px}" font-family="Arial, Helvetica, sans-serif">',
         f'  <rect x="0" y="0" width="{width_px}" height="{height_px}" fill="#FFFFFF"/>',
-        # Optical frequency regime shading: Passband [0, 0.16], SR Transition [0.16, 0.36], Null-Space [0.36, 0.50]
-        f'  <rect x="{sx(0.0):.2f}" y="{mt:.2f}" width="{sx(0.16) - sx(0.0):.2f}" height="{ph:.2f}" fill="#EBF5FB"/>',
-        f'  <rect x="{sx(0.16):.2f}" y="{mt:.2f}" width="{sx(0.36) - sx(0.16):.2f}" height="{ph:.2f}" fill="#FEF9E7"/>',
-        f'  <rect x="{sx(0.36):.2f}" y="{mt:.2f}" width="{sx(0.50) - sx(0.36):.2f}" height="{ph:.2f}" fill="#FDEDEC"/>',
-        f'  <text x="{sx(0.08):.2f}" y="{mt + 13:.2f}" text-anchor="middle" font-size="9" fill="#2874A6">OTF Passband Row(H_4X)</text>',
-        f'  <text x="{sx(0.26):.2f}" y="{mt + 13:.2f}" text-anchor="middle" font-size="9" fill="#9A7D0A">SR Transition Band</text>',
-        f'  <text x="{sx(0.43):.2f}" y="{mt + 13:.2f}" text-anchor="middle" font-size="9" fill="#A93226">Null(H_4X)</text>',
+        # NX11-HIGH-01: Okabe-Ito alpha bands aligned to exact 4X Nyquist (0.20 cyc/px for 2.5x SR)
+        f'  <rect x="{sx(0.0):.2f}" y="{mt:.2f}" width="{sx(0.16) - sx(0.0):.2f}" height="{ph:.2f}" fill="#56B4E9" fill-opacity="0.11"/>',
+        f'  <rect x="{sx(0.16):.2f}" y="{mt:.2f}" width="{sx(f_nyq_4x) - sx(0.16):.2f}" height="{ph:.2f}" fill="#E69F00" fill-opacity="0.14"/>',
+        f'  <rect x="{sx(f_nyq_4x):.2f}" y="{mt:.2f}" width="{sx(0.50) - sx(f_nyq_4x):.2f}" height="{ph:.2f}" fill="#CC79A7" fill-opacity="0.09"/>',
+        f'  <line x1="{sx(f_nyq_4x):.2f}" y1="{mt:.2f}" x2="{sx(f_nyq_4x):.2f}" y2="{mt + ph:.2f}" '
+        f'stroke="#D55E00" stroke-width="1.15" stroke-dasharray="4,3"/>',
+        f'  <text x="{sx(0.08):.2f}" y="{mt + 13:.2f}" text-anchor="middle" font-size="9" font-weight="bold" fill="#0072B2">OTF Passband Row(H_4X)</text>',
+        f'  <text x="{sx(f_nyq_4x) + 4:.2f}" y="{mt + 13:.2f}" text-anchor="start" font-size="8.5" font-weight="bold" fill="#D55E00">4X Nyquist ({f_nyq_4x:.2f})</text>',
+        f'  <text x="{sx(0.5 * (f_nyq_4x + 0.50)):.2f}" y="{mt + 13:.2f}" text-anchor="middle" font-size="9" font-weight="bold" fill="#000000">Null(H_4X) [{f_nyq_4x:.2f}, 0.50]</text>',
     ]
 
     # Grid lines & Y-axis ticks
@@ -1221,14 +1346,14 @@ def render_cross_frc_svg(
         parts.append(f'  <line x1="{ml:.2f}" y1="{yy:.2f}" x2="{ml + pw:.2f}" y2="{yy:.2f}" stroke="#D5DBDB" stroke-width="0.7"/>')
         parts.append(f'  <text x="{ml - 8:.2f}" y="{yy + 3.5:.2f}" text-anchor="end" font-size="10" fill="#2C3E50">{yt:.1f}</text>')
 
-    # X-axis ticks (spatial frequency cyc/px bottom + physical resolution um top)
+    # X-axis ticks (spatial frequency cyc/px bottom + Unicode physical resolution µm top)
     for xt in (0.0, 0.1, 0.2, 0.3, 0.4, 0.5):
         xx = sx(xt)
         parts.append(f'  <line x1="{xx:.2f}" y1="{mt:.2f}" x2="{xx:.2f}" y2="{mt + ph:.2f}" stroke="#E5E8E8" stroke-width="0.7"/>')
         parts.append(f'  <text x="{xx:.2f}" y="{mt + ph + 16:.2f}" text-anchor="middle" font-size="10" fill="#2C3E50">{xt:.1f}</text>')
         if xt > 0.0:
             res_um = float(pixel_size_um) / xt
-            parts.append(f'  <text x="{xx:.2f}" y="{mt - 6:.2f}" text-anchor="middle" font-size="9" fill="#566573">{res_um:.1f} um</text>')
+            parts.append(f'  <text x="{xx:.2f}" y="{mt - 6:.2f}" text-anchor="middle" font-size="9" fill="#566573">{_xml_escape(_fmt_um_tick(res_um))}</text>')
 
     # 1/7 threshold line & 1/2-bit threshold curve
     y_17 = sy_frc(1.0 / 7.0)
@@ -1239,13 +1364,14 @@ def render_cross_frc_svg(
     parts.append(f'  <text x="{ml + pw - 4:.2f}" y="{y_17 - 4:.2f}" text-anchor="end" font-size="9" fill="#5D6D7E">FRC = 1/7 (0.143)</text>')
 
     ref_curve = curves[0]
-    if "thr_half_bit" in ref_curve and ref_curve["thr_half_bit"]:
+    has_half_bit = bool("thr_half_bit" in ref_curve and ref_curve["thr_half_bit"])
+    if has_half_bit:
         hb_pts = _polyline_points(
             [sx(f) for f in ref_curve["freqs_cyc_px"]],
             [sy_frc(v) for v in ref_curve["thr_half_bit"]],
         )
         parts.append(
-            f'  <polyline fill="none" stroke="#34495E" stroke-width="1.1" stroke-dasharray="2,3" points="{hb_pts}"/>'
+            f'  <polyline fill="none" stroke="#000000" stroke-width="1.15" stroke-dasharray="2,3" points="{hb_pts}"/>'
         )
 
     # Data curves
@@ -1266,19 +1392,11 @@ def render_cross_frc_svg(
         ]
     )
 
-    # Legend box (top-right inside plot)
-    leg_w = 248.0
-    leg_h = 16.0 * len(curves) + 14.0
-    leg_x = ml + pw - leg_w - 8.0
-    leg_y = mt + 20.0
-    parts.append(
-        f'  <rect x="{leg_x:.2f}" y="{leg_y:.2f}" width="{leg_w:.2f}" height="{leg_h:.2f}" '
-        f'rx="3" fill="#FFFFFF" fill-opacity="0.90" stroke="#ABB2B9" stroke-width="0.8"/>'
-    )
+    # Legend box (top-right inside plot, dynamic auto-width + explicit 1/2-bit entry per NX11-HIGH-01/02)
+    leg_entries: List[Tuple[str, str, Optional[str]]] = []
     for idx, c in enumerate(curves):
         fallback_col = OKABE_ITO_PALETTE[idx % len(OKABE_ITO_PALETTE)]
         col = _sanitize_hex_color(c.get("color", fallback_col), fallback=fallback_col)
-        ly = leg_y + 14.0 + 16.0 * idx
         summ = c.get("summary") or {}
         extra = ""
         auc_val = summ.get("frc_sr_band_auc")
@@ -1289,9 +1407,31 @@ def render_cross_frc_svg(
                 hf_s = "n/a"
             else:
                 hf_s = f"{_require_finite_float(hf_val, f'curves[{idx}].summary.frc_hf_halluc_excess'):.2f}"
-            extra = f" (AUC={auc_f:.3f}, HF={hf_s})"
+            n_p = c.get("n_pairs") or summ.get("n_pairs")
+            n_tag = f", n={int(n_p)}" if (n_p is not None and int(n_p) > 1) else ""
+            extra = f" (AUC={auc_f:.3f}, HF={hf_s}{n_tag})"
         lbl = f"{c.get('label', f'Curve {idx + 1}')}{extra}"
-        parts.append(f'  <line x1="{leg_x + 8:.2f}" y1="{ly - 3:.2f}" x2="{leg_x + 24:.2f}" y2="{ly - 3:.2f}" stroke="{_svg_attr(col)}" stroke-width="2.2"/>')
+        leg_entries.append((col, lbl, None))
+    if has_half_bit:
+        leg_entries.append(("#000000", "1/2-bit threshold (van Heel & Schatz)", "2,3"))
+
+    max_lbl_len = max(len(t) for _, t, _ in leg_entries)
+    leg_w = min(pw - 18.0, max(230.0, 44.0 + max_lbl_len * 9.5 * 0.60))
+    leg_h = 16.0 * len(leg_entries) + 12.0
+    leg_x = ml + pw - leg_w - 8.0
+    leg_y = mt + 22.0
+    parts.append(
+        f'  <rect x="{leg_x:.2f}" y="{leg_y:.2f}" width="{leg_w:.2f}" height="{leg_h:.2f}" '
+        f'rx="3" fill="#FFFFFF" fill-opacity="0.92" stroke="#ABB2B9" stroke-width="0.8"/>'
+    )
+    for idx, (col, lbl, dash) in enumerate(leg_entries):
+        ly = leg_y + 14.0 + 16.0 * idx
+        dash_attr = f' stroke-dasharray="{dash}"' if dash else ""
+        sw = "1.4" if dash else "2.2"
+        parts.append(
+            f'  <line x1="{leg_x + 8:.2f}" y1="{ly - 3:.2f}" x2="{leg_x + 24:.2f}" y2="{ly - 3:.2f}" '
+            f'stroke="{_svg_attr(col)}" stroke-width="{sw}"{dash_attr}/>'
+        )
         parts.append(f'  <text x="{leg_x + 30:.2f}" y="{ly:.2f}" font-size="9.5" fill="#1C2833">{_xml_escape(lbl)}</text>')
 
     parts.append("</svg>")
@@ -1399,16 +1539,18 @@ def render_risk_coverage_svg(
     if cal_feasible and tau_acc_err is not None and n_acc_op > 0:
         x_tau = sx(float(tau_op["coverage"]))
         y_tau = sy(float(tau_acc_err))
-        err_red_v = float(tau_op.get("error_reduction_pct") or 0.0)
+        delta_tau_pct = -float(tau_op.get("error_reduction_pct") or 0.0)
+        if abs(delta_tau_pct) < 1e-9:
+            delta_tau_pct = 0.0
         parts.append(
             f'  <line x1="{x_tau:.2f}" y1="{mt:.2f}" x2="{x_tau:.2f}" y2="{mt + ph:.2f}" '
             f'stroke="#D55E00" stroke-width="1.3" stroke-dasharray="3,3"/>'
         )
         parts.append(f'  <circle cx="{x_tau:.2f}" cy="{y_tau:.2f}" r="4.5" fill="#D55E00" stroke="#FFFFFF" stroke-width="1.2"/>')
         parts.append(
-            f'  <text x="{max(ml + 85.0, min(x_tau - 6.0, ml + pw - 90.0)):.2f}" y="{mt + 16:.2f}" '
+            f'  <text x="{max(ml + 100.0, min(x_tau - 6.0, ml + pw - 105.0)):.2f}" y="{mt + 16:.2f}" '
             f'text-anchor="middle" font-size="9.5" font-weight="bold" fill="#D55E00">'
-            f'CRC tau_hat (cov={100.0 * float(tau_op["coverage"]):.1f}%, -{err_red_v:.1f}%)</text>'
+            f'CRC tau_hat (cov={100.0 * float(tau_op["coverage"]):.1f}%, Δrisk={delta_tau_pct:+.1f}%)</text>'
         )
     else:
         banner_txt = "CRC infeasible (0% accepted)" if not cal_feasible else "CRC tau_hat (0% accepted)"
@@ -1417,29 +1559,33 @@ def render_risk_coverage_svg(
             f'text-anchor="end" font-size="9.5" font-weight="bold" fill="#D55E00">{_xml_escape(banner_txt)}</text>'
         )
 
-    # Frame, titles, and metrics legend
+    # Frame, titles, and bottom-right dynamic-width metrics legend (NX11-HIGH-02: 0 curve overlap, 0 sign bug)
     det = crc_result.get("high_error_detection_test") or {}
     auroc_s = f"{det['auroc']:.3f}" if det.get("auroc") is not None else "n/a"
     filt10 = (rc.get("filtering_summary") or {}).get("filter_top_10pct") or {}
-    red10_s = f"-{float(filt10.get('risk_reduction_pct', 0.0)):.1f}%"
+    delta10_pct = -float(filt10.get("risk_reduction_pct", 0.0))
+    if abs(delta10_pct) < 1e-9:
+        delta10_pct = 0.0
+    red10_s = f"{delta10_pct:+.1f}%"
 
     leg_lines = [
         ("#0072B2", f"{crc_result.get('signal_name', 'S_halluc')} (AURC={rc['aurc']:.4f}, E-AURC={rc['e_aurc']:.4f})"),
         ("#000000", f"Oracle Lower Bound (AURC={rc['oracle_aurc']:.4f})"),
-        ("#7F8C8D", f"No Deferral Baseline ({base_err:.4f}); Top-10% filter: {red10_s}, AUROC={auroc_s}"),
+        ("#7F8C8D", f"No Deferral ({base_err:.4f}); Top-10% Δrisk: {red10_s}, AUROC={auroc_s}"),
     ]
     for idx, ex in enumerate(extra_curves or []):
         col = OKABE_ITO_PALETTE[(idx + 1) % (len(OKABE_ITO_PALETTE) - 1)]
         ex_rc = ex["risk_coverage_test"]
         leg_lines.append((col, f"{ex.get('signal_name', f'Signal {idx + 1}')} (E-AURC={ex_rc['e_aurc']:.4f})"))
 
-    leg_w = 330.0
+    max_leg_chars = max(len(t) for _, t in leg_lines)
+    leg_w = min(pw - 20.0, max(240.0, 42.0 + max_leg_chars * 9.0 * 0.60))
     leg_h = 15.0 * len(leg_lines) + 12.0
-    leg_x = ml + 10.0
-    leg_y = mt + 24.0
+    leg_x = ml + pw - leg_w - 10.0
+    leg_y = mt + ph - leg_h - 10.0
     parts.append(
         f'  <rect x="{leg_x:.2f}" y="{leg_y:.2f}" width="{leg_w:.2f}" height="{leg_h:.2f}" '
-        f'rx="3" fill="#FFFFFF" fill-opacity="0.92" stroke="#ABB2B9" stroke-width="0.8"/>'
+        f'rx="3" fill="#FFFFFF" fill-opacity="0.93" stroke="#ABB2B9" stroke-width="0.8"/>'
     )
     for idx, (col, text) in enumerate(leg_lines):
         ly = leg_y + 13.0 + 15.0 * idx
@@ -1520,15 +1666,25 @@ def render_ablation_delta_svg(
         f'  <rect x="0" y="0" width="{width_px}" height="{height_px}" fill="#FFFFFF"/>',
     ]
 
-    # Zero-effect reference vertical line
+    # Zero-effect reference vertical line + explicit x=0 label offset cleanly off the dashed line (NX11-HIGH-03)
     x0 = sx(0.0)
     parts.append(
         f'  <line x1="{x0:.2f}" y1="{mt:.2f}" x2="{x0:.2f}" y2="{mt + ph:.2f}" '
         f'stroke="#5D6D7E" stroke-width="1.3" stroke-dasharray="4,3"/>'
     )
+    if x0 <= ml + pw - 36.0:
+        x0_lbl, x0_anc = x0 + 4.0, "start"
+    else:
+        x0_lbl, x0_anc = x0 - 4.0, "end"
+    parts.append(
+        f'  <text x="{x0_lbl:.2f}" y="{mt + 12.0:.2f}" text-anchor="{x0_anc}" font-size="8.5" '
+        f'font-weight="bold" fill="#5D6D7E">Δ=0</text>'
+    )
 
+    # Center rows vertically across plot height (eliminates 73-px void for 1-row plots per NX11-HIGH-03)
+    row_step = ph / float(len(delta_rows))
     for idx, r in enumerate(delta_rows):
-        cy = mt + (idx + 0.5) * row_h
+        cy = mt + (idx + 0.5) * row_step
         d = r["delta_vs_base"]
         val = float(d["delta"])
         lo = float(d.get("ci_low", val))
@@ -1683,8 +1839,12 @@ def build_q1_evidence_pack(
     if isinstance(ab_cfgs, Sequence) and ab_cfgs:
         tables_out: List[Dict[str, Any]] = []
         md_blocks: List[str] = [f"# {summary['pack_name']} — Hierarchical Ablation Tables\n"]
-        tex_blocks: List[str] = ["% Auto-generated CLAIM-2024 LaTeX booktabs ablation tables\n"]
+        tex_blocks: List[str] = [
+            "% Auto-generated CLAIM-2024 LaTeX booktabs ablation tables\n"
+            "% Requires \\usepackage{booktabs,amsmath,amssymb,graphicx}\n"
+        ]
         used_slugs: set[str] = set()
+        forest_panel_idx = 0
         for idx, ab_cfg in enumerate(ab_cfgs):
             tbl = build_hierarchical_ablation_table(
                 ab_cfg["stages"],
@@ -1702,7 +1862,7 @@ def build_q1_evidence_pack(
             md_blocks.append(render_ablation_markdown(tbl))
             tex_blocks.append(render_ablation_latex_booktabs(tbl, label=ab_cfg.get("latex_label")))
 
-            # Render paired-ΔKID forest plot SVG for each table that has baseline deltas (collision-free slug)
+            # Render paired-ΔKID forest plot SVG for each table that has baseline deltas (collision-free slug & panel letter)
             has_deltas = any(
                 isinstance(r.get("delta_vs_base"), Mapping) and "delta" in r["delta_vs_base"]
                 for r in tbl["rows"]
@@ -1715,8 +1875,10 @@ def build_q1_evidence_pack(
                     slug = f"{base_slug}_{dup_i}"
                     dup_i += 1
                 used_slugs.add(slug)
+                p_letter = str(ab_cfg.get("panel_letter") or chr(ord("c") + forest_panel_idx))
+                forest_panel_idx += 1
                 f_svg = out_p / f"fig_ablation_delta_{slug}.svg"
-                render_ablation_delta_svg(tbl, out_path=f_svg)
+                render_ablation_delta_svg(tbl, panel_letter=p_letter, out_path=f_svg)
                 summary["artifacts"].append(f_svg.name)
 
         summary["ablation_tables"] = tables_out
@@ -1734,6 +1896,48 @@ def build_q1_evidence_pack(
         for c_spec in frc_cfg:
             if "freqs_cyc_px" in c_spec and "frc" in c_spec:
                 curves_ready.append(dict(c_spec))
+            elif "pred_images" in c_spec and "ref_images" in c_spec:
+                from PIL import Image
+
+                p_list = list(c_spec["pred_images"])
+                r_list = list(c_spec["ref_images"])
+                if not p_list or len(p_list) != len(r_list):
+                    raise ValueError("pred_images and ref_images must be non-empty sequences of equal length")
+                p_arrs: List[np.ndarray] = []
+                r_arrs: List[np.ndarray] = []
+                for ps, rs in zip(p_list, r_list):
+                    p_path = _resolve_contained_path(ps, base_dir=base_dir, workspace_root=workspace_root)
+                    r_path = _resolve_contained_path(rs, base_dir=base_dir, workspace_root=workspace_root)
+                    if p_path.suffix.lower() not in VALID_IMAGE_EXTS or r_path.suffix.lower() not in VALID_IMAGE_EXTS:
+                        raise ValueError(f"Unsupported image extension for Cross-FRC: {p_path.name}, {r_path.name}")
+                    with Image.open(p_path) as pim, Image.open(r_path) as rim:
+                        p_arrs.append(np.asarray(pim.convert("RGB"), dtype=np.uint8))
+                        r_arrs.append(np.asarray(rim.convert("RGB"), dtype=np.uint8))
+                curves_ready.append(
+                    compute_cohort_cross_frc_curve(
+                        p_arrs,
+                        r_arrs,
+                        pixel_size_um=float(c_spec.get("pixel_size_um", px_um)),
+                        label=str(c_spec.get("label", "Cohort Mean")),
+                    )
+                )
+            elif "pred_stack_npy" in c_spec and "ref_stack_npy" in c_spec:
+                p_npy = _resolve_contained_path(c_spec["pred_stack_npy"], base_dir=base_dir, workspace_root=workspace_root)
+                r_npy = _resolve_contained_path(c_spec["ref_stack_npy"], base_dir=base_dir, workspace_root=workspace_root)
+                p_stk = np.load(str(p_npy), allow_pickle=False)
+                r_stk = np.load(str(r_npy), allow_pickle=False)
+                if p_stk.ndim != 4 or r_stk.ndim != 4 or p_stk.shape[0] != r_stk.shape[0]:
+                    raise ValueError(f"Cross-FRC stacks must be matching 4D (N,H,W,3) arrays, got {p_stk.shape} vs {r_stk.shape}")
+                max_pairs = int(c_spec.get("max_pairs", p_stk.shape[0]))
+                n_use = max(1, min(int(p_stk.shape[0]), max_pairs))
+                curves_ready.append(
+                    compute_cohort_cross_frc_curve(
+                        [p_stk[i] for i in range(n_use)],
+                        [r_stk[i] for i in range(n_use)],
+                        pixel_size_um=float(c_spec.get("pixel_size_um", px_um)),
+                        label=str(c_spec.get("label", p_npy.stem)),
+                    )
+                )
             elif "pred_image" in c_spec and "ref_image" in c_spec:
                 from PIL import Image
 
@@ -1767,9 +1971,9 @@ def build_q1_evidence_pack(
 
 
 def sample_q1_pack_config_template() -> Dict[str, Any]:
-    """Return a zero-PII declarative config template for G4 Q1 evidence pack generation."""
+    """Return a zero-PII declarative config template for Wave-5.6 Q1 evidence pack generation."""
     return {
-        "pack_name": "CTU_P_Wave51_Q1_Evidence_Pack",
+        "pack_name": "CTU_P_Wave56_Q1_Evidence_Pack",
         "pixel_size_um": 0.85,
         "conformal_risk_coverage": {
             "alpha_cluster": 0.20,

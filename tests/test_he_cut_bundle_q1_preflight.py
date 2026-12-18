@@ -66,13 +66,16 @@ from tools.vs_methods.he_cut.q1_evidence_pack import (  # noqa: E402
     build_hierarchical_ablation_table,
     build_q1_evidence_pack,
     compute_binary_roc_auroc_auprc,
+    compute_cohort_cross_frc_curve,
     compute_cross_frc_curve,
     compute_selective_risk_coverage_curve,
     evaluate_conformal_risk_coverage,
     flatten_clinical_gate_track_report,
+    render_ablation_delta_svg,
     render_ablation_latex_booktabs,
     render_cross_frc_svg,
     render_risk_coverage_svg,
+    sample_q1_pack_config_template,
 )
 from tools.vs_methods.he_cut.sr_net import build_sr_generator  # noqa: E402
 from tools.vs_methods.he_cut.unpaired_prdc_topo import (  # noqa: E402
@@ -842,6 +845,191 @@ class TestBundleQ1CrossModulePreflight(unittest.TestCase):
             alpha_cluster=0.20,
         )
         self.assertTrue(good_cal["feasible"])
+
+    def test_nx11_q1_evidence_pack_latex_zero_overfull_cross_frc_nyquist_and_svg_geometry(self) -> None:
+        """NX11 (#805/#806): 0 Overfull \\hbox pdflatex, 4X Nyquist 0.20 + Okabe-Ito + µm, bottom-right legend & panel c/d."""
+        import shutil
+        import subprocess
+
+        # 1) NX11-CRIT-03: LaTeX booktabs sizing, Betti-1, compact verdict, conditional dagger & live pdflatex 0 overfull
+        tbl_nosig = build_hierarchical_ablation_table(
+            [
+                {
+                    "name": "morph_kaiko_4x_v2",
+                    "description": "Legacy 4X Baseline",
+                    "is_baseline": True,
+                    "kid": 0.00612,
+                    "ci_low": 0.00210,
+                    "ci_high": 0.01014,
+                    "tissue_lap_var_ratio": 0.710,
+                    "cp_precision": 0.91,
+                    "cp_coverage": 0.85,
+                    "betti1_glass_artifact": 0.020,
+                    "verdict": VERDICT_REFINE,
+                },
+                {
+                    "name": "wiseft_4x_v56_sharp_champion",
+                    "description": "Wave-5.6 4X Sub-Block WiSE-FT Champion",
+                    "kid": 0.00528,
+                    "ci_low": -0.00120,
+                    "ci_high": 0.01176,
+                    "delta_vs_base": {"delta": -0.00084, "ci_low": -0.0040, "ci_high": 0.0023, "significant_better": False},
+                    "tissue_lap_var_ratio": 0.880,
+                    "cp_precision": 1.00,
+                    "cp_coverage": 0.94,
+                    "betti1_glass_artifact": 0.000,
+                    "verdict": VERDICT_PASS,
+                },
+            ],
+            table_title="Wave-5.6 4X Unpaired Virtual H&E Ablation",
+            track_label="4X",
+        )
+        tex_nosig = render_ablation_latex_booktabs(tbl_nosig)
+        self.assertIn(r"\footnotesize", tex_nosig)
+        self.assertIn(r"\setlength{\tabcolsep}{4.5pt}", tex_nosig)
+        self.assertIn(r"\resizebox{\textwidth}{!}{%", tex_nosig)
+        self.assertIn("Betti-1", tex_nosig)
+        self.assertIn("& PASS \\\\", tex_nosig)
+        self.assertIn("& REFINE \\\\", tex_nosig)
+        self.assertNotIn(r"NEEDS\_WAVE5\_REFINEMENT", tex_nosig)
+        self.assertNotIn(r"^\dagger", tex_nosig)
+
+        tbl_sig = build_hierarchical_ablation_table(
+            [
+                {"name": "base_10x", "is_baseline": True, "kid": 0.020, "verdict": VERDICT_REFINE},
+                {
+                    "name": "champ_10x",
+                    "kid": 0.009,
+                    "delta_vs_base": {"delta": -0.011, "ci_low": -0.015, "ci_high": -0.007, "significant_better": True},
+                    "betti1_glass_artifact": 0.0,
+                    "verdict": VERDICT_PASS,
+                },
+            ],
+            table_title="Wave-5.6 10X Unpaired Virtual H&E Ablation",
+            track_label="10X",
+        )
+        tex_sig = render_ablation_latex_booktabs(tbl_sig)
+        self.assertIn(r"$^\dagger$ denotes statistically significant paired improvement", tex_sig)
+
+        pdflatex_bin = shutil.which("pdflatex")
+        if pdflatex_bin:
+            with tempfile.TemporaryDirectory(prefix="test_nx11_tex_") as td:
+                doc_p = Path(td) / "ablation_check.tex"
+                doc_p.write_text(
+                    "\\documentclass[10pt,twocolumn]{article}\n"
+                    "\\usepackage[margin=15mm]{geometry}\n"
+                    "\\usepackage{booktabs,amsmath,amssymb,graphicx}\n"
+                    "\\begin{document}\n"
+                    + tex_nosig
+                    + "\n"
+                    + tex_sig
+                    + "\n\\end{document}\n",
+                    encoding="utf-8",
+                )
+                proc = subprocess.run(
+                    [pdflatex_bin, "-interaction=nonstopmode", "-halt-on-error", doc_p.name],
+                    cwd=td,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, msg=f"pdflatex failed:\n{proc.stdout}\n{proc.stderr}")
+                self.assertNotIn("Overfull \\hbox", proc.stdout, msg=f"Overfull hbox remained:\n{proc.stdout}")
+
+        # 2) NX11-HIGH-01: Cohort-averaged Cross-FRC + 4X Nyquist 0.20 + Okabe-Ito + Unicode µm + 1/2-bit legend
+        im_a = _make_gi_mucosa_phantom(128, 128, mag="10X", seed=101)
+        im_b = _make_gi_mucosa_phantom(128, 128, mag="10X", seed=102)
+        im_c = _make_gi_mucosa_phantom(128, 128, mag="10X", seed=103)
+        coh_curve = compute_cohort_cross_frc_curve(
+            [im_a, im_b, im_c], [im_a, im_b, im_c], pixel_size_um=0.85, label="sr_r3gan_swd_25x_v35"
+        )
+        self.assertEqual(coh_curve["n_pairs"], 3)
+        self.assertEqual(coh_curve["summary"]["n_pairs"], 3)
+        frc_svg = render_cross_frc_svg([coh_curve], pixel_size_um=0.85)
+        root_frc = ET.fromstring(frc_svg)
+        self.assertIn("4X Nyquist (0.20)", frc_svg)
+        self.assertIn("Null(H_4X) [0.20, 0.50]", frc_svg)
+        self.assertIn("4.25 \u00b5m", frc_svg)
+        self.assertNotIn(" um<", frc_svg)
+        self.assertIn("1/2-bit threshold", frc_svg)
+        self.assertIn("n=3", frc_svg)
+        for legacy_hex in ("#EBF5FB", "#FEF9E7", "#FDEDEC", "#2874A6", "#9A7D0A", "#A93226"):
+            self.assertNotIn(legacy_hex, frc_svg)
+        leg_rects_frc = [el for el in root_frc.iter() if el.tag.endswith("rect") and el.attrib.get("rx") == "3"]
+        self.assertEqual(len(leg_rects_frc), 1)
+        self.assertLessEqual(float(leg_rects_frc[0].attrib["x"]) + float(leg_rects_frc[0].attrib["width"]), 694.0)
+
+        # 3) NX11-HIGH-02 & NX11-MED-01: Bottom-right auto-width legend, no "--0.5%" sign bug, discrete AURC metadata
+        rc_neg = compute_selective_risk_coverage_curve([0.1, 0.2, 0.3, 0.4, 0.5, 0.9], [0.05, 0.05, 0.05, 0.05, 0.05, 0.01])
+        self.assertEqual(rc_neg["aurc_method"], "discrete_geifman_el_yaniv_mean")
+        crc_neg = {
+            "signal_name": "S_halluc_blind_tta_v56",
+            "calibration_val": {"feasible": True},
+            "test_at_tau_hat": {
+                "coverage": 0.90,
+                "n_accepted": 9,
+                "accepted_mean_error": 0.051,
+                "error_reduction_pct": -0.485,
+            },
+            "risk_coverage_test": rc_neg,
+            "high_error_detection_test": {"auroc": 0.712},
+        }
+        rc_svg = render_risk_coverage_svg(crc_neg)
+        root_rc = ET.fromstring(rc_svg)
+        self.assertNotIn("--", rc_svg)
+        self.assertIn("+0.5%", rc_svg)
+        leg_rects_rc = [el for el in root_rc.iter() if el.tag.endswith("rect") and el.attrib.get("rx") == "3"]
+        self.assertEqual(len(leg_rects_rc), 1)
+        lx, ly = float(leg_rects_rc[0].attrib["x"]), float(leg_rects_rc[0].attrib["y"])
+        lw, lh = float(leg_rects_rc[0].attrib["width"]), float(leg_rects_rc[0].attrib["height"])
+        self.assertGreater(lx, 200.0)
+        self.assertGreater(ly, 180.0)
+        self.assertLessEqual(lx + lw, 694.0)
+        self.assertLessEqual(ly + lh, 308.0)
+
+        # 4) NX11-HIGH-03: Dynamic panel letters c/d, centered single-row forest plot & Δ=0 label, Wave-5.6 template
+        svg_1row = render_ablation_delta_svg(tbl_sig, panel_letter="d")
+        root_1row = ET.fromstring(svg_1row)
+        self.assertIn(">Δ=0<", svg_1row)
+        circles = [el for el in root_1row.iter() if el.tag.endswith("circle")]
+        self.assertEqual(len(circles), 1)
+        self.assertAlmostEqual(float(circles[0].attrib["cy"]), 91.0, places=1)
+        self.assertIn("Wave56", sample_q1_pack_config_template()["pack_name"])
+
+        with tempfile.TemporaryDirectory(prefix="test_nx11_pack_") as td:
+            root_d = Path(td).resolve()
+            pack = build_q1_evidence_pack(
+                {
+                    "pack_name": "CTU_P_Wave56_Q1_Pack",
+                    "ablation_tables": [
+                        {
+                            "table_title": "Wave-5.6 10X Ablation",
+                            "track_label": "10X",
+                            "stages": [
+                                {"name": "base_10x", "is_baseline": True, "kid": 0.020},
+                                {"name": "champ_10x", "kid": 0.009, "delta_vs_base": -0.011},
+                            ],
+                        },
+                        {
+                            "table_title": "Wave-5.6 4X Ablation",
+                            "track_label": "4X",
+                            "stages": [
+                                {"name": "base_4x", "is_baseline": True, "kid": 0.012},
+                                {"name": "champ_4x", "kid": 0.005, "delta_vs_base": -0.007},
+                            ],
+                        },
+                    ],
+                },
+                out_dir=root_d / "q1_out",
+                base_dir=root_d,
+                workspace_root=root_d,
+            )
+            self.assertIn("fig_ablation_delta_10x.svg", pack["artifacts"])
+            self.assertIn("fig_ablation_delta_4x.svg", pack["artifacts"])
+            s10 = (root_d / "q1_out" / "fig_ablation_delta_10x.svg").read_text(encoding="utf-8")
+            s4 = (root_d / "q1_out" / "fig_ablation_delta_4x.svg").read_text(encoding="utf-8")
+            self.assertIn('font-weight="bold" fill="#000000">c</text>', s10)
+            self.assertIn('font-weight="bold" fill="#000000">d</text>', s4)
 
 
 if __name__ == "__main__":
