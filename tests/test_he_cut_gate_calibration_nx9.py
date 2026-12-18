@@ -30,25 +30,30 @@ import torch
 from tests.test_he_cut_downstream_parity import _make_gi_mucosa_phantom
 from tools.vs_methods.he_cut.downstream_parity import (
     CLINICAL_GATE_PROFILES,
+    MACENKO_PROFILES,
     VERDICT_PASS,
     VERDICT_REFINE,
     compute_disjoint_patient_oracle_kid,
+    evaluate_clinical_gate,
     evaluate_downstream_parity,
     load_external_metrics_from_json,
     resolve_effective_kid_threshold,
 )
 from tools.vs_methods.he_cut.sr_eval_metrics import (
+    cohort_frc_hf_power_excess,
     compute_cross_frc,
     compute_optical_reproj_and_lapvar,
     evaluate_isotopic_triplet,
 )
 from tools.vs_methods.he_cut.suite_gate_runner import (
     _patient_cluster_paired_kid_delta_ci,
+    evaluate_cross_mag_color_continuity,
     evaluate_single_track,
     evaluate_track_sr_metrics,
     evaluate_track_tournament_kid,
 )
 from tools.vs_methods.he_cut.tournament import kid_bootstrap_ci, patient_cluster_kid_ci
+from tools.vs_methods.he_cut.unpaired_prdc_topo import compute_cross_patient_prdc_auth
 
 
 def _elastic_warp(img_u8: np.ndarray, sigma_disp_px: float, corr_len_px: float = 36.0, seed: int = 11) -> np.ndarray:
@@ -127,14 +132,20 @@ class TestNX9GateCalibration(unittest.TestCase):
         self.assertAlmostEqual(resolve_effective_kid_threshold(p4, eval_split="val")["threshold"], 0.0175, places=6)
         self.assertAlmostEqual(resolve_effective_kid_threshold(p4, eval_split="test")["threshold"], 0.0155, places=6)
 
-        # Adaptive oracle clamps safely between [floor, abs_cap]
+        # Adaptive oracle clamps monotonically in [static_split_ceiling, abs_cap] (#730.2a):
+        # High-variance cohort loosens up to abs_cap; low oracle NEVER tightens below static ceiling!
         cal_hi = resolve_effective_kid_threshold(p4, eval_split="val", oracle_kid_median=0.050)
         self.assertEqual(cal_hi["source"], "disjoint_patient_oracle")
         self.assertAlmostEqual(cal_hi["threshold"], 0.0200, places=6)
         cal_lo = resolve_effective_kid_threshold(p10, eval_split="test", oracle_kid_median=0.0005)
-        self.assertAlmostEqual(cal_lo["threshold"], 0.0075, places=6)
-        cal_mid = resolve_effective_kid_threshold(p10, eval_split="val", oracle_kid_median=0.0050)
-        self.assertAlmostEqual(cal_mid["threshold"], round(1.45 * 0.0050 + 0.0025, 6), places=6)
+        self.assertEqual(cal_lo["source"], "static_test_floor_clamped")
+        self.assertAlmostEqual(cal_lo["threshold"], 0.0090, places=6)
+        cal_val_lo = resolve_effective_kid_threshold(p10, eval_split="val", oracle_kid_median=0.0050)
+        self.assertEqual(cal_val_lo["source"], "static_val_floor_clamped")
+        self.assertAlmostEqual(cal_val_lo["threshold"], 0.0105, places=6)
+        cal_mid = resolve_effective_kid_threshold(p10, eval_split="val", oracle_kid_median=0.0062)
+        self.assertEqual(cal_mid["source"], "disjoint_patient_oracle")
+        self.assertAlmostEqual(cal_mid["threshold"], round(1.45 * 0.0062 + 0.0025, 6), places=6)
 
         # 3. Empirical calibration sanity on real CTU_P numbers:
         #    4X_test Real H&E (0.01110) & wiseft_4x_v52 (0.01588 val) PASS; v51_fd (0.02677) FAILS!
@@ -432,6 +443,295 @@ class TestNX9GateCalibration(unittest.TestCase):
         )
         self.assertAlmostEqual(delta_res["delta"], unpaired_res["kid"] - base_res["kid"], places=5)
         self.assertLess(delta_res["delta"], 0.0)
+
+    def test_wave54_fake_round_robin_patient_veto_and_monotonic_kid_ceiling(self) -> None:
+        """#730.2a: Modulo-C round-robin fake patient IDs MUST be vetoed; oracle never tightens below static ceiling."""
+        rng = np.random.default_rng(7301)
+        n_total, dim = 100, 64
+        # 5 genuine contiguous patient blocks with strong inter-patient shift
+        pat_centers = rng.normal(0.0, 0.70, size=(5, dim))
+        feats = np.vstack([pat_centers[i] + rng.normal(0.0, 0.18, size=(20, dim)) for i in range(5)])
+        fake_mod5 = [f"PAT_0{(i % 5) + 1}" for i in range(n_total)]
+        real_blk5 = sum([[f"PAT_0{i + 1}"] * 20 for i in range(5)], [])
+
+        fake_res = compute_disjoint_patient_oracle_kid(feats, fake_mod5, seed=2026)
+        self.assertFalse(fake_res["applicable"])
+        self.assertEqual(fake_res["reason"], "suspected_round_robin_fake_patient_ids")
+        self.assertIsNone(fake_res["oracle_kid_median"])
+        self.assertLess(fake_res["adj_same_patient_rate"], 0.25)
+        self.assertAlmostEqual(fake_res["lag_c_repeat_rate"], 1.0, places=4)
+
+        real_res = compute_disjoint_patient_oracle_kid(feats, real_blk5, seed=2026)
+        self.assertTrue(real_res["applicable"])
+        self.assertGreater(real_res["oracle_kid_median"], 0.05)
+
+        # evaluate_track_tournament_kid records the veto transparently and does NOT inject fake oracle into patch!
+        t_fake = evaluate_track_tournament_kid(
+            pred_feats=feats + rng.normal(0.0, 0.01, size=feats.shape),
+            real_feats=feats,
+            pred_patients=fake_mod5,
+            real_patients=fake_mod5,
+            n_boot=40,
+            seed=2026,
+        )
+        self.assertFalse(t_fake["phikon_v2"]["disjoint_patient_oracle"]["applicable"])
+        self.assertNotIn("kid_oracle_disjoint_median", t_fake["external_metrics_patch"])
+
+        # Monotonicity across ALL 4 profiles for val & test splits: eff >= static_split_ceiling always!
+        for name, prof in CLINICAL_GATE_PROFILES.items():
+            for split_name, expected_static in (
+                ("val", prof.max_kid_phikon_v2),
+                ("test", prof.max_kid_phikon_v2_test),
+            ):
+                if expected_static is None:
+                    continue
+                res_zero = resolve_effective_kid_threshold(prof, eval_split=split_name, oracle_kid_median=0.0)
+                self.assertAlmostEqual(
+                    res_zero["threshold"],
+                    expected_static,
+                    places=6,
+                    msg=f"{name}/{split_name} tightened below static ceiling on oracle=0",
+                )
+                res_huge = resolve_effective_kid_threshold(prof, eval_split=split_name, oracle_kid_median=0.5)
+                self.assertAlmostEqual(res_huge["threshold"], prof.max_kid_phikon_v2_abs_cap, places=6)
+
+    def test_wave54_high_dim_1024d_cp_prdc_pca32_orth_and_fail_closed_probes(self) -> None:
+        """#730.2b: 1024-D Real-Reference PCA-32 (+ orth residual) + adaptive k cures high-D collapse while failing closed."""
+        rng = np.random.default_rng(7302)
+        dim = 1024
+        n_per_pat = 60
+        n_pats = 5
+        n_tot = n_per_pat * n_pats
+        # Construct realistic 1024-D ViT/Phikon-v2 positive-cone embeddings (pairwise cos ~0.60):
+        # 24-D biological manifold around a shared tissue prototype + weak isotropic residual noise.
+        subspace, _ = np.linalg.qr(rng.normal(size=(dim, 24)))
+        domain_mean = subspace[:, 0] * 3.0
+        pat_lat = rng.normal(0.0, 0.35, size=(n_pats, 24))
+        pids = sum([[f"PAT_0{i + 1}"] * n_per_pat for i in range(n_pats)], [])
+
+        def _sample_cohort(seed_offset: int, noise_orth: float = 0.03) -> np.ndarray:
+            r = np.random.default_rng(7302 + seed_offset)
+            lat = np.vstack([pat_lat[i] + r.normal(0.0, 0.45, size=(n_per_pat, 24)) for i in range(n_pats)])
+            return domain_mean[None, :] + lat @ subspace.T + r.normal(0.0, noise_orth, size=(n_tot, dim))
+
+        real_f = _sample_cohort(1)
+        good_gen = _sample_cohort(2)
+        train_f = _sample_cohort(3) + rng.normal(0.0, 0.35, size=(1, dim))
+
+        # 1. Matched distribution passes cleanly with PCA-32 + adaptive k
+        res_ok = compute_cross_patient_prdc_auth(
+            real_f,
+            good_gen,
+            real_patients=pids,
+            gen_patients=pids,
+            k=5,
+            train_feats=train_f,
+            train_patients=pids,
+        )
+        self.assertTrue(res_ok["pca_applied"])
+        self.assertEqual(res_ok["pca_dim_used"], 32)
+        self.assertTrue(res_ok["pca_orth_residual_channel"])
+        self.assertEqual(res_ok["k_nn"], 12)  # min_loo = 240 -> 240 // 20 = 12
+        self.assertGreaterEqual(res_ok["cp_precision"], 0.90)
+        self.assertGreaterEqual(res_ok["cp_coverage"], 0.85)
+        self.assertGreaterEqual(res_ok["cp_density"], 0.80)
+        self.assertLessEqual(res_ok["cp_density"], 1.30)
+
+        # 2. Biological mode collapse (all gen collapsed near 1 single real point) MUST FAIL CLOSED!
+        collapsed = np.repeat(real_f[0:1], n_tot, axis=0) + rng.normal(0.0, 0.01, size=(n_tot, dim))
+        res_col = compute_cross_patient_prdc_auth(real_f, collapsed, real_patients=pids, gen_patients=pids, k=5)
+        self.assertLess(res_col["cp_coverage"], 0.25)
+        self.assertEqual(res_col["mode_diagnosis"], "biological_mode_collapse")
+
+        # 3. Orthogonal out-of-manifold hallucination (energy escaped into 992 orthogonal dims) MUST FAIL CLOSED!
+        rand_raw = rng.normal(size=(n_tot, dim))
+        rand_orth = rand_raw - (rand_raw @ subspace) @ subspace.T
+        rand_orth = rand_orth / np.linalg.norm(rand_orth, axis=1, keepdims=True)
+        ood_orth = 0.25 * domain_mean[None, :] + 3.50 * rand_orth
+        res_ood = compute_cross_patient_prdc_auth(real_f, ood_orth, real_patients=pids, gen_patients=pids, k=5)
+        self.assertLess(res_ood["cp_precision"], 0.20)
+        self.assertLess(res_ood["cp_coverage"], 0.20)
+        self.assertEqual(res_ood["mode_diagnosis"], "out_of_manifold_hallucination")
+
+        # 4. In-subspace distribution shift MUST collapse cp_density below clinical floor [0.75, 1.35]!
+        ood_shift = real_f + 2.50 * subspace[:, 1][None, :]
+        res_shift = compute_cross_patient_prdc_auth(real_f, ood_shift, real_patients=pids, gen_patients=pids, k=5)
+        self.assertLess(res_shift["cp_density"], 0.60)
+
+        # 5. Exact train memorization MUST still yield auth_pct == 0.0!
+        res_mem = compute_cross_patient_prdc_auth(
+            real_f, train_f, real_patients=pids, gen_patients=pids, k=5, train_feats=train_f, train_patients=pids
+        )
+        self.assertEqual(res_mem["auth_pct"], 0.0)
+
+    def test_wave54_jensen_unbiased_cohort_frc_hf_power_excess(self) -> None:
+        """#730.2c: Cohort frc_hf_power_excess = max(0, mean_hf_halluc - 1.0) cures Jensen bias yet blocks checkerboard."""
+        # Direct helper verification: Wave-5.3 SR_25X profile (19 crisp tiles @ 0.42 + 1 glass-edge spike @ 10.0)
+        # mean = 0.899 <= 1.0 -> unbiased cohort excess == 0.0 (per-image ReLU average was 0.45 > 0.35!)
+        mixed_vals = [0.42] * 19 + [10.0]
+        self.assertAlmostEqual(cohort_frc_hf_power_excess(mixed_vals), 0.0, places=6)
+        # RRDB checkerboard cohort (mean = 10.27) -> 9.27 >> 0.35 FAILS CLOSED!
+        self.assertAlmostEqual(cohort_frc_hf_power_excess([10.27] * 10), 9.27, places=5)
+
+        # End-to-end evaluate_track_sr_metrics: 5 crisp pairs (hf_halluc ~= 0.0) + 1 noisy pair (hf_halluc > 2.0)
+        ref = _make_gi_mucosa_phantom(256, 256, mag="10X", seed=81)
+        rng = np.random.default_rng(82)
+        noisy = np.clip(ref.astype(np.float32) + rng.normal(0.0, 22.0, size=ref.shape), 0, 255).astype(np.uint8)
+        sr_mix = evaluate_track_sr_metrics([ref] * 5 + [noisy], [ref] * 6)
+        m = sr_mix["metrics"]
+        expected_unbiased = round(max(0.0, float(m["frc_hf_halluc_excess"]) - 1.0), 5)
+        self.assertAlmostEqual(m["frc_hf_power_excess"], expected_unbiased, places=5)
+        self.assertAlmostEqual(sr_mix["external_metrics_patch"]["frc_hf_power_excess"], expected_unbiased, places=5)
+        self.assertLessEqual(m["frc_hf_power_excess"], m["frc_hf_power_excess_per_image_mean"])
+
+        # Cohort-wide checkerboard / HF ringing MUST still fail frc_hf_power_excess > 0.35!
+        heavy = np.clip(ref.astype(np.float32) + rng.normal(0.0, 40.0, size=ref.shape), 0, 255).astype(np.uint8)
+        sr_bad = evaluate_track_sr_metrics([heavy] * 3, [ref] * 3)
+        self.assertGreater(sr_bad["metrics"]["frc_hf_power_excess"], 0.35)
+
+    def test_wave54_hc04_rbc_minimum_sample_guard(self) -> None:
+        """#730.2d: Stray <0.05% Q-band pixels on large cohorts do not falsely veto; genuine >=1500 px clusters fail closed."""
+        base_he = _make_gi_mucosa_phantom(256, 256, mag="10X", seed=91)
+        spec = MACENKO_PROFILES["10X"]
+        vh = np.asarray(spec["v_h"], dtype=np.float64); vh /= np.linalg.norm(vh)
+        ve = np.asarray(spec["v_e"], dtype=np.float64); ve /= np.linalg.norm(ve)
+        i0 = np.asarray(spec["i0_ref"], dtype=np.float64)
+        purple_rgb = np.clip(np.round(i0 * (10.0 ** (-(0.85 * vh + 0.12 * ve))) * 255.0), 0, 255).astype(np.uint8)
+
+        # Build a 6-tile multi-tile cohort (> 512*512 total px = 393,216 px -> min_rbc_px_req = 1500 px)
+        tho_clean = np.full((256, 256, 3), 180, dtype=np.uint8)
+        tho_clean[15:241, 33:223, :] = 132
+        yy, xx = np.ogrid[:256, :256]
+
+        # Case A: Tiny stray Q-band spot (r=6 -> ~113 px out of 393,216 px = 0.028% << 1500 px) -> insufficient sample, NO false veto!
+        tiny_blob = ((yy - 128) ** 2 + (xx - 128) ** 2) <= 6 * 6
+        tho_tiny = tho_clean.copy()
+        tho_tiny[tiny_blob] = np.array([135, 96, 92], dtype=np.uint8)
+        he_tiny_purple = base_he.copy()
+        he_tiny_purple[tiny_blob] = purple_rgb
+        rep_tiny = evaluate_downstream_parity(
+            [he_tiny_purple] + [base_he] * 5,
+            [base_he] * 6,
+            profile="10X",
+            mode="paired",
+            pred_tho_images=[tho_tiny] + [tho_clean] * 5,
+        )
+        self.assertTrue(rep_tiny["rbc_eosin_parity"]["has_rbc_regions"])
+        self.assertFalse(rep_tiny["rbc_eosin_parity"]["rbc_sample_sufficient"])
+        self.assertEqual(rep_tiny["rbc_eosin_parity"]["min_rbc_px_required"], 1500)
+        self.assertNotIn("false_purple_rbc_frac", {c["metric"] for c in rep_tiny["failed_checks"]})
+
+        # Case B: Genuine extravasated purple-stained RBC cluster (r=24 -> ~1809 px >= 1500 px) -> FAILS CLOSED!
+        big_blob = ((yy - 128) ** 2 + (xx - 128) ** 2) <= 24 * 24
+        tho_big = tho_clean.copy()
+        tho_big[big_blob] = np.array([135, 96, 92], dtype=np.uint8)
+        he_big_purple = base_he.copy()
+        he_big_purple[big_blob] = purple_rgb
+        rep_big = evaluate_downstream_parity(
+            [he_big_purple] + [base_he] * 5,
+            [base_he] * 6,
+            profile="10X",
+            mode="paired",
+            pred_tho_images=[tho_big] + [tho_clean] * 5,
+        )
+        self.assertTrue(rep_big["rbc_eosin_parity"]["rbc_sample_sufficient"])
+        self.assertEqual(rep_big["verdict"], VERDICT_REFINE)
+        big_fails = {c["metric"] for c in rep_big["failed_checks"]}
+        self.assertIn("false_purple_rbc_frac", big_fails)
+        self.assertIn("rbc_eosin_dominance", big_fails)
+
+        # Case C: Direct evaluate_clinical_gate backward-compat when rbc_sample_sufficient is omitted -> still enforces!
+        g_compat = evaluate_clinical_gate(
+            profile="10X",
+            nuclear_parity=rep_tiny["nuclear_parity"],
+            goblet_glandular_parity=rep_tiny["goblet_glandular_parity"],
+            stain_safety=rep_tiny["stain_safety"],
+            rbc_eosin_parity={
+                "has_rbc_regions": True,
+                "rbc_source": "tho_heme_qband",
+                "false_purple_rbc_frac": 0.40,
+                "rbc_eosin_dominance": 0.50,
+            },
+        )
+        self.assertEqual(g_compat["verdict"], VERDICT_REFINE)
+        self.assertIn("false_purple_rbc_frac", {c["metric"] for c in g_compat["failed_checks"]})
+
+    def test_wave54_cmcc_cross_model_gan_compartment_gate_and_fail_closed_drift(self) -> None:
+        """#735/#736: cross_model_gan passes zero-drift stochastic GANs (PSNR~21 dB) yet rejects chromatic drift."""
+        from tests.test_he_cut_cross_mag_color import _synthesize_gi_biopsy_pair
+
+        cal = _synthesize_gi_biopsy_pair(size_10x=180, seed=7351)
+        ev = _synthesize_gi_biopsy_pair(size_10x=180, seed=7352)
+        rng = np.random.default_rng(7353)
+
+        # Inject realistic zero-mean inter-GAN stochastic pixel texture noise (pixelwise dE00 ~ 5-8 >> 0.50!)
+        # strictly inside tissue (non-glass), keeping compartment chromaticity faithful to optical truth.
+        def _add_gan_texture(img: np.ndarray, sigma: float, seed_off: int) -> np.ndarray:
+            r = np.random.default_rng(7353 + seed_off)
+            luma = 0.299 * img[..., 0] + 0.587 * img[..., 1] + 0.114 * img[..., 2]
+            t_mask = (luma < float(np.percentile(luma, 80.0)))[..., None].astype(np.float32)
+            return np.clip(img + t_mask * r.normal(0.0, sigma, size=img.shape).astype(np.float32), 0.0, 1.0)
+
+        ev_4x_gan = _add_gan_texture(ev["img_4x"], 0.045, 1)
+        ev_sr_gan = _add_gan_texture(ev["img_sr"], 0.055, 2)
+        ev_10x_gan = _add_gan_texture(ev["img_10x"], 0.055, 3)
+
+        # 1. Under legacy optical_phantom mode, stochastic inter-GAN noise fails pixelwise <= 0.50/0.80
+        res_ph = evaluate_cross_mag_color_continuity(
+            calib_4x=cal["img_4x"],
+            calib_10x=cal["img_10x"],
+            calib_sr=cal["img_sr"],
+            eval_4x=ev_4x_gan,
+            eval_10x=ev_10x_gan,
+            eval_sr=ev_sr_gan,
+            zoom_steps=5,
+            eval_mode="optical_phantom",
+            require_sr=True,
+            require_glass=True,
+        )
+        self.assertFalse(res_ph["passed"])
+
+        # 2. Under cross_model_gan mode, calibrated CMCC-v3 PASSES with clean compartment ΔE00 <= 1.0/2.0!
+        res_gan = evaluate_cross_mag_color_continuity(
+            calib_4x=cal["img_4x"],
+            calib_10x=cal["img_10x"],
+            calib_sr=cal["img_sr"],
+            eval_4x=ev_4x_gan,
+            eval_10x=ev_10x_gan,
+            eval_sr=ev_sr_gan,
+            zoom_steps=5,
+            eval_mode="cross_model_gan",
+            require_sr=True,
+            require_glass=True,
+        )
+        self.assertTrue(res_gan["passed"], msg=f"cross_model_gan failed: {res_gan['failed_checks']}")
+        self.assertEqual(res_gan["metrics"]["eval_mode"], "cross_model_gan")
+        self.assertLessEqual(res_gan["metrics"]["cmcc_4x_to_10x_comp_max_de00"], 2.0)
+        self.assertLessEqual(res_gan["metrics"]["cmcc_sr_to_10x_comp_max_de00"], 2.0)
+        self.assertLessEqual(res_gan["metrics"]["cmcc_4x_to_10x_glass_comp_de00"], 1.0)
+
+        # 3. Genuine chromatic drift (Eosin-to-Indigo crush on eval_4x & yellow glass cast on eval_sr) FAILS CLOSED!
+        ev_4x_indigo = ev_4x_gan.copy()
+        ev_4x_indigo[..., 0] = np.clip(ev_4x_indigo[..., 0] * 0.72, 0.0, 1.0)
+        ev_4x_indigo[..., 2] = np.clip(ev_4x_indigo[..., 2] * 1.18, 0.0, 1.0)
+        ev_sr_yellow = ev_sr_gan.copy()
+        ev_sr_yellow[..., 2] = np.clip(ev_sr_yellow[..., 2] * 0.78, 0.0, 1.0)
+        res_drift = evaluate_cross_mag_color_continuity(
+            calib_4x=cal["img_4x"],
+            calib_10x=cal["img_10x"],
+            calib_sr=cal["img_sr"],
+            eval_4x=ev_4x_indigo,
+            eval_10x=ev_10x_gan,
+            eval_sr=ev_sr_yellow,
+            zoom_steps=5,
+            eval_mode="cross_model_gan",
+            require_sr=True,
+            require_glass=True,
+        )
+        self.assertFalse(res_drift["passed"])
+        drift_fails = {c["metric"] for c in res_drift["failed_checks"]}
+        self.assertIn("cmcc_4x_to_10x_comp_max_de00", drift_fails)
+        self.assertIn("cmcc_sr_to_10x_comp_max_de00", drift_fails)
 
 
 if __name__ == "__main__":

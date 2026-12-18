@@ -69,6 +69,48 @@ def _pairwise_unit_l2(a: np.ndarray, b: np.ndarray, *, zero_diag: bool = False) 
     return dist
 
 
+def _pairwise_l2(a: np.ndarray, b: np.ndarray, *, zero_diag: bool = False) -> np.ndarray:
+    aa = np.sum(a * a, axis=1, keepdims=True)
+    bb = np.sum(b * b, axis=1, keepdims=True).T
+    dist = np.sqrt(np.maximum(0.0, aa + bb - 2.0 * (a @ b.T)))
+    if zero_diag or (a is b and dist.shape[0] == dist.shape[1]):
+        np.fill_diagonal(dist, 0.0)
+    return dist
+
+
+def _fit_real_ref_pca_with_orth_residual(
+    zr_unit: np.ndarray,
+    pca_dim: int,
+) -> Tuple[np.ndarray, np.ndarray, int, float]:
+    """Fit zero-leakage orthogonal PCA strictly on centered real unit-sphere features.
+
+    Returns ``(mu_r, basis, n_comp, explained_var_ratio)``. Projecting any unit-sphere
+    vector ``x`` to ``[(x - mu_r) @ basis, ||(x - mu_r)_perp||_2]`` eliminates high-dim
+    isotropic noise-shell concentration (e.g., 1024-D Phikon-v2) while remaining strictly
+    sensitive to orthogonal out-of-manifold hallucinations.
+    """
+    n_r, d = int(zr_unit.shape[0]), int(zr_unit.shape[1])
+    mu_r = np.mean(zr_unit, axis=0, keepdims=True)
+    rc = zr_unit - mu_r
+    _, svals, vt = np.linalg.svd(rc, full_matrices=False)
+    n_comp = min(int(pca_dim), max(1, n_r - 1), d, int(vt.shape[0]))
+    basis = vt[:n_comp].T
+    tot_var = float(np.sum(svals * svals))
+    exp_var = float(np.sum(svals[:n_comp] * svals[:n_comp]) / tot_var) if tot_var > 1e-12 else 1.0
+    return mu_r, basis, n_comp, exp_var
+
+
+def _project_pca_with_orth_residual(
+    x_unit: np.ndarray,
+    mu_r: np.ndarray,
+    basis: np.ndarray,
+) -> np.ndarray:
+    xc = x_unit - mu_r
+    u = xc @ basis
+    perp_sq = np.maximum(0.0, np.sum(xc * xc, axis=1, keepdims=True) - np.sum(u * u, axis=1, keepdims=True))
+    return np.hstack([u, np.sqrt(perp_sq)])
+
+
 def _cross_patient_knn_radii(dist_mat: np.ndarray, patient_ids: np.ndarray, k_nn: int) -> np.ndarray:
     """Compute k-th nearest neighbor distance strictly from OTHER patients (p' != p)."""
     n = int(dist_mat.shape[0])
@@ -97,6 +139,9 @@ def compute_cross_patient_prdc_auth(
     gen_patients: Optional[Sequence[str]] = None,
     *,
     k: int = 5,
+    pca_dim: int = 32,
+    pca_min_dim: int = 128,
+    adaptive_k: bool = True,
     train_feats: Optional[np.ndarray] = None,
     train_patients: Optional[Sequence[str]] = None,
     real_strata: Optional[Sequence[str]] = None,
@@ -104,12 +149,22 @@ def compute_cross_patient_prdc_auth(
 ) -> Dict[str, Any]:
     """Patient-balanced Cross-Patient LOO-kNN PRDC + optional Authenticity & Stratum Coverage.
 
+    For high-dimensional foundation embeddings (``D >= pca_min_dim``, e.g., Phikon-v2 1024-D),
+    applies zero-leakage Real-Reference Orthogonal PCA (fit strictly on centered L2-unit
+    ``real_feats``) augmented with the orthogonal residual norm ``||(x - mu)_perp||_2`` plus
+    sample-aware adaptive ``k = max(k, min(15, N_loo // 20))`` to cure high-dimensional k-NN
+    distance concentration while failing closed on both in-subspace mode collapse and
+    orthogonal out-of-manifold hallucinations.
+
     Args:
         real_feats: ``(N_r, D)`` real H&E feature matrix (e.g., Phikon-v2 or Midnight-12k).
         gen_feats: ``(N_g, D)`` virtual H&E feature matrix.
         real_patients: Anonymous patient IDs aligned with ``real_feats`` (defaults to unique IDs).
         gen_patients: Anonymous patient IDs aligned with ``gen_feats`` (defaults to unique IDs).
-        k: Neighborhood order for k-NN manifold spheres (clamped safely to cross-patient count).
+        k: Base neighborhood order for k-NN manifold spheres (clamped safely to cross-patient count).
+        pca_dim: Target real-reference PCA subspace dimension when ``D >= pca_min_dim`` (0 disables).
+        pca_min_dim: Minimum input feature dimension to trigger Real-Reference PCA + adaptive k.
+        adaptive_k: When True and ``D >= pca_min_dim``, scales ``k_eff = max(k, min(15, N_loo // 20))``.
         train_feats: Optional ``(N_t, D)`` train Real H&E features for ``auth_pct`` check.
         train_patients: Optional anonymous patient IDs aligned with ``train_feats``.
         real_strata: Optional anatomical stratum labels (e.g., 7 GI strata) aligned with
@@ -120,13 +175,14 @@ def compute_cross_patient_prdc_auth(
         Dict with ``cp_precision``, ``cp_recall``, ``cp_density``, ``cp_coverage``,
         ``cp_f1_pr``, optional ``auth_pct``, and optional ``per_stratum_coverage``.
     """
-    zr = _l2_normalize_rows(real_feats)
-    zg = _l2_normalize_rows(gen_feats)
-    n_r, n_g = int(zr.shape[0]), int(zg.shape[0])
+    zr_unit = _l2_normalize_rows(real_feats)
+    zg_unit = _l2_normalize_rows(gen_feats)
+    n_r, d_in = int(zr_unit.shape[0]), int(zr_unit.shape[1])
+    n_g = int(zg_unit.shape[0])
     if n_r < 2 or n_g < 2:
         raise ValueError(f"CP-PRDC requires >= 2 real and >= 2 generated samples, got ({n_r}, {n_g})")
-    if zr.shape[1] != zg.shape[1]:
-        raise ValueError(f"Feature dimension mismatch: real={zr.shape[1]} vs gen={zg.shape[1]}")
+    if d_in != int(zg_unit.shape[1]):
+        raise ValueError(f"Feature dimension mismatch: real={d_in} vs gen={zg_unit.shape[1]}")
 
     pr = np.asarray(
         [str(p) for p in real_patients] if real_patients is not None else [f"r_{i}" for i in range(n_r)]
@@ -140,12 +196,37 @@ def compute_cross_patient_prdc_auth(
     wr = _patient_equalized_weights(pr)
     wg = _patient_equalized_weights(pg)
 
-    d_rr = _pairwise_unit_l2(zr, zr)
-    d_gg = _pairwise_unit_l2(zg, zg)
-    d_gr = _pairwise_unit_l2(zg, zr)  # (N_g, N_r)
+    pca_applied = bool(d_in >= int(pca_min_dim) and int(pca_dim) > 0 and n_r >= 3)
+    mu_r: Optional[np.ndarray] = None
+    basis: Optional[np.ndarray] = None
+    n_comp = d_in
+    exp_var = 1.0
+    if pca_applied:
+        mu_r, basis, n_comp, exp_var = _fit_real_ref_pca_with_orth_residual(zr_unit, int(pca_dim))
+        zr = _project_pca_with_orth_residual(zr_unit, mu_r, basis)
+        zg = _project_pca_with_orth_residual(zg_unit, mu_r, basis)
+        d_rr = _pairwise_l2(zr, zr, zero_diag=True)
+        d_gg = _pairwise_l2(zg, zg, zero_diag=True)
+        d_gr = _pairwise_l2(zg, zr)  # (N_g, N_r)
+    else:
+        zr = zr_unit
+        zg = zg_unit
+        d_rr = _pairwise_unit_l2(zr, zr)
+        d_gg = _pairwise_unit_l2(zg, zg)
+        d_gr = _pairwise_unit_l2(zg, zr)  # (N_g, N_r)
 
-    rad_r = _cross_patient_knn_radii(d_rr, pr, k)
-    rad_g = _cross_patient_knn_radii(d_gg, pg, k)
+    _, cnt_r = np.unique(pr, return_counts=True)
+    _, cnt_g = np.unique(pg, return_counts=True)
+    min_loo_r = int(n_r - int(cnt_r.max())) if cnt_r.size > 1 else max(1, n_r - 1)
+    min_loo_g = int(n_g - int(cnt_g.max())) if cnt_g.size > 1 else max(1, n_g - 1)
+    min_loo = min(min_loo_r, min_loo_g)
+    if bool(adaptive_k) and d_in >= int(pca_min_dim):
+        k_eff = max(int(k), min(15, max(1, min_loo // 20)))
+    else:
+        k_eff = int(k)
+
+    rad_r = _cross_patient_knn_radii(d_rr, pr, k_eff)
+    rad_g = _cross_patient_knn_radii(d_gg, pg, k_eff)
 
     inside_r = d_gr <= rad_r[None, :]  # (N_g, N_r): gen sample j inside real ball i
     inside_g = d_gr.T <= rad_g[None, :]  # (N_r, N_g): real sample i inside gen ball j
@@ -185,22 +266,33 @@ def compute_cross_patient_prdc_auth(
         "n_gen": n_g,
         "n_real_patients": int(len(np.unique(pr))),
         "n_gen_patients": int(len(np.unique(pg))),
-        "k_nn": int(k),
+        "k_nn": int(k_eff),
+        "k_nn_requested": int(k),
+        "pca_applied": bool(pca_applied),
+        "pca_dim_used": int(n_comp),
+        "pca_explained_variance_ratio": round(exp_var, 4),
+        "pca_orth_residual_channel": bool(pca_applied),
         "mode_diagnosis": mode_diagnosis,
     }
 
     if train_feats is not None and len(train_feats) >= 2:
-        zt = _l2_normalize_rows(train_feats)
-        if zt.shape[1] != zg.shape[1]:
-            raise ValueError(f"train_feats dim {zt.shape[1]} != gen_feats dim {zg.shape[1]}")
+        zt_unit = _l2_normalize_rows(train_feats)
+        if zt_unit.shape[1] != d_in:
+            raise ValueError(f"train_feats dim {zt_unit.shape[1]} != gen_feats dim {d_in}")
         pt = np.asarray(
             [str(p) for p in train_patients]
             if train_patients is not None
-            else [f"t_{i}" for i in range(len(zt))]
+            else [f"t_{i}" for i in range(len(zt_unit))]
         )
-        d_tt = _pairwise_unit_l2(zt, zt)
+        if pca_applied and mu_r is not None and basis is not None:
+            zt = _project_pca_with_orth_residual(zt_unit, mu_r, basis)
+            d_tt = _pairwise_l2(zt, zt, zero_diag=True)
+            d_gt = _pairwise_l2(zg, zt)
+        else:
+            zt = zt_unit
+            d_tt = _pairwise_unit_l2(zt, zt)
+            d_gt = _pairwise_unit_l2(zg, zt)
         rad_t1 = _cross_patient_knn_radii(d_tt, pt, 1)
-        d_gt = _pairwise_unit_l2(zg, zt)
         nn_idx = np.argmin(d_gt, axis=1)
         nn_dist = d_gt[np.arange(n_g), nn_idx]
         auth_pct = float(np.sum(wg * (nn_dist > rad_t1[nn_idx])))

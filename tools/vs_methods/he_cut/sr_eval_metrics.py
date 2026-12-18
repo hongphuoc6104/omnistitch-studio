@@ -236,6 +236,20 @@ def compute_cross_frc(
     }
 
 
+def cohort_frc_hf_power_excess(frc_hf_halluc_values: Sequence[float]) -> float:
+    """Jensen-unbiased cohort-level 1.0-offset SR HF power excess (NX9/Wave-5.4).
+
+    Applying the convex ReLU ``max(0, x - 1.0)`` *before* cohort averaging introduces
+    strict upward Jensen bias (``E[max(0, X - 1)] >= max(0, E[X] - 1)``) whenever
+    sparse glass-edge crops spike ``hf_halluc`` while the cohort mean stays <= 1.0.
+    Computes ``max(0.0, mean(finite_values) - 1.0)`` directly on the cohort mean.
+    """
+    clean = [float(v) for v in frc_hf_halluc_values if v is not None and math.isfinite(float(v))]
+    if not clean:
+        return 0.0
+    return float(max(0.0, float(np.mean(clean)) - 1.0))
+
+
 def compute_morphometry_parity(
     img_pred: np.ndarray,
     img_ref: np.ndarray,

@@ -60,11 +60,13 @@ from .cross_mag_color import (
     I0_CLINICAL_PORCELAIN_SRGB,
     apply_cmcc_harmonization_streaming,
     blend_continuous_zoom_streaming,
+    ciede2000_lab,
     ciede2000_srgb,
     estimate_kohler_flatfield_grid,
     export_cmcc_webgl2_profile_json,
     fit_cmcc_w_delta,
     pack_w_delta_for_webgl2_mat3_uniforms,
+    srgb_to_cielab_d65,
     unpack_webgl2_mat3_uniforms_to_w_delta,
     warp_4x_to_10x_phase_locked,
 )
@@ -96,7 +98,16 @@ DEFAULT_REQUIRED_TRACKS: Tuple[str, ...] = ("10X", "4X", "SR_25X", "LIVE_VIEW_ST
 # =============================================================================
 @dataclass(frozen=True)
 class CrossMagGateConfig:
-    """Clinical JND thresholds for CMCC-v3 cross-magnification continuity."""
+    """Clinical JND thresholds for CMCC-v3 cross-magnification continuity.
+
+    Supports two physical evaluation regimes:
+      - ``optical_phantom`` (default): strict pixelwise ΔE00 ceilings for zero-noise
+        synthetic/optical ground-truth phantoms (<= 0.80 / 0.50 / 1.25).
+      - ``cross_model_gan`` (#735/#736): symmetric histological compartment-mean CIELAB
+        ΔE00 across Glass (<= 1.00) and Tissue/Stroma/Nuclei (<= 2.00) + strict pixelwise
+        improvement over unharmonized inputs + smooth compartment zoom steps (<= 0.80),
+        separating macro chromatic tone drift from irreducible inter-GAN pixel texture variance.
+    """
 
     max_4x_to_10x_mean_de00: float = 0.80
     max_4x_to_10x_glass_de00: float = 0.50
@@ -104,6 +115,11 @@ class CrossMagGateConfig:
     max_sr_to_10x_p95_de00: float = 1.25
     max_zoom_step_mean_de00: float = 0.80
     max_webgl2_pack_err: float = 1e-5
+    gan_max_4x_to_10x_comp_de00: float = 2.00
+    gan_max_4x_to_10x_glass_de00: float = 1.00
+    gan_max_sr_to_10x_comp_de00: float = 2.00
+    gan_max_sr_to_10x_glass_de00: float = 1.00
+    gan_max_zoom_step_comp_de00: float = 0.80
 
 
 @dataclass(frozen=True)
@@ -916,8 +932,7 @@ def evaluate_track_tournament_kid(
             res["df"] = int(kid_ci["df"])
         if pids_r is not None:
             oracle_res = compute_disjoint_patient_oracle_kid(fr, pids_r, seed=int(seed))
-            if oracle_res.get("applicable"):
-                res["disjoint_patient_oracle"] = oracle_res
+            res["disjoint_patient_oracle"] = oracle_res
 
         if f_base_src is not None:
             fb_raw = _load_feature_array(f_base_src)
@@ -978,7 +993,11 @@ def evaluate_track_tournament_kid(
         out["phikon_v2"] = primary_res
         out["external_metrics_patch"]["kid_phikon_v2"] = primary_res["kid"]
         oracle_p = primary_res.get("disjoint_patient_oracle")
-        if isinstance(oracle_p, Mapping) and oracle_p.get("oracle_kid_median") is not None:
+        if (
+            isinstance(oracle_p, Mapping)
+            and bool(oracle_p.get("applicable"))
+            and oracle_p.get("oracle_kid_median") is not None
+        ):
             out["external_metrics_patch"]["kid_oracle_disjoint_median"] = float(oracle_p["oracle_kid_median"])
 
     if extra_backbones:
@@ -1017,6 +1036,7 @@ def evaluate_track_sr_metrics(
 ) -> Dict[str, Any]:
     """Streaming 1:1 Cross-FRC, Beer-Lambert morphometry, 4X re-projection & SQUIRREL RSE/RSP."""
     from .sr_eval_metrics import (
+        cohort_frc_hf_power_excess,
         compute_cross_frc,
         compute_morphometry_parity,
         compute_optical_reproj_and_lapvar,
@@ -1092,6 +1112,14 @@ def evaluate_track_sr_metrics(
             if med is not None and k in ("frc_sr_band_auc", "frc_hf_halluc_excess", "squirrel_rsp_4x"):
                 summary[f"{k}_median"] = round(med, 5)
 
+    # Wave-5.4 (#730.2c): Jensen-unbiased cohort-level 1.0-offset HF power excess:
+    # Apply max(0, mean_hf_halluc - 1.0) on the cohort mean rather than averaging per-image
+    # ReLU values (which inflates clean cohorts via sparse glass-edge crops).
+    if "frc_hf_power_excess" in summary:
+        summary["frc_hf_power_excess_per_image_mean"] = summary["frc_hf_power_excess"]
+    if buckets["frc_hf_halluc_excess"]:
+        summary["frc_hf_power_excess"] = round(cohort_frc_hf_power_excess(buckets["frc_hf_halluc_excess"]), 5)
+
     ext_patch: Dict[str, float] = {}
     if "frc_sr_band_auc" in summary:
         ext_patch["frc_sr_band_auc"] = float(summary["frc_sr_band_auc"])
@@ -1117,6 +1145,50 @@ def evaluate_track_sr_metrics(
 # =============================================================================
 # 5. Pillar D: Cross-Magnification Color & Continuous Zoom Continuity (CMCC-v3)
 # =============================================================================
+def _compartment_mean_lab_de00(
+    pred_srgb: np.ndarray,
+    ref_srgb: np.ndarray,
+    disp_ref: np.ndarray,
+) -> Dict[str, Optional[float]]:
+    """Compute Sharma-2005 ΔE00 between compartment-mean CIELAB vectors (#735/#736).
+
+    Tissue/Stroma/Nuclei masks are partitioned symmetrically on ``0.5 * (L*_pred + L*_ref)``
+    to eliminate Galton regression-to-the-mean bias under zero-drift stochastic GAN texture
+    noise, while Glass uses ``ref_srgb`` near ``disp_ref`` so any pred glass color cast fails closed.
+    """
+    lab_p = srgb_to_cielab_d65(pred_srgb)
+    lab_r = srgb_to_cielab_d65(ref_srgb)
+    l_avg = 0.5 * (lab_p[..., 0] + lab_r[..., 0])
+    glass_m = np.max(np.abs(ref_srgb - disp_ref[None, None, :]), axis=-1) < 0.06
+    tissue_m = (~glass_m) & (l_avg < 92.0)
+    stroma_m = tissue_m & (l_avg >= 52.0)
+    nuclei_m = tissue_m & (l_avg < 52.0)
+
+    def _mean_de(mask: Optional[np.ndarray], min_px: int) -> Optional[float]:
+        if mask is None:
+            mp = np.mean(lab_p.reshape(-1, 3), axis=0)
+            mr = np.mean(lab_r.reshape(-1, 3), axis=0)
+            return float(ciede2000_lab(mp, mr))
+        if int(mask.sum()) < min_px:
+            return None
+        mp = np.mean(lab_p[mask], axis=0)
+        mr = np.mean(lab_r[mask], axis=0)
+        return float(ciede2000_lab(mp, mr))
+
+    out: Dict[str, Optional[float]] = {
+        "global": _mean_de(None, 1),
+        "glass": _mean_de(glass_m, 16),
+        "tissue": _mean_de(tissue_m, 32),
+        "stroma": _mean_de(stroma_m, 32),
+        "nuclei": _mean_de(nuclei_m, 32),
+    }
+    tissue_vals = [v for k in ("global", "tissue", "stroma", "nuclei") if (v := out[k]) is not None]
+    out["max_tissue_comp"] = float(max(tissue_vals)) if tissue_vals else out["global"]
+    all_vals = [v for k in ("global", "glass", "tissue", "stroma", "nuclei") if (v := out[k]) is not None]
+    out["max_all_comp"] = float(max(all_vals)) if all_vals else out["global"]
+    return out
+
+
 def evaluate_cross_mag_color_continuity(
     *,
     calib_4x: Union[np.ndarray, str, Path],
@@ -1136,9 +1208,15 @@ def evaluate_cross_mag_color_continuity(
     gate_cfg: Optional[CrossMagGateConfig] = None,
     require_sr: bool = False,
     require_glass: bool = False,
+    eval_mode: str = "optical_phantom",
 ) -> Dict[str, Any]:
     """Evaluate CMCC-v3 CIEDE2000 continuity across 4X <-> 2.5x SR <-> 10X and WebGL2 export."""
     cfg = gate_cfg if gate_cfg is not None else CrossMagGateConfig()
+    mode_norm = str(eval_mode or "optical_phantom").strip().lower()
+    if mode_norm not in ("optical_phantom", "cross_model_gan"):
+        raise ValueError(
+            f"CMCC eval_mode must be 'optical_phantom' or 'cross_model_gan', got {eval_mode!r}"
+        )
 
     def _as_f01(src: Union[np.ndarray, str, Path]) -> np.ndarray:
         raw = _load_rgb_image_u8(src)
@@ -1276,11 +1354,24 @@ def evaluate_cross_mag_color_continuity(
     glass_de_4x: Optional[float] = (
         float(np.mean(de_4x_map[glass_sel])) if int(glass_sel.sum()) >= 16 else None
     )
+    comp_4x = _compartment_mean_lab_de00(harm_4x[sl], clin_10x_pb[sl], disp_ref)
+    unharm_4x_porcelain = apply_cmcc_harmonization_streaming(
+        e4_up,
+        None,
+        flat_grid=flat_4x,
+        mag="4X",
+        w_harm=0.0,
+        i0_display_srgb=I0_CLINICAL_PORCELAIN_SRGB,
+        row_step=512,
+    )
+    unharm_4x_de00 = float(np.mean(ciede2000_srgb(unharm_4x_porcelain[sl], clin_10x_pb[sl])))
 
     # 3. Optional 2.5x SR -> 10X full-band CIEDE2000
     mean_de_sr: Optional[float] = None
     p95_de_sr: Optional[float] = None
     raw_sr_de00: Optional[float] = None
+    unharm_sr_de00: Optional[float] = None
+    comp_sr: Optional[Dict[str, Optional[float]]] = None
     flat_sr: Optional[np.ndarray] = None
     if esr is not None and W_sr is not None:
         esr_f = esr.astype(np.float32) / 255.0 if esr.dtype == np.uint8 else np.asarray(esr, dtype=np.float32)
@@ -1306,15 +1397,27 @@ def evaluate_cross_mag_color_continuity(
             i0_display_srgb=I0_CLINICAL_PORCELAIN_SRGB,
             row_step=512,
         )
+        unharm_sr_porcelain = apply_cmcc_harmonization_streaming(
+            esr_f,
+            None,
+            flat_grid=flat_sr,
+            mag="SR_25X",
+            w_harm=0.0,
+            i0_display_srgb=I0_CLINICAL_PORCELAIN_SRGB,
+            row_step=512,
+        )
+        unharm_sr_de00 = float(np.mean(ciede2000_srgb(unharm_sr_porcelain[sl], clin_10x_fb[sl])))
         de_sr_map = ciede2000_srgb(harm_sr[sl], clin_10x_fb[sl])
         mean_de_sr = float(np.mean(de_sr_map))
         p95_de_sr = float(np.percentile(de_sr_map, 95.0))
+        comp_sr = _compartment_mean_lab_de00(harm_sr[sl], clin_10x_fb[sl], disp_ref)
 
     # 4. Continuous ln(z) zoom cross-fade sweep (uniform in ln(z) over [1.0, 2.5])
     n_z = max(3, int(zoom_steps))
     z_grid = np.geomspace(1.0, 2.5, n_z, dtype=np.float64)
     prev_frame: Optional[np.ndarray] = None
     step_means: List[float] = []
+    step_comp_maxes: List[float] = []
     for z_val in z_grid:
         frame_z = blend_continuous_zoom_streaming(
             e4,
@@ -1332,9 +1435,13 @@ def evaluate_cross_mag_color_continuity(
         if prev_frame is not None:
             step_de = float(np.mean(ciede2000_srgb(frame_z[sl], prev_frame[sl])))
             step_means.append(step_de)
+            step_c = _compartment_mean_lab_de00(frame_z[sl], prev_frame[sl], disp_ref)
+            if step_c["max_all_comp"] is not None:
+                step_comp_maxes.append(float(step_c["max_all_comp"]))
         prev_frame = frame_z
     max_zoom_step = float(max(step_means)) if step_means else 0.0
     mean_zoom_step = float(np.mean(step_means)) if step_means else 0.0
+    max_zoom_step_comp = float(max(step_comp_maxes)) if step_comp_maxes else 0.0
 
     # 5. Export & round-trip verify WebGL2 6 x mat3 uniform profile
     webgl2_prof = export_cmcc_webgl2_profile_json(
@@ -1359,94 +1466,221 @@ def evaluate_cross_mag_color_continuity(
         if not ok:
             recs.append(rec)
 
-    _add_le(
-        "cmcc_4x_to_10x_mean_de00",
-        mean_de_4x,
-        cfg.max_4x_to_10x_mean_de00,
-        "Recalibrate CMCC-v3 4X->10X 18-D Duysens-Jensen matrix (check Köhler flat-field & 4X Eosin balance).",
-    )
-    if glass_de_4x is not None:
+    if mode_norm == "cross_model_gan":
+        # Cross-model GAN regime (#735/#736): evaluate histological compartment-mean CIELAB
+        # continuity + strict pixelwise improvement over unharmonized baseline + smooth zoom steps.
+        c4_max = float(comp_4x["max_tissue_comp"]) if comp_4x["max_tissue_comp"] is not None else mean_de_4x
         _add_le(
-            "cmcc_4x_to_10x_glass_de00",
-            glass_de_4x,
-            cfg.max_4x_to_10x_glass_de00,
-            "Verify zero-intercept glass invariance and 2D Köhler vignetting estimation on 4X frames.",
+            "cmcc_4x_to_10x_comp_max_de00",
+            c4_max,
+            cfg.gan_max_4x_to_10x_comp_de00,
+            "Recalibrate CMCC-v3 4X->10X matrix so Glass/Tissue/Stroma/Nuclei compartment mean LAB ΔE00 <= 2.0.",
         )
-    elif require_glass:
-        checks.append(
-            {
-                "metric": "cmcc_4x_to_10x_glass_de00",
-                "value": None,
-                "target": f"<= {cfg.max_4x_to_10x_glass_de00} (required)",
-                "passed": False,
-            }
-        )
-        recs.append(
-            "Supply open-glass region in CMCC-v3 eval_10x frame (or fix glass color cast) to verify cmcc_4x_to_10x_glass_de00."
-        )
-    if mean_de_sr is not None and p95_de_sr is not None:
-        _add_le(
-            "cmcc_sr_to_10x_mean_de00",
-            mean_de_sr,
-            cfg.max_sr_to_10x_mean_de00,
-            "Tighten 2.5x SR->10X stain fidelity (Stage-2 GICytologyStrayLightLoss + CMCC-v3 SR profile).",
-        )
-        _add_le(
-            "cmcc_sr_to_10x_p95_de00",
-            p95_de_sr,
-            cfg.max_sr_to_10x_p95_de00,
-            "Eliminate localized SR chromatic outliers (check dense nuclei & goblet margins).",
-        )
-    elif require_sr:
-        checks.append(
-            {
-                "metric": "cmcc_sr_to_10x_mean_de00",
-                "value": None,
-                "target": f"<= {cfg.max_sr_to_10x_mean_de00} (required)",
-                "passed": False,
-            }
+        base_4x_pix = max(raw_4x_de00, unharm_4x_de00)
+        ok_4x_imp = bool(
+            math.isfinite(mean_de_4x)
+            and math.isfinite(base_4x_pix)
+            and (mean_de_4x < base_4x_pix if base_4x_pix > cfg.max_4x_to_10x_mean_de00 else mean_de_4x <= cfg.max_4x_to_10x_mean_de00)
         )
         checks.append(
             {
-                "metric": "cmcc_sr_to_10x_p95_de00",
-                "value": None,
-                "target": f"<= {cfg.max_sr_to_10x_p95_de00} (required)",
-                "passed": False,
+                "metric": "cmcc_4x_to_10x_pixel_improvement",
+                "value": round(mean_de_4x, 5),
+                "target": f"< {round(base_4x_pix, 5)}",
+                "passed": ok_4x_imp,
             }
         )
-        recs.append(
-            "Supply calib_sr (and eval_sr) in cross_mag_continuity when SR_25X is a required clinical track."
+        if not ok_4x_imp:
+            recs.append(
+                "CMCC-v3 4X->10X harmonization must strictly improve pixelwise ΔE00 over unharmonized baseline."
+            )
+
+        c4_glass = comp_4x.get("glass")
+        if c4_glass is not None:
+            _add_le(
+                "cmcc_4x_to_10x_glass_comp_de00",
+                float(c4_glass),
+                cfg.gan_max_4x_to_10x_glass_de00,
+                "Verify zero-intercept glass invariance and 2D Köhler flat-field estimation on 4X frames.",
+            )
+        elif require_glass:
+            checks.append(
+                {
+                    "metric": "cmcc_4x_to_10x_glass_comp_de00",
+                    "value": None,
+                    "target": f"<= {cfg.gan_max_4x_to_10x_glass_de00} (required)",
+                    "passed": False,
+                }
+            )
+            recs.append(
+                "Supply open-glass region in CMCC-v3 eval_10x frame (or fix glass color cast) to verify glass continuity."
+            )
+
+        if mean_de_sr is not None and raw_sr_de00 is not None and comp_sr is not None:
+            csr_max = float(comp_sr["max_tissue_comp"]) if comp_sr["max_tissue_comp"] is not None else mean_de_sr
+            _add_le(
+                "cmcc_sr_to_10x_comp_max_de00",
+                csr_max,
+                cfg.gan_max_sr_to_10x_comp_de00,
+                "Tighten 2.5x SR->10X stain fidelity (Macenko H/E anchor + CMCC-v3 SR profile) so compartment ΔE00 <= 2.0.",
+            )
+            base_sr_pix = max(raw_sr_de00, float(unharm_sr_de00) if unharm_sr_de00 is not None else raw_sr_de00)
+            ok_sr_imp = bool(
+                math.isfinite(mean_de_sr)
+                and math.isfinite(base_sr_pix)
+                and (mean_de_sr < base_sr_pix if base_sr_pix > cfg.max_sr_to_10x_mean_de00 else mean_de_sr <= cfg.max_sr_to_10x_mean_de00)
+            )
+            checks.append(
+                {
+                    "metric": "cmcc_sr_to_10x_pixel_improvement",
+                    "value": round(mean_de_sr, 5),
+                    "target": f"< {round(base_sr_pix, 5)}",
+                    "passed": ok_sr_imp,
+                }
+            )
+            if not ok_sr_imp:
+                recs.append(
+                    "CMCC-v3 SR->10X harmonization must strictly improve pixelwise ΔE00 over unharmonized baseline."
+                )
+            if comp_sr.get("glass") is not None:
+                _add_le(
+                    "cmcc_sr_to_10x_glass_comp_de00",
+                    float(comp_sr["glass"]),
+                    cfg.gan_max_sr_to_10x_glass_de00,
+                    "Eliminate SR glass color cast relative to 10X clinical porcelain white (<= 1.0 ΔE00).",
+                )
+        elif require_sr:
+            checks.append(
+                {
+                    "metric": "cmcc_sr_to_10x_comp_max_de00",
+                    "value": None,
+                    "target": f"<= {cfg.gan_max_sr_to_10x_comp_de00} (required)",
+                    "passed": False,
+                }
+            )
+            recs.append(
+                "Supply calib_sr (and eval_sr) in cross_mag_continuity when SR_25X is a required clinical track."
+            )
+
+        _add_le(
+            "cmcc_zoom_max_step_comp_de00",
+            max_zoom_step_comp,
+            cfg.gan_max_zoom_step_comp_de00,
+            "Smooth continuous ln(z) OD-Laplacian zoom ramp or re-align 4X/SR/10X exposure anchors.",
         )
-    _add_le(
-        "cmcc_zoom_max_step_de00",
-        max_zoom_step,
-        cfg.max_zoom_step_mean_de00,
-        "Smooth continuous ln(z) OD-Laplacian zoom ramp or re-align 4X/SR/10X exposure anchors.",
-    )
-    _add_le(
-        "cmcc_webgl2_mat3_pack_err",
-        pack_err,
-        cfg.max_webgl2_pack_err,
-        "Verify float32 row-major WebGL2 6xmat3 packing (transpose=true contract).",
-    )
+        _add_le(
+            "cmcc_webgl2_mat3_pack_err",
+            pack_err,
+            cfg.max_webgl2_pack_err,
+            "Verify float32 row-major WebGL2 6xmat3 packing (transpose=true contract).",
+        )
+    else:
+        _add_le(
+            "cmcc_4x_to_10x_mean_de00",
+            mean_de_4x,
+            cfg.max_4x_to_10x_mean_de00,
+            "Recalibrate CMCC-v3 4X->10X 18-D Duysens-Jensen matrix (check Köhler flat-field & 4X Eosin balance).",
+        )
+        if glass_de_4x is not None:
+            _add_le(
+                "cmcc_4x_to_10x_glass_de00",
+                glass_de_4x,
+                cfg.max_4x_to_10x_glass_de00,
+                "Verify zero-intercept glass invariance and 2D Köhler vignetting estimation on 4X frames.",
+            )
+        elif require_glass:
+            checks.append(
+                {
+                    "metric": "cmcc_4x_to_10x_glass_de00",
+                    "value": None,
+                    "target": f"<= {cfg.max_4x_to_10x_glass_de00} (required)",
+                    "passed": False,
+                }
+            )
+            recs.append(
+                "Supply open-glass region in CMCC-v3 eval_10x frame (or fix glass color cast) to verify cmcc_4x_to_10x_glass_de00."
+            )
+        if mean_de_sr is not None and p95_de_sr is not None:
+            _add_le(
+                "cmcc_sr_to_10x_mean_de00",
+                mean_de_sr,
+                cfg.max_sr_to_10x_mean_de00,
+                "Tighten 2.5x SR->10X stain fidelity (Stage-2 GICytologyStrayLightLoss + CMCC-v3 SR profile).",
+            )
+            _add_le(
+                "cmcc_sr_to_10x_p95_de00",
+                p95_de_sr,
+                cfg.max_sr_to_10x_p95_de00,
+                "Eliminate localized SR chromatic outliers (check dense nuclei & goblet margins).",
+            )
+        elif require_sr:
+            checks.append(
+                {
+                    "metric": "cmcc_sr_to_10x_mean_de00",
+                    "value": None,
+                    "target": f"<= {cfg.max_sr_to_10x_mean_de00} (required)",
+                    "passed": False,
+                }
+            )
+            checks.append(
+                {
+                    "metric": "cmcc_sr_to_10x_p95_de00",
+                    "value": None,
+                    "target": f"<= {cfg.max_sr_to_10x_p95_de00} (required)",
+                    "passed": False,
+                }
+            )
+            recs.append(
+                "Supply calib_sr (and eval_sr) in cross_mag_continuity when SR_25X is a required clinical track."
+            )
+        _add_le(
+            "cmcc_zoom_max_step_de00",
+            max_zoom_step,
+            cfg.max_zoom_step_mean_de00,
+            "Smooth continuous ln(z) OD-Laplacian zoom ramp or re-align 4X/SR/10X exposure anchors.",
+        )
+        _add_le(
+            "cmcc_webgl2_mat3_pack_err",
+            pack_err,
+            cfg.max_webgl2_pack_err,
+            "Verify float32 row-major WebGL2 6xmat3 packing (transpose=true contract).",
+        )
 
     failed = [c for c in checks if not c["passed"]]
     passed = len(failed) == 0
     metrics: Dict[str, Any] = {
+        "eval_mode": mode_norm,
         "zero_shot_eval": bool(zero_shot),
         "raw_4x_to_10x_mean_de00": round(raw_4x_de00, 5),
+        "unharm_4x_to_10x_mean_de00": round(unharm_4x_de00, 5),
         "cmcc_4x_to_10x_mean_de00": round(mean_de_4x, 5),
         "cmcc_4x_to_10x_p95_de00": round(p95_de_4x, 5),
         "cmcc_4x_to_10x_glass_de00": round(glass_de_4x, 5) if glass_de_4x is not None else None,
+        "cmcc_4x_to_10x_comp_max_de00": round(float(comp_4x["max_tissue_comp"]), 5) if comp_4x["max_tissue_comp"] is not None else None,
+        "cmcc_4x_to_10x_glass_comp_de00": round(float(comp_4x["glass"]), 5) if comp_4x["glass"] is not None else None,
+        "compartment_4x_to_10x": {k: (round(float(v), 5) if v is not None else None) for k, v in comp_4x.items()},
         "cmcc_zoom_max_step_de00": round(max_zoom_step, 5),
         "cmcc_zoom_mean_step_de00": round(mean_zoom_step, 5),
+        "cmcc_zoom_max_step_comp_de00": round(max_zoom_step_comp, 5),
         "cmcc_zoom_steps": int(n_z),
         "cmcc_webgl2_mat3_pack_err": round(pack_err, 8),
     }
     if raw_sr_de00 is not None and mean_de_sr is not None and p95_de_sr is not None:
         metrics["raw_sr_to_10x_mean_de00"] = round(raw_sr_de00, 5)
+        if unharm_sr_de00 is not None:
+            metrics["unharm_sr_to_10x_mean_de00"] = round(unharm_sr_de00, 5)
         metrics["cmcc_sr_to_10x_mean_de00"] = round(mean_de_sr, 5)
         metrics["cmcc_sr_to_10x_p95_de00"] = round(p95_de_sr, 5)
+        if comp_sr is not None:
+            metrics["cmcc_sr_to_10x_comp_max_de00"] = (
+                round(float(comp_sr["max_tissue_comp"]), 5) if comp_sr["max_tissue_comp"] is not None else None
+            )
+            metrics["cmcc_sr_to_10x_glass_comp_de00"] = (
+                round(float(comp_sr["glass"]), 5) if comp_sr["glass"] is not None else None
+            )
+            metrics["compartment_sr_to_10x"] = {
+                k: (round(float(v), 5) if v is not None else None) for k, v in comp_sr.items()
+            }
 
     return {
         "passed": passed,
@@ -1503,6 +1737,8 @@ def evaluate_single_track(
     mode = str(spec.get("mode", "paired" if prof.name in ("SR_25X", "LIVE_VIEW_STUDENT") else "unpaired"))
     include_topology = bool(spec.get("include_topology", True))
     prdc_k = int(spec.get("prdc_k", 5))
+    prdc_pca_dim = int(spec.get("prdc_pca_dim", 32))
+    prdc_adaptive_k = _parse_strict_bool(spec.get("prdc_adaptive_k", True))
     ext_metrics: Dict[str, Any] = dict(spec.get("external_metrics", {}) or {})
 
     # Load feature matrices ONCE and share across Pillar A (KID/ΔKID) & Pillar C (PRDC/Auth/UOT)
@@ -1695,6 +1931,8 @@ def evaluate_single_track(
             real_patients=rf_pids,
             gen_patients=pf_pids,
             k=prdc_k,
+            pca_dim=prdc_pca_dim,
+            adaptive_k=prdc_adaptive_k,
             train_feats=t_feats_arr,
             train_patients=tf_pids,
             real_strata=rs_use,
@@ -2089,6 +2327,7 @@ def run_clinical_suite_gate(
             gate_cfg=cross_mag_cfg,
             require_sr=(("SR_25X" in req_list) and (not allow_partial_pillars)),
             require_glass=((not allow_partial_pillars) and (not bool(cm_spec.get("allow_zero_glass_cmcc", False)))),
+            eval_mode=str(cm_spec.get("eval_mode", "optical_phantom")),
         )
         if not cm_report["passed"]:
             cm_fails = ", ".join(c["metric"] for c in cm_report["failed_checks"])

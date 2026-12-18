@@ -313,6 +313,22 @@ def compute_disjoint_patient_oracle_kid(
     if c < 4:
         return {"applicable": False, "reason": "need_at_least_4_patients", "n_patients": c, "oracle_kid_median": None}
 
+    n_samples = int(len(pids))
+    adj_same_rate = float(np.mean(pids[:-1] == pids[1:])) if n_samples >= 2 else 1.0
+    lag_c_repeat = float(np.mean(pids[:-c] == pids[c:])) if n_samples > c else 0.0
+    # Wave-5.4 (#730.2a): Reject synthetic modulo-C round-robin fake patient IDs (e.g. PAT_{i%5+1})
+    # which destroy inter-patient variance and collapse disjoint-patient oracle KID to ~0.0.
+    if (float(n_samples) / float(c)) >= 10.0 and adj_same_rate < 0.25:
+        return {
+            "applicable": False,
+            "reason": "suspected_round_robin_fake_patient_ids",
+            "n_patients": c,
+            "n_samples": n_samples,
+            "adj_same_patient_rate": round(adj_same_rate, 4),
+            "lag_c_repeat_rate": round(lag_c_repeat, 4),
+            "oracle_kid_median": None,
+        }
+
     d = float(x.shape[1])
     kmat = (x @ x.T / d + 1.0) ** 3
     idx_by_p = [np.flatnonzero(pids == u) for u in uniq]
@@ -349,6 +365,8 @@ def compute_disjoint_patient_oracle_kid(
     return {
         "applicable": True,
         "n_patients": c,
+        "n_samples": n_samples,
+        "adj_same_patient_rate": round(adj_same_rate, 4),
         "n_bipartitions": int(len(vals)),
         "exact_enumeration": bool(c <= int(max_exact_patients)),
         "oracle_kid_median": round(max(0.0, float(np.median(arr))), 6),
@@ -364,7 +382,14 @@ def resolve_effective_kid_threshold(
     eval_split: str = "val",
     oracle_kid_median: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Resolve effective ``KID_PhikonV2`` ceiling from disjoint-patient oracle or split fallback."""
+    """Resolve effective ``KID_PhikonV2`` ceiling from disjoint-patient oracle or split fallback.
+
+    Monotonic safety invariant (Wave-5.4 / #730.2a):
+        ``eff = min(abs_cap, max(static_split_ceiling, mult * oracle_kid_median + rack_margin))``
+    Adaptive oracle calibration may loosen the ceiling (up to ``abs_cap``) for genuinely
+    high-variance patient cohorts, but NEVER tightens below the empirically calibrated
+    ``static_split_ceiling`` (``val`` or ``test``).
+    """
     split_norm = str(eval_split or "val").strip().lower()
     if split_norm not in ("val", "test"):
         raise ValueError(f"eval_split must be 'val' or 'test', got {eval_split!r}")
@@ -373,6 +398,12 @@ def resolve_effective_kid_threshold(
     if static_val is None:
         return {"threshold": None, "source": "disabled", "eval_split": split_norm, "oracle_kid_median": None}
 
+    static_base = (
+        float(prof.max_kid_phikon_v2_test)
+        if (split_norm == "test" and prof.max_kid_phikon_v2_test is not None)
+        else float(static_val)
+    )
+
     if (
         oracle_kid_median is not None
         and math.isfinite(float(oracle_kid_median))
@@ -380,14 +411,16 @@ def resolve_effective_kid_threshold(
     ):
         oracle_v = max(0.0, float(oracle_kid_median))
         raw_lim = float(prof.kid_oracle_multiplier) * oracle_v + float(prof.kid_oracle_rack_margin)
-        lo = float(prof.max_kid_phikon_v2_floor) if prof.max_kid_phikon_v2_floor is not None else 0.0
+        prof_floor = float(prof.max_kid_phikon_v2_floor) if prof.max_kid_phikon_v2_floor is not None else 0.0
+        lo = max(static_base, prof_floor)
         hi = float(prof.max_kid_phikon_v2_abs_cap) if prof.max_kid_phikon_v2_abs_cap is not None else float("inf")
         eff = round(min(hi, max(lo, raw_lim)), 6)
         return {
             "threshold": eff,
-            "source": "disjoint_patient_oracle",
+            "source": "disjoint_patient_oracle" if raw_lim > lo else f"static_{split_norm}_floor_clamped",
             "eval_split": split_norm,
             "oracle_kid_median": round(oracle_v, 6),
+            "static_split_ceiling": static_base,
             "multiplier": float(prof.kid_oracle_multiplier),
             "rack_margin": float(prof.kid_oracle_rack_margin),
             "floor": lo,
@@ -1364,6 +1397,7 @@ def evaluate_downstream_parity(
         List[Dict[str, float]],
         List[np.ndarray],
         List[Dict[str, Any]],
+        int,
     ]:
         nucs: List[Dict[str, Any]] = []
         gobs: List[Dict[str, Any]] = []
@@ -1371,8 +1405,10 @@ def evaluate_downstream_parity(
         topos: List[Dict[str, float]] = []
         dgms: List[np.ndarray] = []
         rbcs: List[Dict[str, Any]] = []
+        total_px = 0
         for img in imgs:
             rgb01 = _as_rgb01(img)
+            total_px += int(rgb01.shape[0] * rgb01.shape[1])
             od = deconvolve_beer_lambert_od(rgb01, mag=mag_key)
             nm = extract_nuclear_morphometry(rgb01, mag=mag_key, od_bundle=od, return_mask=keep_spatial)
             gm = extract_goblet_glandular_metrics(rgb01, mag=mag_key, od_bundle=od, return_masks=keep_spatial)
@@ -1412,13 +1448,13 @@ def evaluate_downstream_parity(
                 )
             nucs.append(nm)
             gobs.append(gm)
-        return nucs, gobs, spatial, topos, dgms, rbcs
+        return nucs, gobs, spatial, topos, dgms, rbcs, total_px
 
     is_paired = mode_norm == "paired"
-    pred_nucs, pred_gobs, pred_sp, pred_topos, pred_dgms, pred_rbcs = _run_stream(
+    pred_nucs, pred_gobs, pred_sp, pred_topos, pred_dgms, pred_rbcs, pred_total_pixels = _run_stream(
         pred_images, keep_spatial=is_paired, run_rbc=True
     )
-    real_nucs, real_gobs, real_sp, real_topos, real_dgms, _ = _run_stream(
+    real_nucs, real_gobs, real_sp, real_topos, real_dgms, _, _ = _run_stream(
         real_images, keep_spatial=is_paired, run_rbc=False
     )
 
@@ -1638,12 +1674,33 @@ def evaluate_downstream_parity(
     if active_rbcs:
         rbc_w = np.asarray([float(r["rbc_px"]) for r in active_rbcs], dtype=np.float64)
         rbc_w_sum = max(float(rbc_w.sum()), 1.0)
+        rbc_px_total = int(rbc_w_sum)
+        rbc_source = str(active_rbcs[0]["rbc_source"])
         rbc_dom = float(np.dot([float(r["rbc_eosin_dominance"]) for r in active_rbcs], rbc_w) / rbc_w_sum)
         rbc_fp = float(np.dot([float(r["false_purple_rbc_frac"]) for r in active_rbcs], rbc_w) / rbc_w_sum)
+        rbc_area_frac = float(rbc_px_total) / float(max(pred_total_pixels, 1))
+        # Minimum sample-size guard for heuristic Q-band / H&E proxy RBC detectors (Wave-5.4 / #730.2d):
+        # Prevents tiny stray detections (<0.05% area on multi-tile cohorts, e.g., 500 px / 107.9M px)
+        # from falsely vetoing clean cohorts while preserving strict fail-closed rejection on genuine
+        # extravasated RBC clusters (>= max(1500, 0.05% total px) on cohorts, >= 128 px on <=512^2 tiles,
+        # and always active on explicit_mask).
+        if rbc_source in ("tho_heme_qband", "he_eosin_rbc_proxy"):
+            if pred_total_pixels <= 512 * 512:
+                min_rbc_px_req = max(128, int(0.0005 * pred_total_pixels))
+            else:
+                min_rbc_px_req = max(1500, int(0.0005 * pred_total_pixels))
+            rbc_sample_sufficient = bool(rbc_px_total >= min_rbc_px_req)
+        else:
+            min_rbc_px_req = 1
+            rbc_sample_sufficient = True
         rbc_eosin_parity: Dict[str, Any] = {
             "has_rbc_regions": True,
-            "rbc_source": str(active_rbcs[0]["rbc_source"]),
-            "rbc_px_total": int(rbc_w_sum),
+            "rbc_source": rbc_source,
+            "rbc_px_total": rbc_px_total,
+            "total_eval_pixels": int(pred_total_pixels),
+            "rbc_area_frac": round(rbc_area_frac, 6),
+            "min_rbc_px_required": int(min_rbc_px_req),
+            "rbc_sample_sufficient": rbc_sample_sufficient,
             "rbc_eosin_dominance": round(rbc_dom, 4),
             "false_purple_rbc_frac": round(rbc_fp, 5),
         }
@@ -1652,6 +1709,10 @@ def evaluate_downstream_parity(
             "has_rbc_regions": False,
             "rbc_source": str(pred_rbcs[0]["rbc_source"]) if pred_rbcs else "none",
             "rbc_px_total": 0,
+            "total_eval_pixels": int(pred_total_pixels),
+            "rbc_area_frac": 0.0,
+            "min_rbc_px_required": 0,
+            "rbc_sample_sufficient": False,
             "rbc_eosin_dominance": None,
             "false_purple_rbc_frac": None,
         }
@@ -1877,7 +1938,8 @@ def evaluate_clinical_gate(
         )
 
     if rbc_eosin_parity is not None and bool(rbc_eosin_parity.get("has_rbc_regions", False)):
-        if rbc_eosin_parity.get("false_purple_rbc_frac") is not None:
+        rbc_sufficient = bool(rbc_eosin_parity.get("rbc_sample_sufficient", True))
+        if rbc_sufficient and rbc_eosin_parity.get("false_purple_rbc_frac") is not None:
             _add_le(
                 "false_purple_rbc_frac",
                 float(rbc_eosin_parity["false_purple_rbc_frac"]),
@@ -1885,7 +1947,8 @@ def evaluate_clinical_gate(
                 "Enforce HC-04 Grade-1 Eosin staining on extravasated RBCs (prevent purple Hematoxylin mis-staining via GICytologyStrayLightLoss).",
             )
         if (
-            rbc_eosin_parity.get("rbc_source") in ("tho_heme_qband", "explicit_mask")
+            rbc_sufficient
+            and rbc_eosin_parity.get("rbc_source") in ("tho_heme_qband", "explicit_mask")
             and rbc_eosin_parity.get("rbc_eosin_dominance") is not None
         ):
             _add_ge(
