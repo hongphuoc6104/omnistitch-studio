@@ -742,8 +742,24 @@ class BeerLambertODGradHaarLoss(nn.Module):
         m_tissue: Optional[torch.Tensor] = None,
         m_glass: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
-        p01 = (pred_m11.float().clamp(-1.0, 1.0) + 1.0) * 0.5
-        t01 = (target_m11.detach().float().clamp(-1.0, 1.0) + 1.0) * 0.5
+        with torch.amp.autocast(device_type=pred_m11.device.type, enabled=False):
+            return self._forward_fp32(
+                pred_m11.float(),
+                target_m11.detach().float(),
+                m_tissue=m_tissue,
+                m_glass=m_glass,
+            )
+
+    def _forward_fp32(
+        self,
+        pred_m11: torch.Tensor,
+        target_m11: torch.Tensor,
+        *,
+        m_tissue: Optional[torch.Tensor] = None,
+        m_glass: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        p01 = (pred_m11.clamp(-1.0, 1.0) + 1.0) * 0.5
+        t01 = (target_m11.clamp(-1.0, 1.0) + 1.0) * 0.5
 
         if m_tissue is None or m_glass is None:
             mg_auto, mt_auto = _compute_he_tissue_glass_masks_detached(target_m11)
@@ -907,8 +923,24 @@ class BeerLambertHematoxylinProminenceLoss(nn.Module):
         m_tissue: Optional[torch.Tensor] = None,
         m_glass: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
-        p01 = (pred_m11.float().clamp(-1.0, 1.0) + 1.0) * 0.5
-        t01 = (target_m11.detach().float().clamp(-1.0, 1.0) + 1.0) * 0.5
+        with torch.amp.autocast(device_type=pred_m11.device.type, enabled=False):
+            return self._forward_fp32(
+                pred_m11.float(),
+                target_m11.detach().float(),
+                m_tissue=m_tissue,
+                m_glass=m_glass,
+            )
+
+    def _forward_fp32(
+        self,
+        pred_m11: torch.Tensor,
+        target_m11: torch.Tensor,
+        *,
+        m_tissue: Optional[torch.Tensor] = None,
+        m_glass: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        p01 = (pred_m11.clamp(-1.0, 1.0) + 1.0) * 0.5
+        t01 = (target_m11.clamp(-1.0, 1.0) + 1.0) * 0.5
 
         if m_tissue is None or m_glass is None:
             mg_auto, mt_auto = _compute_he_tissue_glass_masks_detached(target_m11)
@@ -964,12 +996,12 @@ class BeerLambertHematoxylinProminenceLoss(nn.Module):
             cnt = int(sel.sum().item())
             if cnt < 64:
                 continue
-            ch_p_b = c_h_p[bi, 0, sel]
-            ch_t_b = c_h_t[bi, 0, sel]
-            ce_p_b = c_e_p[bi, 0, sel]
-            ce_t_b = c_e_t[bi, 0, sel]
-            pm_p_b = F.relu(prom_max_p[bi, 0, sel])
-            pm_t_b = F.relu(prom_max_t[bi, 0, sel])
+            ch_p_b = c_h_p[bi, 0, sel].float()
+            ch_t_b = c_h_t[bi, 0, sel].float()
+            ce_p_b = c_e_p[bi, 0, sel].float()
+            ce_t_b = c_e_t[bi, 0, sel].float()
+            pm_p_b = F.relu(prom_max_p[bi, 0, sel].float())
+            pm_t_b = F.relu(prom_max_t[bi, 0, sel].float())
 
             q92_ch_p = torch.quantile(ch_p_b, 0.92)
             q92_ch_t = torch.quantile(ch_t_b, 0.92)
@@ -983,8 +1015,8 @@ class BeerLambertHematoxylinProminenceLoss(nn.Module):
 
             if not self.paired_mode:
                 dist_prom_terms.append(torch.abs(pm_p_b.mean() - pm_t_b.mean()))
-                g_p_b = grad_ch_p[bi, 0, sel]
-                g_t_b = grad_ch_t[bi, 0, sel]
+                g_p_b = grad_ch_p[bi, 0, sel].float()
+                g_t_b = grad_ch_t[bi, 0, sel].float()
                 dist_rim_terms.append(
                     torch.abs(g_p_b.mean() - g_t_b.mean())
                     + 0.5 * torch.abs(torch.quantile(g_p_b, 0.90) - torch.quantile(g_t_b, 0.90))

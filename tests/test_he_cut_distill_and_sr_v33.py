@@ -452,6 +452,24 @@ class TestDistillSharpnessAndSRv33(unittest.TestCase):
         l_shift, _ = crit_st(shifted, target_m11, m_tissue=m_tis_shift, m_glass=m_glass)
         self.assertLess(float(l_shift.item()), 0.08)
 
+        # Regression: BF16 autocast (e.g. sr_train_stage2_v3.py on L4/G4) must execute in pure FP32
+        # (never downcasting Scharr conv2d to bfloat16 before torch.quantile)
+        for paired_mode in (True, False):
+            crit_bf16 = BeerLambertHematoxylinProminenceLoss(mag="10X", paired_mode=paired_mode)
+            pred_fp = (target_m11.clone() * 0.85).requires_grad_(True)
+            l_fp, logs_fp = crit_bf16(pred_fp, target_m11, m_tissue=m_tis, m_glass=m_glass)
+
+            pred_bf = (target_m11.clone() * 0.85).requires_grad_(True)
+            with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16, enabled=True):
+                l_bf, logs_bf = crit_bf16(pred_bf, target_m11, m_tissue=m_tis, m_glass=m_glass)
+            l_bf.backward()
+            self.assertEqual(l_bf.dtype, torch.float32)
+            self.assertAlmostEqual(float(l_bf.item()), float(l_fp.item()), places=5)
+            self.assertAlmostEqual(logs_bf["ch_prom_rim"], logs_fp["ch_prom_rim"], places=5)
+            self.assertTrue(bool(torch.isfinite(l_bf).item()))
+            assert pred_bf.grad is not None
+            self.assertTrue(bool(torch.isfinite(pred_bf.grad).all().item()))
+
     def test_distill_v4_chromatin_and_sr_v34_replace_frozen_4x_base_e2e(self) -> None:
         torch.manual_seed(505)
         with tempfile.TemporaryDirectory(prefix="test_w54_e2e_") as tmp:
