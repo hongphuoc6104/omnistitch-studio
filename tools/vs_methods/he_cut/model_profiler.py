@@ -810,7 +810,7 @@ def export_safe_state_dict(
     }
 
     mpath = default_manifest_path(dst) if manifest_path is None else Path(manifest_path)
-    manifest_text = json.dumps(manifest, indent=2, sort_keys=True)
+    manifest_text = json.dumps(manifest, indent=2, sort_keys=True, allow_nan=False)
     _atomic_write_bytes(mpath, lambda p: p.write_text(manifest_text, encoding="utf-8"))
     return manifest
 
@@ -1082,7 +1082,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             fp16=bool(a.fp16),
             allow_legacy_pickle_convert=bool(a.allow_legacy_pickle),
         )
-        print(json.dumps(manifest, indent=2), flush=True)
+        print(json.dumps(manifest, indent=2, allow_nan=False), flush=True)
         return
 
     profiles = profile_fleet(
@@ -1096,7 +1096,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     if a.out_json:
         p = Path(a.out_json)
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(profiles, indent=2), encoding="utf-8")
+        p.write_text(json.dumps(profiles, indent=2, allow_nan=False), encoding="utf-8")
     if a.out_md:
         p = Path(a.out_md)
         p.parent.mkdir(parents=True, exist_ok=True)

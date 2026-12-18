@@ -1219,7 +1219,7 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
             out=out_buf,
         )
         write_wsi_image_streaming(stained, out_path)
-        meta_json = json.dumps(meta, indent=2)
+        meta_json = json.dumps(meta, indent=2, allow_nan=False)
         _atomic_write_bytes(trust_path, lambda p: p.write_text(meta_json, encoding="utf-8"))
         print(meta_json, flush=True)
         return meta

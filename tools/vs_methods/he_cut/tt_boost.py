@@ -1606,11 +1606,21 @@ def calibrate_patient_conformal_threshold(
     c_pat = len(patient_tile_scores)
     if c_pat < 1 or c_pat != len(patient_tile_errors):
         raise ValueError(f"Mismatched patient lists: {c_pat} vs {len(patient_tile_errors)}")
+    if not math.isfinite(float(loss_bound)) or float(loss_bound) <= 0.0:
+        raise ValueError(f"loss_bound must be finite and > 0, got {loss_bound!r}")
     p_scores = [np.asarray(s, dtype=np.float64).reshape(-1) for s in patient_tile_scores]
-    p_errors = [np.clip(np.asarray(e, dtype=np.float64).reshape(-1), 0.0, float(loss_bound)) for e in patient_tile_errors]
-    for i, (s, e) in enumerate(zip(p_scores, p_errors)):
-        if s.size == 0 or s.size != e.size:
-            raise ValueError(f"Invalid tile scores/errors for patient {i}: {s.size} vs {e.size}")
+    p_errors: List[np.ndarray] = []
+    for i, (s, raw_e_seq) in enumerate(zip(p_scores, patient_tile_errors)):
+        raw_e = np.asarray(raw_e_seq, dtype=np.float64).reshape(-1)
+        if s.size == 0 or s.size != raw_e.size:
+            raise ValueError(f"Invalid tile scores/errors for patient {i}: {s.size} vs {raw_e.size}")
+        if not (bool(np.isfinite(s).all()) and bool(np.isfinite(raw_e).all())):
+            raise ValueError(f"Non-finite tile scores/errors for patient {i}")
+        if float(np.min(raw_e)) < 0.0:
+            raise ValueError(
+                f"Negative tile error detected for patient {i}: min={float(np.min(raw_e))}"
+            )
+        p_errors.append(np.clip(raw_e, 0.0, float(loss_bound)))
 
     all_scores = np.concatenate(p_scores)
     uniq = np.unique(all_scores)

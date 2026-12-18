@@ -892,6 +892,24 @@ def _validate_master_clinical_gate_pass(doc: Mapping[str, Any]) -> Tuple[bool, L
     if not isinstance(cm, Mapping) or cm.get("passed") is not True:
         reasons.append("cross_mag_continuity missing or passed is not True")
 
+    # OPUS5 defense-in-depth: cross-check per_track_summary verdicts whenever present
+    if "per_track_summary" in doc and doc["per_track_summary"] is not None:
+        pts = doc["per_track_summary"]
+        if not isinstance(pts, Mapping):
+            reasons.append(f"per_track_summary must be a mapping, got {type(pts).__name__}")
+        else:
+            norm_pts = {str(k).strip().upper(): v for k, v in pts.items()}
+            for req_t in REQUIRED_TRACKS:
+                if req_t not in norm_pts:
+                    reasons.append(f"per_track_summary missing required track {req_t!r}")
+            for t_name, t_info in norm_pts.items():
+                if not isinstance(t_info, Mapping):
+                    reasons.append(f"per_track_summary[{t_name!r}] is not a mapping")
+                elif str(t_info.get("verdict", "")).strip() != VERDICT_PASS:
+                    reasons.append(
+                        f"per_track_summary[{t_name!r}].verdict={t_info.get('verdict')!r} != {VERDICT_PASS!r}"
+                    )
+
     return (len(reasons) == 0), reasons
 
 

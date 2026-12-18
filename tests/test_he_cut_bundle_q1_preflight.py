@@ -750,6 +750,99 @@ class TestBundleQ1CrossModulePreflight(unittest.TestCase):
         det_rbc = detect_rbc_mask_from_tho(tho_with_rbc, mag="10X")
         self.assertGreater(int((det_rbc & rbc_disk).sum()), 200)
 
+    def test_opus5_defense_in_depth_polish(self) -> None:
+        """OPUS5 (#699/#712): Strict allow_nan=False, per_track_summary cross-check, direct negative-error CRC reject."""
+        import ast
+
+        from tools.vs_methods.he_cut.downstream_parity import VERDICT_PASS
+        from tools.vs_methods.he_cut.export_production_bundle import (
+            MASTER_CLINICAL_GATE_SCHEMA,
+            REQUIRED_TRACKS,
+            _validate_master_clinical_gate_pass,
+        )
+        from tools.vs_methods.he_cut.model_profiler import export_safe_state_dict
+        from tools.vs_methods.he_cut.q1_evidence_pack import calibrate_patient_conformal_threshold
+
+        # 1) AST check: 100% of json.dumps calls in model_profiler.py & wsi_stain_cli.py pass allow_nan=False
+        he_cut_dir = Path(__file__).resolve().parents[1] / "tools" / "vs_methods" / "he_cut"
+        for mod_name in ("model_profiler.py", "wsi_stain_cli.py"):
+            tree = ast.parse((he_cut_dir / mod_name).read_text(encoding="utf-8"))
+            dumps_calls = [
+                n
+                for n in ast.walk(tree)
+                if isinstance(n, ast.Call)
+                and isinstance(n.func, ast.Attribute)
+                and n.func.attr == "dumps"
+                and isinstance(n.func.value, ast.Name)
+                and n.func.value.id == "json"
+            ]
+            self.assertGreater(len(dumps_calls), 0, msg=f"Expected json.dumps calls in {mod_name}")
+            for call in dumps_calls:
+                kw = {k.arg: k.value for k in call.keywords}
+                self.assertIn("allow_nan", kw, msg=f"{mod_name}:L{call.lineno} missing allow_nan=False")
+                self.assertIsInstance(kw["allow_nan"], ast.Constant)
+                self.assertIs(kw["allow_nan"].value, False, msg=f"{mod_name}:L{call.lineno} allow_nan must be False")
+
+        # Runtime check: export_safe_state_dict refuses NaN in metadata JSON serialization
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "tiny.pth"
+            dst = Path(tmp) / "tiny.safe.pth"
+            torch.save({"w": torch.ones(2, 2)}, str(src))
+            with self.assertRaises(ValueError):
+                export_safe_state_dict(src, dst, metadata={"bad_nan": float("nan")})
+
+        # 2) _validate_master_clinical_gate_pass cross-checks per_track_summary verdicts whenever present
+        base_verdict = {
+            "schema_version": MASTER_CLINICAL_GATE_SCHEMA,
+            "verdict": VERDICT_PASS,
+            "unlock_clinical_studio": True,
+            "required_tracks": list(REQUIRED_TRACKS),
+            "tracks_passed": 4,
+            "tracks_total": 4,
+            "blocking_reasons": [],
+            "cross_mag_continuity": {"passed": True},
+            "per_track_summary": {t: {"verdict": VERDICT_PASS} for t in REQUIRED_TRACKS},
+        }
+        ok_valid, r_valid = _validate_master_clinical_gate_pass(base_verdict)
+        self.assertTrue(ok_valid, msg=f"Valid per_track_summary unexpectedly rejected: {r_valid}")
+
+        tampered = {
+            **base_verdict,
+            "per_track_summary": {
+                **base_verdict["per_track_summary"],
+                "4X": {"verdict": "NEEDS_WAVE5_REFINEMENT"},
+            },
+        }
+        ok_tamp, r_tamp = _validate_master_clinical_gate_pass(tampered)
+        self.assertFalse(ok_tamp)
+        self.assertTrue(any("per_track_summary['4X']" in s for s in r_tamp), msg=f"Unexpected reasons: {r_tamp}")
+
+        missing_tr = {
+            **base_verdict,
+            "per_track_summary": {t: {"verdict": VERDICT_PASS} for t in REQUIRED_TRACKS[:-1]},
+        }
+        ok_miss, r_miss = _validate_master_clinical_gate_pass(missing_tr)
+        self.assertFalse(ok_miss)
+        self.assertTrue(any("missing required track" in s for s in r_miss), msg=f"Unexpected reasons: {r_miss}")
+
+        bad_type = {**base_verdict, "per_track_summary": ["not", "a", "dict"]}
+        ok_bad, _ = _validate_master_clinical_gate_pass(bad_type)
+        self.assertFalse(ok_bad)
+
+        # 3) Direct calibrate_patient_conformal_threshold call rejects negative & non-finite errors and loss_bound<=0
+        with self.assertRaisesRegex(ValueError, "Negative tile error"):
+            calibrate_patient_conformal_threshold([[0.1, 0.2], [0.3, 0.4]], [[0.0, -0.01], [0.1, 0.2]])
+        with self.assertRaisesRegex(ValueError, "Non-finite"):
+            calibrate_patient_conformal_threshold([[0.1, float("nan")]], [[0.0, 0.1]])
+        with self.assertRaisesRegex(ValueError, "loss_bound"):
+            calibrate_patient_conformal_threshold([[0.1, 0.2]], [[0.0, 0.1]], loss_bound=0.0)
+        good_cal = calibrate_patient_conformal_threshold(
+            [[0.1, 0.2], [0.15, 0.25], [0.2, 0.3], [0.05, 0.1], [0.1, 0.2]],
+            [[0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0], [0.0, 0.0]],
+            alpha_cluster=0.20,
+        )
+        self.assertTrue(good_cal["feasible"])
+
 
 if __name__ == "__main__":
     unittest.main()
