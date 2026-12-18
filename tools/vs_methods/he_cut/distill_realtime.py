@@ -1086,6 +1086,213 @@ class BeerLambertHematoxylinProminenceLoss(nn.Module):
         }
 
 
+class SoftNuclearDominanceDiceLoss(nn.Module):
+    """Differentiable ±1 px tolerant soft nuclear Dice + Hematoxylin-dominance fraction loss.
+
+    Targets ``downstream_parity.py`` ``paired_nuclear_dice_tol2`` and ``h_dominant_frac`` directly
+    during student distillation with **0 extra inference/ONNX ops** and **exact 0.0 glass gradient**:
+
+    - Unmixes Smooth-Shifted Beer-Lambert Optical Density into Macenko ``(C_H, C_E)`` with
+      leaky-positive projection (no dead-ReLU trap on pink-washed nuclei).
+    - Builds teacher-quantile-anchored differentiable nuclear masks mirroring
+      ``extract_nuclear_morphometry`` (``C_H > max(abs_ch_thr, 0.90*q70_teacher)``, local
+      Gaussian prominence, and ``C_H > 0.78*C_E`` dominance).
+    - Combines exact Milletari soft Dice + ``3x3 max_pool2d`` ±1 px tolerant soft Dice (both
+      exact ``0.0`` when ``pred == target``) with ``|mean(sigmoid(14*d_pred)) - mean(sigmoid(14*d_tea))|``
+      where ``d = C_H - C_E``.
+    - Executes strictly in FP32 with ``torch.amp.autocast(..., enabled=False)`` for BF16 safety.
+    """
+
+    _MACENKO_VH_VE: Dict[str, Tuple[Tuple[float, float, float], Tuple[float, float, float]]] = {
+        "10X": ((0.6545, 0.6515, 0.3837), (0.2141, 0.9750, 0.0588)),
+        "4X": ((0.6872, 0.6128, 0.3902), (0.1515, 0.9877, 0.0376)),
+    }
+
+    def __init__(
+        self,
+        *,
+        mag: str = "10X",
+        eps_od: float = 0.03,
+        erode_px: int = 2,
+    ) -> None:
+        super().__init__()
+        self.mag = "4X" if str(mag).strip().upper().startswith("4X") else "10X"
+        self.eps_od = float(eps_od)
+        self.erode_px = max(0, int(erode_px))
+        self.abs_ch_thr = 0.14 if self.mag == "4X" else 0.15
+        self.prom_thr = 0.025 if self.mag == "4X" else 0.030
+        sigma = 1.15 if self.mag == "4X" else 2.00
+
+        vh_raw, ve_raw = self._MACENKO_VH_VE[self.mag]
+        vh = np.asarray(vh_raw, dtype=np.float64)
+        vh = vh / np.linalg.norm(vh)
+        ve = np.asarray(ve_raw, dtype=np.float64)
+        ve = ve / np.linalg.norm(ve)
+        m_pinv = np.linalg.pinv(np.stack([vh, ve], axis=1)).astype(np.float32)  # (2, 3)
+        self.register_buffer("m_pinv", torch.from_numpy(m_pinv))
+
+        k1d = _make_gaussian_1d_kernel(sigma)
+        self.register_buffer("g1d_h", k1d.view(1, 1, 1, -1))
+        self.register_buffer("g1d_v", k1d.view(1, 1, -1, 1))
+
+    def _unmix_ch_ce(self, rgb_01: torch.Tensor, i0: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        eps = self.eps_od
+        num = rgb_01.clamp(0.0, 1.0) + eps
+        den = (i0 + eps).clamp_min(eps + 0.1)
+        od = -torch.log10((num / den).clamp_min(1e-4))
+        pinv = self.m_pinv.to(device=od.device, dtype=torch.float32)
+        c_h_lin = pinv[0, 0] * od[:, 0:1] + pinv[0, 1] * od[:, 1:2] + pinv[0, 2] * od[:, 2:3]
+        c_e_lin = pinv[1, 0] * od[:, 0:1] + pinv[1, 1] * od[:, 1:2] + pinv[1, 2] * od[:, 2:3]
+        c_h = F.leaky_relu(c_h_lin, negative_slope=0.10)
+        c_e = F.softplus(c_e_lin, beta=12.0)
+        return c_h, c_e
+
+    def _gauss_blur(self, x: torch.Tensor) -> torch.Tensor:
+        kh = self.g1d_h.to(device=x.device, dtype=x.dtype)
+        kv = self.g1d_v.to(device=x.device, dtype=x.dtype)
+        rad = int(kh.shape[-1]) // 2
+        h = F.pad(x, (rad, rad, 0, 0), mode="replicate")
+        h = F.conv2d(h, kh)
+        h = F.pad(h, (0, 0, rad, rad), mode="replicate")
+        return F.conv2d(h, kv)
+
+    def forward(
+        self,
+        pred_m11: torch.Tensor,
+        target_m11: torch.Tensor,
+        *,
+        m_tissue: Optional[torch.Tensor] = None,
+        m_glass: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        with torch.amp.autocast(device_type=pred_m11.device.type, enabled=False):
+            return self._forward_fp32(
+                pred_m11.float(),
+                target_m11.detach().float(),
+                m_tissue=m_tissue,
+                m_glass=m_glass,
+            )
+
+    def _forward_fp32(
+        self,
+        pred_m11: torch.Tensor,
+        target_m11: torch.Tensor,
+        *,
+        m_tissue: Optional[torch.Tensor] = None,
+        m_glass: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        p01 = (pred_m11.clamp(-1.0, 1.0) + 1.0) * 0.5
+        t01 = (target_m11.clamp(-1.0, 1.0) + 1.0) * 0.5
+
+        if m_tissue is None or m_glass is None:
+            mg_auto, mt_auto = _compute_he_tissue_glass_masks_detached(target_m11)
+            m_tis_in = mt_auto if m_tissue is None else m_tissue.detach().float()
+            m_glass_in = mg_auto if m_glass is None else m_glass.detach().float()
+        else:
+            m_tis_in = m_tissue.detach().float()
+            m_glass_in = m_glass.detach().float()
+
+        m_tis_bin = (m_tis_in >= 0.5).float()
+        m_core = _erode_binary_mask_2d(m_tis_bin, erode_px=self.erode_px)
+        if float(m_core.sum().item()) < 64.0:
+            zero = 0.0 * pred_m11.float().sum()
+            return zero, {
+                "nuc_dice_soft": 1.0,
+                "nuc_dice_loss": 0.0,
+                "nuc_hdom_l1": 0.0,
+                "nuc_hdom_pred": 0.0,
+                "nuc_hdom_tea": 0.0,
+            }
+
+        i0 = _estimate_i0_per_image_detached(t01, m_glass_in, mag=self.mag)
+        c_h_p_raw, c_e_p_raw = self._unmix_ch_ce(p01, i0)
+        c_h_t_raw, c_e_t_raw = self._unmix_ch_ce(t01, i0)
+
+        # Pre-mask BEFORE spatial Gaussian/max_pool2d -> mathematically exact 0.0 glass gradient!
+        c_h_p = c_h_p_raw * m_tis_bin
+        c_e_p = c_e_p_raw * m_tis_bin
+        c_h_t = (c_h_t_raw * m_tis_bin).detach()
+        c_e_t = (c_e_t_raw * m_tis_bin).detach()
+
+        prom_p = c_h_p - self._gauss_blur(c_h_p)
+        prom_t = (c_h_t - self._gauss_blur(c_h_t)).detach()
+        d_p = c_h_p - c_e_p
+        d_t = (c_h_t - c_e_t).detach()
+        d78_p = c_h_p - 0.78 * c_e_p
+        d78_t = (c_h_t - 0.78 * c_e_t).detach()
+
+        dice_losses: List[torch.Tensor] = []
+        dice_vals: List[float] = []
+        hdom_losses: List[torch.Tensor] = []
+        hdom_p_vals: List[float] = []
+        hdom_t_vals: List[float] = []
+        eps = 1e-4
+
+        for bi in range(int(pred_m11.shape[0])):
+            mb = m_core[bi : bi + 1]
+            sel = mb[0, 0] > 0.5
+            if int(sel.sum().item()) < 64:
+                continue
+
+            # Teacher-anchored Hematoxylin quantile floor matching extract_nuclear_morphometry
+            q70_t = torch.quantile(c_h_t[bi, 0, sel].float(), 0.70)
+            thr_ch = torch.clamp(q70_t * 0.90, min=self.abs_ch_thr).detach()
+
+            g_ch_p = torch.sigmoid(16.0 * (c_h_p[bi : bi + 1] - thr_ch))
+            g_ch_t = torch.sigmoid(16.0 * (c_h_t[bi : bi + 1] - thr_ch)).detach()
+
+            dom_p = torch.maximum(d78_p[bi : bi + 1], (prom_p[bi : bi + 1] - 2.2 * self.prom_thr) * 2.0)
+            dom_t = torch.maximum(d78_t[bi : bi + 1], (prom_t[bi : bi + 1] - 2.2 * self.prom_thr) * 2.0).detach()
+            g_dom_p = torch.sigmoid(14.0 * dom_p)
+            g_dom_t = torch.sigmoid(14.0 * dom_t).detach()
+
+            g_pm_p = torch.sigmoid(24.0 * (prom_p[bi : bi + 1] - self.prom_thr))
+            g_pm_t = torch.sigmoid(24.0 * (prom_t[bi : bi + 1] - self.prom_thr)).detach()
+
+            mp = (g_ch_p * g_dom_p * g_pm_p) * mb
+            mt = (g_ch_t * g_dom_t * g_pm_t) * mb
+
+            denom_sq = (mp * mp).sum() + (mt * mt).sum() + eps
+            exact_dice = (2.0 * (mp * mt).sum() + eps) / denom_sq
+
+            mp_dil = F.max_pool2d(mp, kernel_size=3, stride=1, padding=1)
+            mt_dil = F.max_pool2d(mt, kernel_size=3, stride=1, padding=1)
+            inter_pt = (mp * torch.minimum(mp, mt_dil)).sum()
+            inter_tp = (mt * torch.minimum(mt, mp_dil)).sum()
+            tol_dice = (inter_pt + inter_tp + eps) / denom_sq
+
+            comb_dice = 0.5 * exact_dice + 0.5 * tol_dice
+            dice_losses.append(1.0 - comb_dice)
+            dice_vals.append(float(tol_dice.detach().item()))
+
+            # Soft Hematoxylin dominance fraction balance: mean(sigmoid(14 * (C_H - C_E)))
+            hdom_p = torch.sigmoid(14.0 * d_p[bi, 0, sel]).mean()
+            hdom_t = torch.sigmoid(14.0 * d_t[bi, 0, sel]).mean().detach()
+            hdom_losses.append(torch.abs(hdom_p - hdom_t))
+            hdom_p_vals.append(float(hdom_p.detach().item()))
+            hdom_t_vals.append(float(hdom_t.item()))
+
+        if not dice_losses:
+            zero = 0.0 * pred_m11.float().sum()
+            return zero, {
+                "nuc_dice_soft": 1.0,
+                "nuc_dice_loss": 0.0,
+                "nuc_hdom_l1": 0.0,
+                "nuc_hdom_pred": 0.0,
+                "nuc_hdom_tea": 0.0,
+            }
+
+        l_dice = torch.stack(dice_losses).mean()
+        l_hdom = torch.stack(hdom_losses).mean()
+        total = 0.75 * l_dice + 1.0 * l_hdom
+        return total, {
+            "nuc_dice_soft": float(np.mean(dice_vals)),
+            "nuc_dice_loss": float(l_dice.detach().item()),
+            "nuc_hdom_l1": float(l_hdom.detach().item()),
+            "nuc_hdom_pred": float(np.mean(hdom_p_vals)),
+            "nuc_hdom_tea": float(np.mean(hdom_t_vals)),
+        }
+
+
 def tissue_log_lapvar_loss(
     pred_m11: torch.Tensor,
     target_m11: torch.Tensor,
@@ -1688,9 +1895,11 @@ class RealtimeDistillTrainer:
         ).to(self.dev)
         self.od_grad_loss = BeerLambertODGradHaarLoss(mag=a.mag).to(self.dev)
         self.ch_prom_loss = BeerLambertHematoxylinProminenceLoss(mag=a.mag, paired_mode=True).to(self.dev)
+        self.nuc_dice_loss = SoftNuclearDominanceDiceLoss(mag=a.mag).to(self.dev)
         self.w_od_grad = max(0.0, float(getattr(a, "w_od_grad", 0.50)))
         self.w_log_lapvar = max(0.0, float(getattr(a, "w_log_lapvar", 0.25)))
         self.w_ch_prom = max(0.0, float(getattr(a, "w_ch_prom", 0.45)))
+        self.w_nuc_dice = max(0.0, float(getattr(a, "w_nuc_dice", 0.0)))
         self.lambda_l1 = float(getattr(a, "lambda_l1", 1.0))
         self.lambda_temp = float(getattr(a, "lambda_temp", 0.5))
         self.dust_lock_area = resolve_dust_lock_area(
@@ -1808,7 +2017,12 @@ class RealtimeDistillTrainer:
 
             m_glass_t: Optional[torch.Tensor] = None
             m_tis_t: Optional[torch.Tensor] = None
-            if self.w_od_grad > 0.0 or self.w_log_lapvar > 0.0 or self.w_ch_prom > 0.0:
+            if (
+                self.w_od_grad > 0.0
+                or self.w_log_lapvar > 0.0
+                or self.w_ch_prom > 0.0
+                or self.w_nuc_dice > 0.0
+            ):
                 m_glass_t, m_tis_t = _compute_he_tissue_glass_masks_detached(y_tea)
 
             loss_od_grad = torch.zeros((), device=self.dev, dtype=torch.float32)
@@ -1835,6 +2049,19 @@ class RealtimeDistillTrainer:
             }
             if self.w_ch_prom > 0.0:
                 loss_ch_prom, ch_prom_logs = self.ch_prom_loss(
+                    y_stu, y_tea, m_tissue=m_tis_t, m_glass=m_glass_t
+                )
+
+            loss_nuc_dice = torch.zeros((), device=self.dev, dtype=torch.float32)
+            nuc_dice_logs: Dict[str, float] = {
+                "nuc_dice_soft": 1.0,
+                "nuc_dice_loss": 0.0,
+                "nuc_hdom_l1": 0.0,
+                "nuc_hdom_pred": 0.0,
+                "nuc_hdom_tea": 0.0,
+            }
+            if self.w_nuc_dice > 0.0:
+                loss_nuc_dice, nuc_dice_logs = self.nuc_dice_loss(
                     y_stu, y_tea, m_tissue=m_tis_t, m_glass=m_glass_t
                 )
 
@@ -1870,6 +2097,7 @@ class RealtimeDistillTrainer:
                 + self.w_od_grad * loss_od_grad
                 + self.w_log_lapvar * loss_log_lap
                 + self.w_ch_prom * loss_ch_prom
+                + self.w_nuc_dice * loss_nuc_dice
                 + self.lambda_feat * loss_feat
                 + self.lambda_temp * loss_temp
             )
@@ -1899,6 +2127,7 @@ class RealtimeDistillTrainer:
             "od_grad": float(loss_od_grad.detach().item()),
             "log_lapvar": float(loss_log_lap.detach().item()),
             "ch_prom": float(loss_ch_prom.detach().item()),
+            "nuc_dice": float(loss_nuc_dice.detach().item()),
             "tissue_lap_ratio": float(lap_logs.get("tissue_lap_ratio", 1.0)),
             "feat": float(loss_feat.detach().item()),
             "temp": float(loss_temp.detach().item()),
@@ -1907,6 +2136,7 @@ class RealtimeDistillTrainer:
         vals.update(haar_logs)
         vals.update(od_grad_logs)
         vals.update(ch_prom_logs)
+        vals.update(nuc_dice_logs)
         self.it += 1
         if not all(math.isfinite(v) for v in vals.values()):
             raise FloatingPointError(f"non-finite distill loss at iter {self.it}: {vals}")
@@ -1922,6 +2152,9 @@ class RealtimeDistillTrainer:
         hf_vals: List[float] = []
         tis_lap_s: List[float] = []
         tis_lap_t: List[float] = []
+        nuc_dice_vals: List[float] = []
+        nuc_hdom_p_vals: List[float] = []
+        nuc_hdom_t_vals: List[float] = []
         rows: List[np.ndarray] = []
         nonfinite_px = 0
 
@@ -1934,7 +2167,13 @@ class RealtimeDistillTrainer:
             l1_vals.append(float(F.l1_loss(y_stu, y_tea).item()))
             _, hlog = self.haar_loss(y_stu, y_tea)
             hf_vals.append(float(hlog["haar_hf"]))
-            _, m_tis = _compute_he_tissue_glass_masks_detached(y_tea)
+            m_glass, m_tis = _compute_he_tissue_glass_masks_detached(y_tea)
+            if self.w_nuc_dice > 0.0:
+                _, nd_log = self.nuc_dice_loss(y_stu, y_tea, m_tissue=m_tis, m_glass=m_glass)
+                if nd_log["nuc_hdom_tea"] > 0.0 or nd_log["nuc_dice_loss"] > 0.0:
+                    nuc_dice_vals.append(float(nd_log["nuc_dice_soft"]))
+                    nuc_hdom_p_vals.append(float(nd_log["nuc_hdom_pred"]))
+                    nuc_hdom_t_vals.append(float(nd_log["nuc_hdom_tea"]))
             m_tis_np = m_tis[0, 0].cpu().numpy() >= 0.5
             tea_u8 = _to_u8(y_tea[0])
             stu_u8 = _to_u8(y_stu[0])
@@ -1967,7 +2206,9 @@ class RealtimeDistillTrainer:
             if (self.w_log_lapvar > 0.0 and tis_lap_s)
             else 0.0
         )
-        score = val_l1 + 3.0 * val_hf + sharp_pen
+        val_nuc_dice_soft = float(np.mean(nuc_dice_vals)) if nuc_dice_vals else 1.0
+        nuc_pen = 0.08 * max(0.0, 1.0 - val_nuc_dice_soft) if (self.w_nuc_dice > 0.0 and nuc_dice_vals) else 0.0
+        score = val_l1 + 3.0 * val_hf + sharp_pen + nuc_pen
         res = {
             "it": self.it,
             "val_l1": val_l1,
@@ -1976,6 +2217,10 @@ class RealtimeDistillTrainer:
             "val_score": score,
             "val_nonfinite_px": nonfinite_px,
         }
+        if self.w_nuc_dice > 0.0:
+            res["val_nuc_dice_soft"] = round(val_nuc_dice_soft, 4)
+            res["val_nuc_hdom_pred"] = round(float(np.mean(nuc_hdom_p_vals)) if nuc_hdom_p_vals else 0.0, 4)
+            res["val_nuc_hdom_tea"] = round(float(np.mean(nuc_hdom_t_vals)) if nuc_hdom_t_vals else 0.0, 4)
         with open(self.run / "eval.jsonl", "a", encoding="utf-8") as f:
             f.write(json.dumps(res) + "\n")
         if score < self.best_val:
@@ -2259,6 +2504,12 @@ def build_argparser() -> argparse.ArgumentParser:
         type=float,
         default=0.45,
         help="Wave-5.4 Beer-Lambert Macenko C_H nuclear DoG prominence, chromatin rim, q92(C_H) & H/E loss weight (0.0 glass grad)",
+    )
+    ap.add_argument(
+        "--w-nuc-dice",
+        type=float,
+        default=0.0,
+        help="Wave-5.6 SoftNuclearDominanceDiceLoss weight lifting paired_nuclear_dice_tol2 & h_dominant_frac (0.0 glass grad, 0 ONNX inference ops)",
     )
     ap.add_argument("--lambda-feat", type=float, default=0.5)
     ap.add_argument("--lambda-temp", type=float, default=0.5)

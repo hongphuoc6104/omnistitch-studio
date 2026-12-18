@@ -20,10 +20,15 @@ from tools.vs_methods.he_cut.distill_realtime import (  # noqa: E402
     BeerLambertHematoxylinProminenceLoss,
     BeerLambertODGradHaarLoss,
     RealtimeDistillTrainer,
+    SoftNuclearDominanceDiceLoss,
     build_argparser as build_distill_argparser,
     load_student,
     tissue_log_lapvar_loss,
     verify_fp16_stability,
+)
+from tools.vs_methods.he_cut.downstream_parity import (  # noqa: E402
+    _tolerant_dice,
+    extract_nuclear_morphometry,
 )
 from tools.vs_methods.he_cut.networks import ResnetGenerator  # noqa: E402
 from tools.vs_methods.he_cut.sr_net import build_sr_generator  # noqa: E402
@@ -590,6 +595,167 @@ class TestDistillSharpnessAndSRv33(unittest.TestCase):
             # Frozen 4X base must remain bit-unchanged after training steps!
             for p_g, p_ref in zip(tr_sr.G.frozen_4x_base.parameters(), new_base.parameters()):
                 self.assertEqual(float((p_g.detach() - p_ref.detach()).abs().max().item()), 0.0)
+
+    def test_soft_nuclear_dominance_dice_loss_bf16_zero_glass_grad_and_e2e_distill(self) -> None:
+        torch.manual_seed(606)
+        crit = SoftNuclearDominanceDiceLoss(mag="10X")
+        target_m11, m_tis, m_glass = _make_synthetic_he_half_glass_half_tissue(96, 96)
+
+        # 1) Identical target -> exact zero loss & unit soft Dice
+        l_id, logs_id = crit(target_m11, target_m11, m_tissue=m_tis, m_glass=m_glass)
+        self.assertAlmostEqual(float(l_id.item()), 0.0, places=5)
+        self.assertAlmostEqual(logs_id["nuc_dice_soft"], 1.0, places=5)
+        self.assertAlmostEqual(logs_id["nuc_hdom_l1"], 0.0, places=5)
+
+        # 2) Washed-out student (pink-diluted blurred nuclei) -> strong loss, exact 0.0 glass grad
+        t_np = ((target_m11[0].permute(1, 2, 0).numpy() + 1.0) * 0.5).astype(np.float32)
+        wash_np = cv2.GaussianBlur(t_np, (5, 5), 1.4)
+        wash_np[:, 48:] = 0.55 * wash_np[:, 48:] + 0.45 * np.array([0.82, 0.50, 0.70], dtype=np.float32)
+        wash_np[:, :46] = t_np[:, :46]
+        pred_m11 = (torch.from_numpy(wash_np.transpose(2, 0, 1)).unsqueeze(0) * 2.0 - 1.0).requires_grad_(True)
+
+        l_w, logs_w = crit(pred_m11, target_m11, m_tissue=m_tis, m_glass=m_glass)
+        l_w.backward()
+        self.assertGreater(float(l_w.item()), 0.10)
+        self.assertLess(logs_w["nuc_dice_soft"], 0.85)
+        self.assertGreater(logs_w["nuc_hdom_l1"], 0.02)
+        assert pred_m11.grad is not None
+        self.assertEqual(float(pred_m11.grad[:, :, :, :46].abs().max().item()), 0.0)
+        # Per-pixel grad exceeds pixelwise L1 scale (3.6e-5 on 96x96x3) strictly inside tissue
+        self.assertGreater(float(pred_m11.grad[:, :, 6:90, 52:90].abs().max().item()), 5e-5)
+
+        # 3) +/-1 px shift tolerance keeps soft tolerant Dice high
+        shifted = torch.roll(target_m11, shifts=(1, 0), dims=(-2, -1))
+        m_tis_shift = m_tis.clone()
+        m_tis_shift[:, :, :, :52] = 0.0
+        _, logs_shift = crit(shifted, target_m11, m_tissue=m_tis_shift, m_glass=m_glass)
+        self.assertGreater(logs_shift["nuc_dice_soft"], 0.90)
+
+        # 4) Glass-only & extreme dark OD=3.5 fold stay finite with 0 glass grad
+        g_only = torch.full((1, 3, 64, 64), 0.44, requires_grad=True)
+        lg, _ = crit(g_only, g_only.detach(), m_tissue=torch.zeros(1, 1, 64, 64), m_glass=torch.ones(1, 1, 64, 64))
+        lg.backward()
+        self.assertEqual(float(lg.item()), 0.0)
+        assert g_only.grad is not None
+        self.assertEqual(float(g_only.grad.abs().max().item()), 0.0)
+
+        dark_fold = torch.full_like(target_m11, -1.0, requires_grad=True)
+        ld, _ = crit(dark_fold, target_m11, m_tissue=m_tis, m_glass=m_glass)
+        ld.backward()
+        self.assertTrue(bool(torch.isfinite(ld).item()))
+        assert dark_fold.grad is not None
+        self.assertTrue(bool(torch.isfinite(dark_fold.grad).all().item()))
+
+        # 5) BF16 autocast safety (never triggers torch.quantile BF16 RuntimeError)
+        pred_fp = pred_m11.detach().clone().requires_grad_(True)
+        l_fp, logs_fp = crit(pred_fp, target_m11, m_tissue=m_tis, m_glass=m_glass)
+        pred_bf = pred_m11.detach().clone().requires_grad_(True)
+        with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16, enabled=True):
+            l_bf, logs_bf = crit(pred_bf, target_m11, m_tissue=m_tis, m_glass=m_glass)
+        l_bf.backward()
+        self.assertEqual(l_bf.dtype, torch.float32)
+        self.assertAlmostEqual(float(l_bf.item()), float(l_fp.item()), places=5)
+        self.assertAlmostEqual(logs_bf["nuc_dice_soft"], logs_fp["nuc_dice_soft"], places=5)
+        assert pred_bf.grad is not None
+        self.assertTrue(bool(torch.isfinite(pred_bf.grad).all().item()))
+
+        # 6) Causal proof on real downstream_parity.py metrics (lifts paired_nuclear_dice_tol2 & h_dominant_frac)
+        def _to_u8(t_bchw: torch.Tensor) -> np.ndarray:
+            return np.clip((t_bchw[0].detach().permute(1, 2, 0).numpy() + 1.0) * 127.5, 0.0, 255.0).astype(np.uint8)
+
+        # Build realistic 10X H&E patch with discrete r=4 px epithelial nuclei (area ~50 px inside [12, 260])
+        real_np = np.full((96, 96, 3), 0.72, dtype=np.float32)
+        real_np[:, 32:] = np.array([0.82, 0.50, 0.70], dtype=np.float32)
+        for cy in (16, 34, 52, 70, 82):
+            for cx in (46, 64, 82):
+                cv2.circle(real_np, (cx, cy), 4, (0.24, 0.16, 0.48), -1)
+        real_t = torch.from_numpy(real_np.transpose(2, 0, 1)).unsqueeze(0) * 2.0 - 1.0
+        mt_real = torch.zeros((1, 1, 96, 96), dtype=torch.float32)
+        mt_real[:, :, :, 32:] = 1.0
+        mg_real = 1.0 - mt_real
+
+        # Heavily pink-washed student misses most nuclei on extract_nuclear_morphometry
+        washed_np = cv2.GaussianBlur(real_np, (7, 7), 1.8)
+        washed_np[:, 32:] = 0.30 * washed_np[:, 32:] + 0.70 * np.array([0.82, 0.50, 0.70], dtype=np.float32)
+        washed_np[:, :30] = real_np[:, :30]
+        washed_t = torch.from_numpy(washed_np.transpose(2, 0, 1)).unsqueeze(0) * 2.0 - 1.0
+
+        tea_nm = extract_nuclear_morphometry(_to_u8(real_t), mag="10X", return_mask=True)
+        pre_nm = extract_nuclear_morphometry(_to_u8(washed_t), mag="10X", return_mask=True)
+        self.assertGreaterEqual(tea_nm["nuclear_count"], 8)
+        dice_before = _tolerant_dice(pre_nm["nuclear_mask"], tea_nm["nuclear_mask"], tol_px=2)
+        self.assertLess(dice_before, 0.50)
+
+        opt_var = washed_t.clone().requires_grad_(True)
+        opt = torch.optim.Adam([opt_var], lr=0.06)
+        for _ in range(25):
+            opt.zero_grad()
+            l_opt, _ = crit(opt_var, real_t, m_tissue=mt_real, m_glass=mg_real)
+            l_opt.backward()
+            opt.step()
+            with torch.no_grad():
+                opt_var.clamp_(-1.0, 1.0)
+
+        post_nm = extract_nuclear_morphometry(_to_u8(opt_var), mag="10X", return_mask=True)
+        dice_after = _tolerant_dice(post_nm["nuclear_mask"], tea_nm["nuclear_mask"], tol_px=2)
+        self.assertGreater(dice_after, dice_before + 0.25)
+        self.assertGreater(post_nm["h_dominant_frac"], pre_nm["h_dominant_frac"] + 0.03)
+
+        # 7) CLI default (--w-nuc-dice 0.0) & E2E trainer run with --w-nuc-dice 0.45 (0 extra inference params)
+        with tempfile.TemporaryDirectory(prefix="test_w56_nuc_dice_") as tmp:
+            root = Path(tmp)
+            bank = root / "bank"
+            bank.mkdir(parents=True)
+            t_u8 = _to_u8(target_m11)[:64, :64]
+            np.save(bank / "train_tho.npy", np.stack([t_u8] * 2, axis=0))
+            np.save(bank / "val_tho.npy", np.stack([t_u8] * 2, axis=0))
+
+            teacher = ResnetGenerator(ngf=16, n_blocks=2, antialias=True).eval()
+            with torch.no_grad():
+                for m in reversed(list(teacher.modules())):
+                    if isinstance(m, torch.nn.Conv2d) and m.out_channels == 3 and m.bias is not None:
+                        m.bias.copy_(torch.tensor([0.35, -0.35, 0.30]))
+                        m.weight.mul_(3.5)
+                        break
+            t_ckpt = root / "teacher_10x.pth"
+            torch.save(
+                {"it": 5000, "G_ema": teacher.state_dict(), "args": {"ngf": 16, "n_blocks": 2, "antialias": 1}},
+                t_ckpt,
+            )
+
+            ap = build_distill_argparser()
+            a_def = ap.parse_args(
+                [
+                    "--arch", "micro_webgpu", "--mag", "10X",
+                    "--teacher-ckpt", str(t_ckpt), "--bank-dir", str(bank),
+                    "--run-dir", str(root / "run_def"), "--iters", "1", "--batch", "2",
+                    "--crop", "64", "--dust-lock", "0", "--amp", "0", "--workers", "0",
+                    "--log-every", "1", "--eval-every", "1", "--ckpt-every", "1",
+                    "--onnx-h", "64", "--onnx-w", "64",
+                ]
+            )
+            self.assertEqual(a_def.w_nuc_dice, 0.0)
+
+            a_on = ap.parse_args(
+                [
+                    "--arch", "micro_webgpu", "--mag", "10X",
+                    "--teacher-ckpt", str(t_ckpt), "--bank-dir", str(bank),
+                    "--run-dir", str(root / "run_on"), "--iters", "1", "--batch", "2",
+                    "--crop", "64", "--dust-lock", "0", "--w-nuc-dice", "0.45",
+                    "--amp", "0", "--workers", "0", "--log-every", "1", "--eval-every", "1",
+                    "--ckpt-every", "1", "--onnx-h", "64", "--onnx-w", "64",
+                ]
+            )
+            exp_def = RealtimeDistillTrainer(a_def).fit()
+            exp_on = RealtimeDistillTrainer(a_on).fit()
+            self.assertEqual(exp_def["params"], exp_on["params"])
+            log_on = json.loads((root / "run_on" / "log.jsonl").read_text(encoding="utf-8").strip().splitlines()[-1])
+            eval_on = json.loads((root / "run_on" / "eval.jsonl").read_text(encoding="utf-8").strip().splitlines()[-1])
+            self.assertIn("nuc_dice", log_on)
+            self.assertIn("nuc_dice_soft", log_on)
+            self.assertIn("nuc_hdom_l1", log_on)
+            self.assertIn("val_nuc_dice_soft", eval_on)
+            self.assertGreaterEqual(log_on["nuc_dice"], 0.0)
 
 
 if __name__ == "__main__":
