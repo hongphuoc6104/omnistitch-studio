@@ -2381,9 +2381,11 @@ class TrackBTrainer:
             s2_nce = 0.0
             if self.patch_nce_mlp is not None and self.opt_nce is not None:
                 with torch.no_grad(), self._amp_ctx():
-                    v_rgb = out_burn["virt_he_01"].float().clamp(0.0, 1.0)
-                    v_lum3 = (0.299 * v_rgb[:, 0:1] + 0.587 * v_rgb[:, 1:2] + 0.114 * v_rgb[:, 2:3]).expand(-1, 3, -1, -1)
-                    _, q2, q4, q8, _ = self.panoptic_net.encode(v_lum3)
+                    ch_b = out_burn["stain_mu_ch"].float().clamp(0.0, 2.8)
+                    ce_b = out_burn["stain_mu_ce"].float().clamp(0.0, 2.8)
+                    i0_lum_b = (0.299 * i0_real_b[:, 0:1] + 0.587 * i0_real_b[:, 1:2] + 0.114 * i0_real_b[:, 2:3]).detach()
+                    v_dry_lum3_b = (i0_lum_b * torch.pow(10.0, -(0.34 * ch_b + 0.12 * ce_b))).clamp(0.0, 1.0).expand(-1, 3, -1, -1)
+                    _, q2, q4, q8, _ = self.panoptic_net.encode(v_dry_lum3_b)
                     k_feats = [out_burn["enc_f2"].detach(), out_burn["enc_f4"].detach(), out_burn["enc_f8"].detach()]
                     q_feats = [q2.detach(), q4.detach(), q8.detach()]
                 self.opt_nce.zero_grad(set_to_none=True)
@@ -2538,12 +2540,28 @@ class TrackBTrainer:
                     lambda_swd=self.cfg.lambda_kaiko_swd,
                 )
 
-            # Luminance-Manifold Multi-Layer ConvNeXt-V2 PatchNCE (taps f2/f4/f8, skipping raw f1 per LAW-03!)
+            # Dry-Mass Optical Transmittance Multi-Layer ConvNeXt-V2 PatchNCE (taps f2/f4/f8, skipping raw f1 per LAW-03!).
+            # Freezes panoptic_net parameters & dropout during query encode so gradients update ONLY stain_od_head
+            # and never erase Wave-5.1 R-B Mie dispersion filters or invert Green-band Eosin stroma!
             l_patch_nce = torch.zeros((), device=self.device, dtype=torch.float32)
             if self.patch_nce_mlp is not None and self.cfg.lambda_patch_nce > 0.0:
-                v_rgb = out_real_a1["virt_he_01"].float().clamp(0.0, 1.0)
-                v_lum3 = (0.299 * v_rgb[:, 0:1] + 0.587 * v_rgb[:, 1:2] + 0.114 * v_rgb[:, 2:3]).expand(-1, 3, -1, -1)
-                _, q2, q4, q8, _ = self.panoptic_net.encode(v_lum3)
+                ch_q = out_real_a1["stain_mu_ch"].float().clamp(0.0, 2.8)
+                ce_q = out_real_a1["stain_mu_ce"].float().clamp(0.0, 2.8)
+                i0_lum = (0.299 * i0_real_b[:, 0:1] + 0.587 * i0_real_b[:, 1:2] + 0.114 * i0_real_b[:, 2:3]).detach()
+                v_dry_lum3 = (i0_lum * torch.pow(10.0, -(0.34 * ch_q + 0.12 * ce_q))).clamp(0.0, 1.0).expand(-1, 3, -1, -1)
+
+                saved_req = [(p, p.requires_grad) for p in self.panoptic_net.parameters()]
+                was_tr = self.panoptic_net.training
+                try:
+                    self.panoptic_net.eval()
+                    for p, _ in saved_req:
+                        p.requires_grad_(False)
+                    _, q2, q4, q8, _ = self.panoptic_net.encode(v_dry_lum3)
+                finally:
+                    for p, req in saved_req:
+                        p.requires_grad_(req)
+                    self.panoptic_net.train(was_tr)
+
                 k_feats = [out_real_a1["enc_f2"].detach(), out_real_a1["enc_f4"].detach(), out_real_a1["enc_f8"].detach()]
                 l_patch_nce, _ = compute_multilayer_patchnce(
                     [q2, q4, q8],

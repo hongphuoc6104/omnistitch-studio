@@ -1132,19 +1132,39 @@ class DryBridgeCGenTrainer:
         return out.to(dtype=x_01.dtype)
 
     def _extract_pfm_spatial_taps(self, fake_m11: torch.Tensor) -> List[torch.Tensor]:
-        """Extract differentiable frozen `Kaiko` spatial maps from `self.disc` for Cross-Modal NCE."""
+        """Backward-compatible wrapper returning frozen `Kaiko` spatial maps from `self.disc`."""
+        dummy_s8 = fake_m11.new_zeros((fake_m11.shape[0], 1, max(1, fake_m11.shape[-2] // 8), max(1, fake_m11.shape[-1] // 8)))
+        dummy_s16 = fake_m11.new_zeros((fake_m11.shape[0], 1, max(1, fake_m11.shape[-2] // 16), max(1, fake_m11.shape[-1] // 16)))
+        dummy_m = fake_m11.new_ones((fake_m11.shape[0], 1, fake_m11.shape[-2], fake_m11.shape[-1]))
+        taps, _, _ = self._extract_pfm_spatial_taps_and_crop_enc(fake_m11, dummy_s8, dummy_s16, dummy_m)
+        return taps
+
+    def _extract_pfm_spatial_taps_and_crop_enc(
+        self,
+        fake_m11: torch.Tensor,
+        s8: torch.Tensor,
+        s16: torch.Tensor,
+        m_tis: torch.Tensor,
+    ) -> Tuple[List[torch.Tensor], List[torch.Tensor], torch.Tensor]:
+        """Extract frozen `Kaiko` spatial maps and crop `(s8, s16, m_tis)` to the exact same FOV."""
         if not self._xnce_pfm_indices:
-            return [fake_m11, F.avg_pool2d(fake_m11, kernel_size=2, stride=2)]
+            return [fake_m11, F.avg_pool2d(fake_m11, kernel_size=2, stride=2)], [s8, s16], m_tis
         # Reuse `disc`'s frozen backbone without detaching `fake_m11` so G receives NCE gradients
+        split_out: Mapping[str, Any] = {}
         if hasattr(self.disc, "forward_split"):
             split_out = self.disc.forward_split(fake_m11, return_tokens=True, stochastic=False)
             raw_maps = split_out.get("kaiko_tokens") or split_out.get("feat_maps_detached") or []
         else:
             raw_maps = []
-        taps: List[torch.Tensor] = []
-        for idx in self._xnce_pfm_indices:
-            taps.append(raw_maps[min(idx, len(raw_maps) - 1)])
-        return taps
+        taps = [raw_maps[min(idx, len(raw_maps) - 1)] for idx in self._xnce_pfm_indices]
+        meta = split_out.get("view_meta") if isinstance(split_out, Mapping) else None
+        if isinstance(meta, Mapping) and meta.get("y0") is not None and meta.get("x0") is not None:
+            y0, x0, s = int(meta["y0"]), int(meta["x0"]), int(meta.get("crop_size") or 224)
+            s8_c = s8[..., y0 // 8 : (y0 + s) // 8, x0 // 8 : (x0 + s) // 8]
+            s16_c = s16[..., y0 // 16 : (y0 + s) // 16, x0 // 16 : (x0 + s) // 16]
+            m_c = m_tis[..., y0 : y0 + s, x0 : x0 + s]
+            return taps, [s8_c, s16_c], m_c
+        return taps, [s8, s16], m_tis
 
     def train_step(
         self,
@@ -1196,11 +1216,16 @@ class DryBridgeCGenTrainer:
         if phase == "phase0_burnin":
             self.opt_fm.zero_grad(set_to_none=True)
             with torch.amp.autocast(device_type=self.device.type, dtype=amp_dtype, enabled=use_amp):
-                pfm_taps_det = [t.detach() for t in self._extract_pfm_spatial_taps(fake_det_m11)]
+                pfm_taps_det, enc_k_det, m_tis_det_c = self._extract_pfm_spatial_taps_and_crop_enc(
+                    fake_det_m11,
+                    out_a_det["s8"].detach(),
+                    out_a_det["s16"].detach(),
+                    out_a_det["m_tissue"],
+                )
                 xnce_val, xnce_logs = self.xnce_loss(
-                    pfm_taps_det,
-                    [out_a_det["s8"].detach(), out_a_det["s16"].detach()],
-                    m_tissue=out_a_det["m_tissue"],
+                    [t.detach() for t in pfm_taps_det],
+                    enc_k_det,
+                    m_tissue=m_tis_det_c,
                     detach_keys=True,
                 )
             xnce_val.backward()
@@ -1263,11 +1288,16 @@ class DryBridgeCGenTrainer:
             )
 
             # 2. Zero-Domain-Shift Cross-Modal Semantic PatchNCE (`PFM(fake_he) <-> E_C(x_unst)`)
-            pfm_taps = self._extract_pfm_spatial_taps(fake_m11)
+            pfm_taps, enc_k_xnce, m_tis_xnce = self._extract_pfm_spatial_taps_and_crop_enc(
+                fake_m11,
+                out_a["s8"],
+                out_a["s16"],
+                m_tis_fake,
+            )
             loss_xnce, xnce_logs = self.xnce_loss(
                 pfm_taps,
-                [out_a["s8"], out_a["s16"]],
-                m_tissue=m_tis_fake,
+                enc_k_xnce,
+                m_tissue=m_tis_xnce,
                 d_dry=out_a["d_dry"],
                 od_total_pred=(out_a["c_h"] + out_a["c_e"]),
                 detach_keys=(phase == "phase1_lp"),
@@ -1494,6 +1524,12 @@ class DryBridgeCGenTrainer:
             (k, v.detach().cpu().clone())
             for k, v in (self.ema.shadow if self.ema.initialized else self.model.state_dict()).items()
         )
+        if self.lp_snapshot_sd is None and (out_dir / "ckpt_lp_final.pt").is_file():
+            lp_ck = torch.load(out_dir / "ckpt_lp_final.pt", map_location="cpu", weights_only=True)
+            lp_ema = lp_ck.get("ema_state_dict", {})
+            self.lp_snapshot_sd = (
+                lp_ema.get("shadow") if lp_ema.get("initialized") else lp_ck.get("model_state_dict")
+            )
         lp_sd = self.lp_snapshot_sd if self.lp_snapshot_sd is not None else ft_sd
         wiseft_sd = blend_cgen_wiseft_checkpoints(
             self.parent_encoder_sd,
@@ -1514,8 +1550,10 @@ class DryBridgeCGenTrainer:
             wiseft_path,
         )
 
-        # Quick Phase-3 LOPO-CRC calibration summary on validation source
-        val_summary = self._run_phase3_conformal_eval(val_source, wiseft_sd, out_dir)
+        # Phase-3 LOPO-CRC calibration across all non-test patient clusters (`train + val`, LAW-01 safe)
+        val_summary = self._run_phase3_conformal_eval(
+            val_source, wiseft_sd, out_dir, extra_cal_sources=[train_source]
+        )
         self._save_val_preview_png(val_source, out_dir, self.step_count, state_override=wiseft_sd, tag="wiseft_final")
         return {
             "final_step": int(self.step_count),
@@ -1580,40 +1618,92 @@ class DryBridgeCGenTrainer:
         val_source: _DirectoryOrSyntheticBatchSource,
         wiseft_sd: Mapping[str, torch.Tensor],
         out_dir: Path,
+        extra_cal_sources: Optional[Sequence[_DirectoryOrSyntheticBatchSource]] = None,
     ) -> Dict[str, Any]:
         orig_sd = OrderedDict((k, v.detach().clone()) for k, v in self.model.state_dict().items())
         was_train = self.model.training
         self.model.load_state_dict(wiseft_sd, strict=True)
         self.model.eval()
         try:
+            sources = list(extra_cal_sources or []) + [val_source]
             z_a_list: List[torch.Tensor] = []
             z_b_list: List[torch.Tensor] = []
             od_q90_list: List[float] = []
             err_list: List[float] = []
             pat_list: List[str] = []
-            n_batches = 2 if self.cfg.smoke_test else 6
-            for _ in range(n_batches):
-                batch = val_source.next_batch(self.device)
-                ua: torch.Tensor = batch["dry_view_a"]  # type: ignore[assignment]
-                ub: torch.Tensor = batch["dry_view_b"]  # type: ignore[assignment]
-                h3: torch.Tensor = batch["homography_3x3"]  # type: ignore[assignment]
-                pids: List[str] = batch["patient_ids"]  # type: ignore[assignment]
+            pix_err_list: List[float] = []
+            pix_std_list: List[float] = []
 
+            by_pat: Dict[str, Tuple[_DirectoryOrSyntheticBatchSource, List[Path]]] = {}
+            for src in sources:
+                pool = src.unstained_files if src.unstained_files else src.he_files
+                for fpath, ptok in pool:
+                    by_pat.setdefault(ptok, (src, []))[1].append(fpath)
+
+            eval_batches: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, List[str]]] = []
+            if len(by_pat) >= 4 and not self.cfg.smoke_test:
+                csz = int(self.cfg.crop_size)
+                chosen_items: List[Tuple[_DirectoryOrSyntheticBatchSource, Path, str]] = []
+                rng_c = np.random.default_rng(int(self.cfg.seed) + 91)
+                for ptok in sorted(by_pat):
+                    src_p, plist = by_pat[ptok]
+                    picks = rng_c.choice(len(plist), size=min(2, len(plist)), replace=False)
+                    for idx_p in picks:
+                        chosen_items.append((src_p, plist[int(idx_p)], ptok))
+                bsz_eval = max(4, min(int(self.cfg.batch_size), 16))
+                for i in range(0, len(chosen_items), bsz_eval):
+                    chunk = chosen_items[i : i + bsz_eval]
+                    if len(chunk) < 2:
+                        continue
+                    src0 = chunk[0][0]
+                    crops = src0._sample_crops_parallel([(p, pt) for _, p, pt in chunk], csz, self.device)
+                    if not src0.unstained_files:
+                        from .trainer import stainblind_he_to_dry_bridge
+
+                        ua_b = stainblind_he_to_dry_bridge(crops, training=False)
+                    else:
+                        ua_b = crops
+                    h3_b = sample_projective_homography_3x3(ua_b.shape[0], csz, csz, device=self.device)
+                    wu, vu = warp_tensor_homography_3x3(ua_b, h3_b)
+                    gj = 0.92 + 0.14 * torch.rand((ua_b.shape[0], 1, 1, 1), device=self.device)
+                    bg = (0.71 * gj).clamp(0.0, 1.0).expand_as(ua_b)
+                    ub_b = torch.where(vu > 0.5, (wu * gj).clamp(0.0, 1.0), bg)
+                    eval_batches.append((ua_b, ub_b, h3_b, [pt for _, _, pt in chunk]))
+            else:
+                n_batches = 2 if self.cfg.smoke_test else 6
+                for _ in range(n_batches):
+                    batch = val_source.next_batch(self.device)
+                    eval_batches.append(
+                        (
+                            batch["dry_view_a"],  # type: ignore[arg-type]
+                            batch["dry_view_b"],  # type: ignore[arg-type]
+                            batch["homography_3x3"],  # type: ignore[arg-type]
+                            batch["patient_ids"],  # type: ignore[arg-type]
+                        )
+                    )
+
+            for ua, ub, h3, pids in eval_batches:
                 oa = self.model(ua, input_range="01", i0_mode="clinical_wb")
                 ob = self.model(ub, input_range="01", i0_mode="clinical_wb")
                 wc_a, val_ov = warp_tensor_homography_3x3(oa["conc_2ch"].float(), h3, oa["tau_gate"].float())
+                wv_a, _ = warp_tensor_homography_3x3(oa["var_od_total"].float(), h3)
                 m_ov = (val_ov * ob["tau_gate"].float()).clamp(0.0, 1.0)
                 mae_map = (wc_a - ob["conc_2ch"].float()).abs().mean(dim=1, keepdim=True)
+                std_pair = torch.sqrt(0.5 * (wv_a + ob["var_od_total"].float()).clamp_min(1e-6))
                 z_a_list.append(oa["z_shared"].float().cpu())
                 z_b_list.append(ob["z_shared"].float().cpu())
-                for b in range(ua.shape[0]):
-                    vmap = oa["var_od_total"][b, 0].float()
-                    tmask = oa["m_tissue"][b, 0].float() > 0.35
+                for b_i in range(ua.shape[0]):
+                    vmap = oa["var_od_total"][b_i, 0].float()
+                    tmask = oa["m_tissue"][b_i, 0].float() > 0.35
                     vals = vmap[tmask] if bool(tmask.any()) else vmap.reshape(-1)
                     od_q90_list.append(float(torch.quantile(vals, 0.90).item()))
-                    denom = float(m_ov[b].sum().clamp_min(1.0).item())
-                    e_b = float((m_ov[b] * mae_map[b]).sum().item() / denom)
+                    denom = float(m_ov[b_i].sum().clamp_min(1.0).item())
+                    e_b = float((m_ov[b_i] * mae_map[b_i]).sum().item() / denom)
                     err_list.append(min(1.0, max(0.0, e_b)))
+                    ov_sel = m_ov[b_i, 0] > 0.5
+                    if bool(ov_sel.any()):
+                        pix_err_list.extend(mae_map[b_i, 0][ov_sel][::16].cpu().numpy().tolist())
+                        pix_std_list.extend(std_pair[b_i, 0][ov_sel][::16].cpu().numpy().tolist())
                 pat_list.extend(pids)
 
             summary = calibrate_hybrid_lopo_conformal(
@@ -1622,6 +1712,8 @@ class DryBridgeCGenTrainer:
                 var_od_q90=od_q90_list,
                 errors=err_list,
                 patient_ids=pat_list,
+                pixel_abs_errors=pix_err_list if pix_err_list else None,
+                pixel_stds=pix_std_list if pix_std_list else None,
                 alpha=self.cfg.conformal_alpha,
                 eval_alphas=(0.05, 0.10),
                 seed=self.cfg.seed,

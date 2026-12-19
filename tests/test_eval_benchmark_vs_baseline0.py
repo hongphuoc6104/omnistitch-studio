@@ -33,9 +33,19 @@ from trust_histology.eval import (
     run_head_to_head_benchmark,
 )
 from trust_histology.eval.benchmark_vs_baseline0 import (
+    WAVE5_SIX_COLUMN_TITLES,
+    _run_stainer_batch,
     _synthesize_realistic_canvas,
+    compute_sealed_phikonv2_feature_metrics,
+    load_track_a_10x,
+    load_track_b_10x,
+    load_track_c_hybrid_10x,
     main as benchmark_cli_main,
+    render_wave5_six_column_panel,
 )
+from trust_histology.track_a_bridge.models import OverlapStochasticBridgeNet
+from trust_histology.track_b_sim2real.models import BioSim2RealPanopticNet
+from trust_histology.track_c_foundation.cgen_models import DryBridgeLPFTGenNet
 
 
 class TestEvalBenchmarkVsBaseline0(unittest.TestCase):
@@ -462,6 +472,308 @@ class TestEvalBenchmarkVsBaseline0(unittest.TestCase):
         self.assertGreater(tb["vacuity_bg_vs_fg_gap"], 0.25)
         self.assertAlmostEqual(tb["vacuity_glass_mean"], 0.88, places=2)
         self.assertAlmostEqual(tb["vacuity_nuclear_fg_mean"], 0.55, places=2)
+
+
+    # ------------------------------------------------------------------ Wave-5 additions
+    def test_11_track_c_hybrid_loader_synthetic_and_checkpoint_roundtrip(self) -> None:
+        model, meta = load_track_c_hybrid_10x(None, device="cpu")
+        self.assertEqual(meta["checkpoint"], "synthetic_smoke")
+        self.assertEqual(meta["variant"], "tiny")
+        self.assertFalse(model.training)
+        self.assertTrue(all(not p.requires_grad for p in model.parameters()))
+        x = torch.rand(1, 3, 64, 64)
+        with torch.no_grad():
+            out = model(x, i0_mode="clinical_wb")
+        for key in ("rgb_wb_01", "c_h", "c_e", "var_od_total"):
+            self.assertIn(key, out)
+        self.assertEqual(tuple(out["rgb_wb_01"].shape), (1, 3, 64, 64))
+
+        with tempfile.TemporaryDirectory(prefix="hybrid_ckpt_") as tmp:
+            ckpt = Path(tmp) / "checkpoint_wiseft_final.pt"
+            torch.save(
+                {
+                    "step": 7,
+                    "model_state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+                    "config_json": json.dumps({"variant": "tiny", "mag": "10X"}),
+                },
+                ckpt,
+            )
+            loaded, lmeta = load_track_c_hybrid_10x(ckpt, "cpu", "base")
+            self.assertEqual(lmeta["checkpoint"], "checkpoint_wiseft_final.pt")
+            self.assertEqual(lmeta["step"], 7)
+            self.assertEqual(lmeta["variant"], "tiny")
+            self.assertTrue(lmeta["decoder_trained"])
+            self.assertIsInstance(loaded, DryBridgeLPFTGenNet)
+            k0 = next(iter(model.state_dict().keys()))
+            self.assertTrue(torch.equal(model.state_dict()[k0], loaded.state_dict()[k0]))
+
+            # Config without variant + wrong fallback variant arg must still resolve via retry
+            ckpt2 = Path(tmp) / "checkpoint_latest.pt"
+            base_sd = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            ema_sd = {k: v.clone() for k, v in base_sd.items()}
+            k_ema = next(k for k, v in ema_sd.items() if v.dtype.is_floating_point and v.numel() > 1)
+            ema_sd[k_ema] = ema_sd[k_ema] + 0.0625
+            torch.save(
+                {
+                    "step": 3,
+                    "model_state_dict": base_sd,
+                    "ema_state_dict": {"decay": 0.995, "initialized": True, "shadow": ema_sd},
+                },
+                ckpt2,
+            )
+            loaded_ema, meta2 = load_track_c_hybrid_10x(ckpt2, "cpu", "base")
+            self.assertEqual(meta2["variant"], "tiny")
+            self.assertTrue(meta2["used_ema"])
+            self.assertEqual(meta2["weights_key"], "ema_state_dict.shadow")
+            self.assertTrue(torch.equal(loaded_ema.state_dict()[k_ema], ema_sd[k_ema]))
+
+            bad = Path(tmp) / "bad.pt"
+            torch.save({"step": 1}, bad)
+            with self.assertRaises(ValueError):
+                load_track_c_hybrid_10x(bad)
+
+    def test_12_track_a_v2_v1_autodetect_and_track_b_prefers_panoptic_ema(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ab_ckpt_") as tmp:
+            root = Path(tmp)
+            for ver in ("v2", "v1"):
+                torch.manual_seed(11)
+                net = OverlapStochasticBridgeNet(
+                    mag="10X", base_ch=16, latent_ch=4, default_nfe=1, arch_version=ver
+                )
+                cfg = {
+                    k: v
+                    for k, v in net.get_model_config().items()
+                    if isinstance(v, (int, float, str, bool))
+                }
+                sd = {k: v.detach().cpu() for k, v in net.state_dict().items()}
+                cfg_no_arch = {k: v for k, v in cfg.items() if k != "arch_version"}
+                path = root / f"wiseft_track_a_{ver}.pt"
+                torch.save({"step": 5, "model_config": cfg_no_arch, "safe_state_dict": sd}, path)
+                loaded, meta = load_track_a_10x(path, device="cpu")
+                self.assertEqual(meta["arch_version"], ver)
+                self.assertEqual(loaded.arch_version, ver)
+                self.assertFalse(meta["used_ema"])
+
+            _, syn_meta = load_track_a_10x(None, synthetic=True, arch_version="v2")
+            self.assertEqual(syn_meta["arch_version"], "v2")
+
+            torch.manual_seed(12)
+            pan = BioSim2RealPanopticNet(base_ch=16, magnification="10X", dropout=0.0)
+            sd_net = {k: v.detach().cpu().clone() for k, v in pan.state_dict().items()}
+            sd_ema = {k: v.clone() for k, v in sd_net.items()}
+            k_float = next(k for k, v in sd_ema.items() if v.dtype.is_floating_point and v.numel() > 1)
+            sd_ema[k_float] = sd_ema[k_float] + 0.125
+            tb_path = root / "track_b_wiseft_final.pt"
+            torch.save(
+                {
+                    "config": {"base_ch": 16, "magnification": "10X"},
+                    "stage1_done": True,
+                    "stage2_step": 9,
+                    "panoptic_net": sd_net,
+                    "panoptic_ema": sd_ema,
+                },
+                tb_path,
+            )
+            tb_model, tb_meta = load_track_b_10x(tb_path, device="cpu")
+            self.assertTrue(tb_meta["used_ema"])
+            self.assertTrue(torch.equal(tb_model.state_dict()[k_float], sd_ema[k_float]))
+            self.assertFalse(torch.equal(tb_model.state_dict()[k_float], sd_net[k_float]))
+
+            # Legacy payload without panoptic_ema falls back to panoptic_net
+            legacy = root / "track_b_final.pt"
+            torch.save({"config": {"base_ch": 16}, "panoptic_net": sd_net}, legacy)
+            _, legacy_meta = load_track_b_10x(legacy, device="cpu")
+            self.assertFalse(legacy_meta["used_ema"])
+
+    def test_13_discovery_prefers_wave5_wiseft_checkpoints(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="discover_wiseft_") as tmp:
+            root = Path(tmp) / "lvtn_trust_calibrated_2026"
+            ta = root / "track_a_stochastic_bridge_10x"
+            tb = root / "track_b_sim2real_panoptic_10x"
+            tc = root / "track_c_hybrid_lpft_10x"
+            for d in (ta, tb, tc):
+                d.mkdir(parents=True)
+            (ta / "safe_weights_step_009000.pt").write_bytes(b"0")
+            (ta / "wiseft_track_a_final.pt").write_bytes(b"0")
+            (tb / "track_b_final.pt").write_bytes(b"0")
+            (tb / "track_b_wiseft_final.pt").write_bytes(b"0")
+            (tc / "checkpoint_latest.pt").write_bytes(b"0")
+            (tc / "checkpoint_wiseft_final.pt").write_bytes(b"0")
+            found = discover_default_eval_assets(weights_root=Path(tmp), eval_image_dir=Path(tmp))
+            self.assertTrue(str(found["track_a_ckpt"]).endswith("wiseft_track_a_final.pt"))
+            self.assertTrue(str(found["track_b_ckpt"]).endswith("track_b_wiseft_final.pt"))
+            self.assertTrue(str(found["track_c_hybrid_ckpt"]).endswith("checkpoint_wiseft_final.pt"))
+
+    def test_14_hybrid_runner_outputs_calibrated_uncertainty_map(self) -> None:
+        model, _ = load_track_c_hybrid_10x(None)
+        rng = np.random.default_rng(5)
+        crops = [rng.integers(60, 220, size=(48, 48, 3), dtype=np.uint8) for _ in range(2)]
+        dev = torch.device("cpu")
+        stoch = _run_stainer_batch("track_c_hybrid", model, crops, device=dev, seed=3, track_c_k=2)
+        again = _run_stainer_batch("track_c_hybrid", model, crops, device=dev, seed=3, track_c_k=2)
+        det = _run_stainer_batch(
+            "track_c_hybrid", model, crops, device=dev, seed=3, deterministic_track_a=True
+        )
+        self.assertEqual(tuple(stoch["rgb01"].shape), (2, 3, 48, 48))
+        self.assertEqual(stoch["unc_map"].shape, (2, 48, 48))
+        self.assertTrue(np.all(stoch["unc_map"] >= 0.0))
+        self.assertTrue(torch.allclose(stoch["rgb01"], again["rgb01"]))  # seeded => reproducible
+        self.assertIn("mc_var_mean", stoch)
+        self.assertEqual(det["uncertainty_target"], "od_total_std_mc_plus_het")
+        self.assertGreaterEqual(float(stoch["rgb01"].min()), 0.0)
+        self.assertLessEqual(float(stoch["rgb01"].max()), 1.0)
+
+    def test_15_render_wave5_six_column_panel_layout_and_cividis_row(self) -> None:
+        th = tw = 32
+        rng = np.random.default_rng(9)
+
+        def tiles(n: int) -> list:
+            return [rng.integers(0, 255, size=(th, tw, 3), dtype=np.uint8) for _ in range(n)]
+
+        unst, b0, ta, tb, hy, he = tiles(2), tiles(2), tiles(2), tiles(2), tiles(2), tiles(2)
+        unc = {k: [rng.random((th, tw)).astype(np.float32) for _ in range(2)] for k in ("track_a", "track_c_hybrid")}
+        with tempfile.TemporaryDirectory(prefix="panel_") as tmp:
+            out = Path(tmp) / "panel.png"
+            panel = render_wave5_six_column_panel(
+                unst, b0, ta, tb, hy, he, uncertainty_maps=unc, out_path=out
+            )
+            self.assertTrue(out.is_file())
+            self.assertEqual(panel.dtype, np.uint8)
+            self.assertEqual(panel.shape[1], 6 * tw + 5 * 2)
+            # header + 4 rows (sample0, unc0, sample1, unc1) + 3 inter-row gaps
+            self.assertEqual(panel.shape[0], 40 + 4 * th + 3 * 2)
+            plain = render_wave5_six_column_panel(unst, b0, ta, tb, hy, he)
+            self.assertEqual(plain.shape[0], 40 + 2 * th + 2)
+            self.assertTrue(np.array_equal(plain[40 : 40 + th, :tw], unst[0]))  # col 1 = unstained
+            self.assertTrue(np.array_equal(plain[40 : 40 + th, 5 * (tw + 2) :], he[0]))  # col 6 = real H&E
+            self.assertTrue(np.array_equal(plain[40 : 40 + th, 4 * (tw + 2) : 4 * (tw + 2) + tw], hy[0]))
+            # header is not blank (titles drawn)
+            self.assertLess(int(plain[:40].min()), 255)
+            # NaN/zero uncertainty maps must render cleanly with zero RuntimeWarning
+            nan_unc = {
+                "baseline0": [np.zeros((th, tw), dtype=np.float32)],
+                "track_c_hybrid": [np.full((th, tw), np.nan, dtype=np.float32)],
+            }
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", RuntimeWarning)
+                nan_panel = render_wave5_six_column_panel(
+                    unst[:1], b0[:1], ta[:1], tb[:1], hy[:1], he[:1], uncertainty_maps=nan_unc
+                )
+            self.assertEqual([w for w in caught if issubclass(w.category, RuntimeWarning)], [])
+            self.assertEqual(nan_panel.shape[0], 40 + 2 * th + 2)
+            # missing model tiles degrade to an n/a placeholder without raising
+            ph = render_wave5_six_column_panel(unst, b0, ta, tb, [], he)
+            self.assertEqual(ph.shape, plain.shape)
+            self.assertFalse(np.array_equal(ph[40 : 40 + th, 4 * (tw + 2) : 4 * (tw + 2) + tw], hy[0]))
+        self.assertEqual(len(WAVE5_SIX_COLUMN_TITLES), 6)
+        self.assertTrue(WAVE5_SIX_COLUMN_TITLES[4].startswith("5. Track C-Hybrid"))
+        with self.assertRaises(ValueError):
+            render_wave5_six_column_panel([], [], [], [], [], [])
+
+    def test_16_sealed_phikonv2_metrics_offline_mock_deterministic(self) -> None:
+        rng = np.random.default_rng(21)
+        real = [
+            np.clip(rng.normal([205, 120, 170], 18, size=(48, 48, 3)), 0, 255).astype(np.uint8)
+            for _ in range(6)
+        ]
+        close = [
+            np.clip(rng.normal([205, 120, 170], 18, size=(48, 48, 3)), 0, 255).astype(np.uint8)
+            for _ in range(6)
+        ]
+        far = [np.full((48, 48, 3), 250, dtype=np.uint8) for _ in range(6)]
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            res = compute_sealed_phikonv2_feature_metrics(
+                real, {"close": close, "far": far}, backend="mock", seed=4
+            )
+            res2 = compute_sealed_phikonv2_feature_metrics(
+                real, {"close": close, "far": far}, backend="mock", seed=4
+            )
+        self.assertEqual([w for w in caught if issubclass(w.category, RuntimeWarning)], [])
+        self.assertTrue(res["is_mock"])
+        self.assertTrue(res["law04_sealed_judge_isolated"])
+        self.assertEqual(res, res2)
+        self.assertEqual(res["n_real_he"], 6)
+        self.assertGreater(res["models"]["far"]["mmd2_vs_real_he"], res["models"]["close"]["mmd2_vs_real_he"])
+        self.assertGreater(
+            res["models"]["close"]["cosine_to_real_centroid"],
+            res["models"]["far"]["cosine_to_real_centroid"],
+        )
+        with self.assertRaises(ValueError):
+            compute_sealed_phikonv2_feature_metrics(real, {"x": close}, backend="bogus")
+        with self.assertRaises(ValueError):
+            compute_sealed_phikonv2_feature_metrics([], {"x": close}, backend="mock")
+
+    def test_17_full_synthetic_e2e_with_track_c_hybrid_five_axes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="bench_hybrid_") as tmp:
+            panel_path = Path(tmp) / "wave5_panel.png"
+            out_json = Path(tmp) / "hybrid.json"
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", RuntimeWarning)
+                cfg = BenchmarkConfig(
+                    synthetic=True,
+                    n_stain_pairs=1,
+                    n_repr_pairs=2,
+                    crop_size=64,
+                    neg_control_size=64,
+                    bigr_core_size=32,
+                    bigr_frame_size=64,
+                    track_a_k=2,
+                    track_a_nfe=1,
+                    output_json=str(out_json),
+                    include_track_c_hybrid=True,
+                    include_sealed_phikonv2=True,
+                    wave5_panel_path=str(panel_path),
+                )
+                res = run_head_to_head_benchmark(cfg)
+            runtime_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+            self.assertEqual(len(runtime_warns), 0, f"Unexpected RuntimeWarnings: {runtime_warns}")
+
+            expected = {"baseline0", "track_a", "track_b", "track_c_hybrid"}
+            self.assertEqual(set(res["axis1_optical_stain_fidelity"]["models"].keys()), expected)
+            self.assertEqual(set(res["axis2_overlap_equivariance_selective_risk"]["models"].keys()), expected)
+            self.assertEqual(set(res["axis3_negative_control_hallucination_safety"]["models"].keys()), expected)
+            hy1 = res["axis1_optical_stain_fidelity"]["models"]["track_c_hybrid"]
+            for key in ("w1_he_mean", "clean_glass_od_leak", "bigr_hue_invariance", "native_1to1_lapvar_raw"):
+                self.assertIn(key, hy1)
+            hy2 = res["axis2_overlap_equivariance_selective_risk"]["models"]["track_c_hybrid"]
+            for key in ("overlap_od_mae", "var_error_spearman", "aurc"):
+                self.assertIn(key, hy2)
+            self.assertEqual(hy2["uncertainty_target"], "od_total_std_mc_plus_het")
+            hy3 = res["axis3_negative_control_hallucination_safety"]["models"]["track_c_hybrid"]
+            self.assertEqual(set(hy3["controls"].keys()), {"clean_glass", "ghost_crypt", "anucleate_rbc"})
+            self.assertTrue(res["evaluation_protocol"]["track_c_hybrid_included"])
+            self.assertEqual(res["models_loaded"]["track_c_hybrid"]["checkpoint"], "synthetic_smoke")
+            self.assertIn("track_c_hybrid_vs_baseline0", res["head_to_head_summary"])
+
+            a5 = res["axis5_sealed_phikonv2_feature_metrics"]
+            self.assertTrue(a5["is_mock"])
+            self.assertEqual(set(a5["models"].keys()), expected)
+
+            self.assertTrue(panel_path.is_file())
+            self.assertEqual(json.loads(out_json.read_text(encoding="utf-8"))["schema_version"], res["schema_version"])
+            table = format_head_to_head_table(res)
+            self.assertIn(
+                "| Metric | Baseline 0 (ResNet-9) | Track A (Bridge) | Track B (Panoptic) | Track C-Hybrid (LP-FT + Conformal) |",
+                table,
+            )
+            self.assertIn("Axis 5 (Sealed Phikon-v2", table)
+
+            # Legacy default (hybrid not requested) must stay a 3-stainer schema
+            legacy = run_head_to_head_benchmark(
+                BenchmarkConfig(
+                    synthetic=True,
+                    n_stain_pairs=1,
+                    n_repr_pairs=2,
+                    crop_size=64,
+                    neg_control_size=64,
+                    bigr_core_size=32,
+                    bigr_frame_size=64,
+                )
+            )
+            self.assertNotIn("track_c_hybrid", legacy["axis1_optical_stain_fidelity"]["models"])
+            self.assertNotIn("axis5_sealed_phikonv2_feature_metrics", legacy)
+            self.assertFalse(legacy["evaluation_protocol"]["track_c_hybrid_included"])
 
 
 if __name__ == "__main__":

@@ -655,12 +655,36 @@ def _build_pathology_backbone(backbone_key: str, mock_backbone: bool) -> Tuple[n
                 False,
                 "kaiko_vitb8_hub",
             )
-        except Exception as exc:
-            LOGGER.warning(
-                "kaiko_vitb8 hub load unavailable (%s); falling back to deterministic BN-free conv pyramid.",
-                exc,
-            )
-            return _DeterministicMockBackbone(seed=202605), True, "offline_fallback"
+        except Exception as hub_exc:
+            try:
+                import timm  # type: ignore
+
+                model = timm.create_model(
+                    "hf-hub:1aurent/vit_base_patch8_224.kaiko_ai_towards_large_pathology_fms",
+                    pretrained=True,
+                    num_classes=0,
+                )
+                return (
+                    _TimmViTMultiTapAdapter(
+                        model,
+                        taps=(3, 6, 9, 12),
+                        input_size=224,
+                        mean=HALF_MEAN,
+                        std=HALF_STD,
+                    ),
+                    False,
+                    "kaiko_vitb8_hf_timm",
+                )
+            except Exception as exc:
+                if torch.cuda.is_available():
+                    raise RuntimeError(
+                        f"Failed to load real kaiko_vitb8 via torch.hub ({hub_exc}) and HF timm ({exc})"
+                    ) from exc
+                LOGGER.warning(
+                    "kaiko_vitb8 load unavailable (%s); falling back to deterministic BN-free conv pyramid.",
+                    exc,
+                )
+                return _DeterministicMockBackbone(seed=202605), True, "offline_fallback"
 
     if backbone_key in ("lunit_dino", "ctranspath"):
         try:

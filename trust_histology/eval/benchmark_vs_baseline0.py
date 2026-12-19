@@ -80,6 +80,7 @@ from trust_histology.track_b_sim2real.optics_sim2real import (
     beer_lambert_render_torch,
     beer_lambert_unmix_torch,
 )
+from trust_histology.track_c_foundation.cgen_models import DryBridgeLPFTGenNet
 from trust_histology.track_c_foundation.conformal_gate import compute_califuse_jsd
 from trust_histology.track_c_foundation.models import (
     DEFAULT_NESTED_DIMS,
@@ -121,6 +122,12 @@ class BenchmarkConfig:
     seed: int = 2026
     device: str = "cpu"
     synthetic: bool = False
+    # Wave-5 (auto-enabled when real checkpoint is present or passed; None keeps synthetic smoke 3-stainer)
+    track_c_hybrid_ckpt: Optional[str] = None
+    include_track_c_hybrid: Optional[bool] = None
+    track_c_hybrid_k: int = 2
+    include_sealed_phikonv2: bool = False
+    wave5_panel_path: Optional[str] = None
 
 
 def _default_weights_archive_root() -> Path:
@@ -134,6 +141,9 @@ def _pick_best_track_a_ckpt(track_a_dir: Path) -> Optional[Path]:
     """Select the newest Track A checkpoint (preferring step-tagged / last.pt over stale best)."""
     if not track_a_dir.is_dir():
         return None
+    wiseft_p = track_a_dir / "wiseft_track_a_final.pt"  # Wave-5 WiSE-FT blended v2 checkpoint
+    if wiseft_p.is_file():
+        return wiseft_p
     step_ckpts: List[Tuple[int, Path]] = []
     for p in track_a_dir.glob("safe_weights_step_*.pt"):
         m = _TRACK_A_STEP_RE.match(p.name)
@@ -153,9 +163,10 @@ def _pick_best_track_b_ckpt(track_b_dir: Path) -> Optional[Path]:
     """Select the newest Track B Stage-2 checkpoint, falling back to Stage-1."""
     if not track_b_dir.is_dir():
         return None
-    final_p = track_b_dir / "track_b_final.pt"
-    if final_p.is_file():
-        return final_p
+    for final_name in ("track_b_wiseft_final.pt", "track_b_final.pt"):
+        final_p = track_b_dir / final_name
+        if final_p.is_file():
+            return final_p
     step_ckpts: List[Tuple[int, Path]] = []
     for p in track_b_dir.glob("track_b_step_*.pt"):
         m = _TRACK_B_STEP_RE.match(p.name)
@@ -205,6 +216,15 @@ def discover_default_eval_assets(
     tb_ckpt = _pick_best_track_b_ckpt(lvtn_root / "track_b_sim2real_panoptic_10x")
     tc_cand = lvtn_root / "track_c_foundation_conformal_10x" / "checkpoint_latest.pt"
     tc_ckpt = tc_cand if tc_cand.is_file() else None
+    hy_ckpt: Optional[Path] = None
+    for hy_dir_name, hy_names in (
+        ("track_c_hybrid_lpft_10x", ("checkpoint_wiseft_final.pt", "checkpoint_latest.pt")),
+        ("track_c_foundation_conformal_10x", ("checkpoint_wiseft_final.pt",)),
+    ):
+        for hy_name in hy_names:
+            hy_cand = lvtn_root / hy_dir_name / hy_name
+            if hy_ckpt is None and hy_cand.is_file():
+                hy_ckpt = hy_cand
 
     tho_paths: List[Path] = []
     he_ref_path: Optional[Path] = None
@@ -281,6 +301,7 @@ def discover_default_eval_assets(
         "track_a_ckpt": str(ta_ckpt) if ta_ckpt is not None else None,
         "track_b_ckpt": str(tb_ckpt) if tb_ckpt is not None else None,
         "track_c_ckpt": str(tc_ckpt) if tc_ckpt is not None else None,
+        "track_c_hybrid_ckpt": str(hy_ckpt) if hy_ckpt is not None else None,
         "tho_images": tuple(str(p) for p in tho_paths),
         "input_resolution_status": input_resolution_status,
         "he_ref_image": str(he_ref_path) if he_ref_path is not None else None,
@@ -335,13 +356,22 @@ def load_track_a_10x(
     *,
     device: Union[str, torch.device] = "cpu",
     synthetic: bool = False,
+    arch_version: Optional[str] = None,
 ) -> Tuple[OverlapStochasticBridgeNet, Dict[str, Any]]:
-    """Load Track A (OverlapStochasticBridgeNet) EMA weights in eval() mode."""
+    """Load Track A (OverlapStochasticBridgeNet) EMA weights in eval() mode.
+
+    Auto-detects Wave-5 ``arch_version="v2"`` (``wiseft_track_a_final.pt`` / ``best_safe_weights.pt``)
+    vs. legacy ``"v1"`` checkpoints from ``model_config`` or (when absent) ``e_img.*`` state keys.
+    ``arch_version`` only overrides the synthetic smoke model.
+    """
     dev = torch.device(device)
     if synthetic or ckpt_path is None:
         torch.manual_seed(2027)
+        syn_kwargs: Dict[str, Any] = {}
+        if arch_version is not None:
+            syn_kwargs["arch_version"] = str(arch_version)
         model = OverlapStochasticBridgeNet(
-            mag="10X", base_ch=16, latent_ch=4, default_nfe=1
+            mag="10X", base_ch=16, latent_ch=4, default_nfe=1, **syn_kwargs
         ).to(dev).eval()
         for p in model.parameters():
             p.requires_grad_(False)
@@ -349,6 +379,7 @@ def load_track_a_10x(
             "name": "track_a_stochastic_bridge_10x",
             "checkpoint": "synthetic_smoke",
             "step": 0,
+            "arch_version": str(getattr(model, "arch_version", "v1")),
             "deterministic": False,
             "num_params": int(sum(p.numel() for p in model.parameters())),
         }
@@ -356,13 +387,16 @@ def load_track_a_10x(
     cp = Path(ckpt_path)
     payload = _torch_load_safe(cp)
     model_cfg = dict(payload.get("model_config", {}))
-    model = OverlapStochasticBridgeNet(**model_cfg)
     sd = payload.get("ema_safe_state_dict") or payload.get("safe_state_dict")
     if sd is None:
         raise ValueError(f"Track A checkpoint {cp.name} missing safe_state_dict")
+    if "arch_version" not in model_cfg:
+        has_v2 = any(str(k).startswith("e_img.") for k in sd.keys())
+        model_cfg["arch_version"] = "v2" if has_v2 else "v1"
+    model = OverlapStochasticBridgeNet(**model_cfg)
     model.load_state_dict(sd, strict=True)
     step = int(payload.get("step", 0))
-    used_ema = bool(payload.get("ema_safe_state_dict") is not None)
+    used_ema = bool(payload.get("ema_safe_state_dict"))
     del payload
     model = model.to(dev).eval()
     for p in model.parameters():
@@ -371,6 +405,7 @@ def load_track_a_10x(
         "name": "track_a_stochastic_bridge_10x",
         "checkpoint": cp.name,
         "step": step,
+        "arch_version": str(getattr(model, "arch_version", "v1")),
         "used_ema": used_ema,
         "deterministic": False,
         "num_params": int(sum(p.numel() for p in model.parameters())),
@@ -407,9 +442,10 @@ def load_track_b_10x(
         magnification=str(cfg.get("magnification", "10X")),
         dropout=0.0,
     )
-    sd = payload.get("panoptic_net")
+    used_ema = bool(payload.get("panoptic_ema"))
+    sd = payload.get("panoptic_ema") if used_ema else payload.get("panoptic_net")
     if sd is None:
-        raise ValueError(f"Track B checkpoint {cp.name} missing panoptic_net state_dict")
+        raise ValueError(f"Track B checkpoint {cp.name} missing panoptic_ema/panoptic_net state_dict")
     model.load_state_dict(sd, strict=True)
     stage1_done = bool(payload.get("stage1_done", False))
     stage2_step = int(payload.get("stage2_step", 0))
@@ -424,6 +460,7 @@ def load_track_b_10x(
         "stage1_done": stage1_done,
         "stage2_step": stage2_step,
         "stage2_target_iters": stage2_target,
+        "used_ema": bool(used_ema),
         "deterministic": False,
         "num_params": int(sum(p.numel() for p in model.parameters())),
     }
@@ -488,6 +525,121 @@ def load_track_c_10x(
         "step": step,
         "variant": variant,
         "teachers": teachers,
+        "num_params": int(sum(p.numel() for p in model.parameters())),
+    }
+
+
+def load_track_c_hybrid_10x(
+    ckpt_path: Optional[Union[str, Path]],
+    device: Union[str, torch.device] = "cpu",
+    variant: str = "base",
+    *,
+    synthetic: bool = False,
+    use_ema: bool = True,
+) -> Tuple[DryBridgeLPFTGenNet, Dict[str, Any]]:
+    """Load Wave-5 Branch 3 ``Track C-Hybrid`` (``DryBridgeLPFTGenNet``) in eval() mode.
+
+    Accepts ``checkpoint_wiseft_final.pt`` / ``checkpoint_latest.pt`` carrying ``model_state_dict``
+    (or an initialized ``ema_state_dict["shadow"]`` when ``use_ema=True``). A pure
+    ``DryBridgeMRLStudent`` parent checkpoint (``student_state_dict`` / ``encoder_state_dict``)
+    loads encoder-only (``decoder_trained=False``). When ``ckpt_path`` is ``None`` / missing
+    (or ``synthetic=True``) a deterministic ``variant="tiny"`` ``synthetic_smoke`` model is built.
+    """
+    dev = torch.device(device)
+    cp = Path(ckpt_path) if ckpt_path is not None else None
+    if synthetic or cp is None or not cp.is_file():
+        torch.manual_seed(2030)
+        model = DryBridgeLPFTGenNet(variant="tiny", mag="10X").to(dev).eval()
+        for p in model.parameters():
+            p.requires_grad_(False)
+        return model, {
+            "name": "track_c_hybrid_lpft_gen_10x",
+            "checkpoint": "synthetic_smoke",
+            "step": 0,
+            "variant": "tiny",
+            "decoder_trained": False,
+            "used_ema": False,
+            "weights_key": "synthetic",
+            "deterministic": False,
+            "num_params": int(sum(p.numel() for p in model.parameters())),
+        }
+
+    payload = _torch_load_safe(cp)
+    if not isinstance(payload, Mapping):
+        raise ValueError(f"Track C-Hybrid checkpoint {cp.name} is not a dict payload")
+    cfg_raw = payload.get("config_json", "{}")
+    cfg = json.loads(cfg_raw) if isinstance(cfg_raw, str) else dict(cfg_raw)
+    teachers = [str(k) for k in cfg.get("teachers", ["kaiko_vitb8", "ctranspath"])]
+    t_dims = {k: OPEN_PFM_SPECS[k].embed_dim for k in teachers if k in OPEN_PFM_SPECS}
+    cfg_variant = str(cfg.get("variant", variant))
+    variants = [cfg_variant] + [v for v in (str(variant), "tiny", "base") if v != cfg_variant]
+
+    ema_blob = payload.get("ema_state_dict")
+    ema_shadow = (
+        ema_blob.get("shadow")
+        if (
+            use_ema
+            and isinstance(ema_blob, Mapping)
+            and bool(ema_blob.get("initialized", False))
+            and isinstance(ema_blob.get("shadow"), Mapping)
+            and len(ema_blob["shadow"]) > 0
+        )
+        else None
+    )
+    used_ema = ema_shadow is not None
+    full_sd = ema_shadow if used_ema else payload.get("model_state_dict")
+    enc_key = next((k for k in ("student_state_dict", "encoder_state_dict") if k in payload), None)
+    if full_sd is None and enc_key is None:
+        raise ValueError(f"Track C-Hybrid checkpoint {cp.name} missing model_state_dict")
+
+    extra_kwargs: Dict[str, Any] = {}
+    for opt_k in ("embed_dim", "delta_rank", "stoch_dim"):
+        if cfg.get(opt_k) is not None:
+            extra_kwargs[opt_k] = int(cfg[opt_k])
+
+    model: Optional[DryBridgeLPFTGenNet] = None
+    used_variant = cfg_variant
+    last_err: Optional[Exception] = None
+    for cand in dict.fromkeys(variants):
+        try:
+            cand_model = DryBridgeLPFTGenNet(
+                teacher_dims=t_dims or None,
+                nested_dims=DEFAULT_NESTED_DIMS,
+                num_classes=int(cfg.get("num_classes", 4)),
+                variant=cand,
+                mag=str(cfg.get("mag", "10X")),
+                **extra_kwargs,
+            )
+            if full_sd is not None:
+                cand_model.load_state_dict(full_sd, strict=True)
+            else:
+                cand_model.encoder.load_state_dict(payload[enc_key], strict=True)  # type: ignore[index]
+            model, used_variant = cand_model, cand
+            break
+        except (RuntimeError, KeyError, ValueError) as exc:  # variant mismatch -> try next
+            last_err = exc
+    if model is None:
+        raise ValueError(f"Track C-Hybrid checkpoint {cp.name} incompatible with any variant: {last_err}")
+    step = int(payload.get("step", 0))
+    decoder_trained = full_sd is not None
+    weights_key = (
+        "ema_state_dict.shadow"
+        if used_ema
+        else ("model_state_dict" if decoder_trained else str(enc_key))
+    )
+    del payload
+    model = model.to(dev).eval()
+    for p in model.parameters():
+        p.requires_grad_(False)
+    return model, {
+        "name": "track_c_hybrid_lpft_gen_10x",
+        "checkpoint": cp.name,
+        "step": step,
+        "variant": used_variant,
+        "decoder_trained": bool(decoder_trained),
+        "used_ema": bool(used_ema),
+        "weights_key": weights_key,
+        "deterministic": False,
         "num_params": int(sum(p.numel() for p in model.parameters())),
     }
 
@@ -1367,6 +1519,7 @@ def _run_stainer_batch(
     track_a_nfe: int = 1,
     seed: int = 2026,
     deterministic_track_a: bool = False,
+    track_c_k: int = 2,
 ) -> Dict[str, Any]:
     """Run a unified inference pass returning RGB [0,1], uncertainty map, and aux telemetry."""
     x01 = _u8_batch_to_tensor01(crops_u8, device=device)
@@ -1436,6 +1589,39 @@ def _run_stainer_batch(
             "vacuity_mean": float(np.mean(vac)),
             "vacuity_std": float(np.std(vac)),
             "panoptic_np_prob": np_prob,
+        }
+
+    if model_key == "track_c_hybrid":
+        # Wave-5 Branch 3: clinical white-balanced Beer-Lambert readout; uncertainty = sqrt(MC + het. Var(OD)).
+        if deterministic_track_a:
+            out = model(x01, i0_mode="clinical_wb")  # type: ignore[operator]
+            rgb01 = out["rgb_wb_01"].float().clamp(0.0, 1.0).cpu()
+            unc_t = torch.sqrt(out["var_od_total"][:, 0].float().clamp_min(0.0) + 1e-10)
+            return {
+                "rgb01": rgb01,
+                "rgb_u8": _tensor01_to_u8_list(rgb01),
+                "unc_map": unc_t.cpu().numpy().astype(np.float32),
+                "uncertainty_target": "od_total_std_mc_plus_het",
+                "panoptic_np_prob": None,
+            }
+        rng_state = torch.random.get_rng_state()
+        torch.manual_seed(int(seed))
+        try:
+            res = model.sample_posterior(  # type: ignore[operator]
+                x01, num_samples=max(2, int(track_c_k)), i0_mode="clinical_wb"
+            )
+        finally:
+            torch.random.set_rng_state(rng_state)
+        rgb01 = res["mean_he_01"].float().clamp(0.0, 1.0).cpu()
+        unc_t = torch.sqrt(res["total_var_map"][:, 0].float().clamp_min(0.0) + 1e-10)
+        return {
+            "rgb01": rgb01,
+            "rgb_u8": _tensor01_to_u8_list(rgb01),
+            "unc_map": unc_t.cpu().numpy().astype(np.float32),
+            "uncertainty_target": "od_total_std_mc_plus_het",
+            "mc_var_mean": float(res["mc_var_od"].float().mean().item()),
+            "base_var_mean": float(res["het_var_od"].float().mean().item()),
+            "panoptic_np_prob": None,
         }
 
     raise ValueError(f"Unsupported stainer model_key={model_key!r}")
@@ -2290,6 +2476,305 @@ def evaluate_axis4_foundation_representation(
 
 
 # =============================================================================
+# 9b. Wave-5 Sealed Phikon-v2 Judge (LAW-04: lives ONLY in eval/) & 6-Column Panel
+# =============================================================================
+def _mock_phikonv2_features(
+    crops_u8: Sequence[np.ndarray], *, feature_dim: int = 64, seed: int = 2026
+) -> np.ndarray:
+    """Deterministic CPU-light offline stand-in for ``Phikon-v2`` (color/OD/gradient statistics)."""
+    raw: List[np.ndarray] = []
+    for crop in crops_u8:
+        rgb = np.asarray(crop, dtype=np.float32) / 255.0
+        od = -np.log(np.clip(rgb, 1e-3, 1.0))
+        gray = cv2.cvtColor(np.asarray(crop, dtype=np.uint8), cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+        gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+        gmag = np.sqrt(gx * gx + gy * gy)
+        lap = cv2.Laplacian(gray, cv2.CV_32F)
+        pct = np.percentile(gray, [5, 25, 50, 75, 95])
+        raw.append(
+            np.concatenate(
+                [
+                    rgb.mean(axis=(0, 1)),
+                    rgb.std(axis=(0, 1)),
+                    od.mean(axis=(0, 1)),
+                    od.std(axis=(0, 1)),
+                    pct,
+                    np.array(
+                        [gmag.mean(), gmag.std(), np.percentile(gmag, 90), np.log1p(float(lap.var()))]
+                    ),
+                ]
+            ).astype(np.float64)
+        )
+    feats = np.stack(raw, axis=0)
+    mu = feats.mean(axis=0, keepdims=True)
+    sd = feats.std(axis=0, keepdims=True)
+    feats = (feats - mu) / np.maximum(sd, 1e-6)
+    proj = np.random.default_rng(int(seed)).normal(0.0, 1.0, size=(feats.shape[1], int(feature_dim)))
+    return _l2_normalize_np(feats @ proj / math.sqrt(float(feats.shape[1])))
+
+
+def _try_extract_phikonv2_features(
+    crops_u8: Sequence[np.ndarray], *, device: torch.device, allow_download: bool
+) -> Tuple[Optional[np.ndarray], str]:
+    """Best-effort real ``owkin/phikon-v2`` embedding via transformers, then timm; ``(None, why)`` on failure."""
+    local_only = not bool(allow_download)
+    try:
+        from transformers import AutoImageProcessor, AutoModel  # type: ignore[import-not-found]
+
+        proc = AutoImageProcessor.from_pretrained("owkin/phikon-v2", local_files_only=local_only)
+        net = AutoModel.from_pretrained("owkin/phikon-v2", local_files_only=local_only).to(device).eval()
+        outs: List[np.ndarray] = []
+        with torch.inference_mode():
+            for i in range(0, len(crops_u8), 8):
+                inp = proc(images=[np.asarray(c) for c in crops_u8[i : i + 8]], return_tensors="pt")
+                hid = net(**{k: v.to(device) for k, v in inp.items()}).last_hidden_state[:, 0]
+                outs.append(hid.float().cpu().numpy())
+        return _l2_normalize_np(np.concatenate(outs, axis=0)), "owkin/phikon-v2@transformers"
+    except Exception as exc_hf:  # noqa: BLE001 - offline/cache-miss is an expected path
+        why = f"transformers:{type(exc_hf).__name__}"
+    prev_offline = os.environ.get("HF_HUB_OFFLINE")
+    if local_only:
+        os.environ["HF_HUB_OFFLINE"] = "1"
+    try:
+        import timm  # type: ignore[import-not-found]
+
+        net = timm.create_model("hf-hub:owkin/phikon-v2", pretrained=True, num_classes=0).to(device).eval()
+        mean = torch.tensor([0.485, 0.456, 0.406], dtype=torch.float32).view(3, 1, 1)
+        std = torch.tensor([0.229, 0.224, 0.225], dtype=torch.float32).view(3, 1, 1)
+        outs = []
+        with torch.inference_mode():
+            for c in crops_u8:
+                t = torch.from_numpy(cv2.resize(np.asarray(c), (224, 224), interpolation=cv2.INTER_AREA))
+                t = (t.permute(2, 0, 1).float() / 255.0 - mean) / std
+                outs.append(net(t.unsqueeze(0).to(device)).float().cpu().numpy())
+        return _l2_normalize_np(np.concatenate(outs, axis=0)), "owkin/phikon-v2@timm"
+    except Exception as exc_timm:  # noqa: BLE001
+        return None, f"{why}|timm:{type(exc_timm).__name__}"
+    finally:
+        if local_only:
+            if prev_offline is None:
+                os.environ.pop("HF_HUB_OFFLINE", None)
+            else:
+                os.environ["HF_HUB_OFFLINE"] = prev_offline
+
+
+def compute_sealed_phikonv2_feature_metrics(
+    real_he_crops_u8: Sequence[np.ndarray],
+    model_crops_u8: Mapping[str, Sequence[np.ndarray]],
+    *,
+    backend: str = "auto",
+    device: Union[str, torch.device] = "cpu",
+    allow_download: bool = False,
+    feature_dim: int = 64,
+    seed: int = 2026,
+) -> Dict[str, Any]:
+    """Independent sealed-judge feature scoring (``LAW-04``: never imported by any ``track_*`` trainer).
+
+    Embeds real ``10X`` H&E references and every model's virtual-H&E crops with ``owkin/phikon-v2``
+    (``backend="auto"|"phikonv2"``, cache-only unless ``allow_download``), falling back to a
+    deterministic CPU-light offline mock (``backend="mock"`` or auto-fallback; ``is_mock=True``).
+    Reports per model: unbiased RBF ``MMD^2`` vs. real H&E, mean cosine to the real centroid and ``RankMe``.
+    """
+    if backend not in ("auto", "phikonv2", "mock"):
+        raise ValueError(f"Unsupported backend={backend!r}; choose 'auto', 'phikonv2' or 'mock'")
+    keys = list(model_crops_u8.keys())
+    pool: List[np.ndarray] = [np.asarray(c) for c in real_he_crops_u8]
+    spans: Dict[str, Tuple[int, int]] = {}
+    for k in keys:
+        start = len(pool)
+        pool.extend(np.asarray(c) for c in model_crops_u8[k])
+        spans[k] = (start, len(pool))
+    if len(real_he_crops_u8) < 1 or not keys:
+        raise ValueError("Need >=1 real H&E crop and >=1 model to score")
+
+    feats: Optional[np.ndarray] = None
+    backend_used = "mock_deterministic_offline"
+    fallback_reason = ""
+    if backend in ("auto", "phikonv2"):
+        feats, info = _try_extract_phikonv2_features(
+            pool, device=torch.device(device), allow_download=allow_download
+        )
+        if feats is not None:
+            backend_used = info
+        else:
+            fallback_reason = info
+            if backend == "phikonv2":
+                raise RuntimeError(f"owkin/phikon-v2 unavailable offline ({info})")
+    if feats is None:
+        feats = _mock_phikonv2_features(pool, feature_dim=feature_dim, seed=seed)
+
+    n_real = len(real_he_crops_u8)
+    real_f = feats[:n_real]
+    centroid = _l2_normalize_np(real_f.mean(axis=0, keepdims=True))[0]
+    per_model: Dict[str, Any] = {}
+    for k in keys:
+        a, b = spans[k]
+        fk = feats[a:b]
+        if fk.shape[0] >= 2 and n_real >= 2:
+            mmd2: Optional[float] = round(float(compute_unbiased_rbf_mmd2(fk, real_f)), 6)
+        else:
+            mmd2 = None
+        per_model[k] = {
+            "n_samples": int(fk.shape[0]),
+            "mmd2_vs_real_he": mmd2,
+            "cosine_to_real_centroid": round(float(np.mean(fk @ centroid)), 6),
+            "rankme": round(float(compute_rankme(fk)), 4) if fk.shape[0] >= 2 else None,
+        }
+    return {
+        "backend": backend_used,
+        "is_mock": backend_used.startswith("mock"),
+        "fallback_reason": fallback_reason,
+        "law04_sealed_judge_isolated": True,
+        "feature_dim": int(feats.shape[1]),
+        "n_real_he": int(n_real),
+        "models": per_model,
+    }
+
+
+WAVE5_SIX_COLUMN_TITLES: Tuple[str, ...] = (
+    "1. Unstained 10X",
+    "2. Baseline 0 (ResNet-9)",
+    "3. Track A v2 (Stochastic Bridge)",
+    "4. Track B v2.1 (Sim2Real Panoptic)",
+    "5. Track C-Hybrid (LP-FT + Conformal)",
+    "6. Real H&E 10X",
+)
+
+
+def _fit_tile_u8(tile: Optional[np.ndarray], hw: Tuple[int, int]) -> np.ndarray:
+    h, w = hw
+    if tile is None:
+        out = np.full((h, w, 3), 48, dtype=np.uint8)
+        cv2.putText(out, "n/a", (4, max(12, h // 2)), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (200, 200, 200), 1)
+        return out
+    arr = np.asarray(tile)
+    if arr.ndim == 2:
+        arr = np.repeat(arr[..., None], 3, axis=-1)
+    if arr.shape[:2] != (h, w):
+        arr = cv2.resize(arr, (w, h), interpolation=cv2.INTER_AREA)
+    return np.ascontiguousarray(arr.astype(np.uint8))
+
+
+def render_wave5_six_column_panel(
+    unstained_u8: Sequence[np.ndarray],
+    baseline0_u8: Sequence[Optional[np.ndarray]],
+    track_a_u8: Sequence[Optional[np.ndarray]],
+    track_b_u8: Sequence[Optional[np.ndarray]],
+    track_c_hybrid_u8: Sequence[Optional[np.ndarray]],
+    real_he_u8: Sequence[np.ndarray],
+    *,
+    uncertainty_maps: Optional[Mapping[str, Sequence[np.ndarray]]] = None,
+    out_path: Optional[Union[str, Path]] = None,
+    max_rows: int = 4,
+    header_px: int = 40,
+    gap_px: int = 2,
+) -> np.ndarray:
+    """Render the thesis-grade 6-column comparison panel (RGB ``uint8``) on identical 10X samples.
+
+    Columns: ``Unstained | Baseline 0 | Track A v2 | Track B v2.1 | Track C-Hybrid | Real H&E``.
+    ``uncertainty_maps`` (keys ``baseline0|track_a|track_b|track_c_hybrid``; per-sample ``(H, W)``
+    arrays) adds one ``Cividis`` row under every sample (shared 99th-percentile scale).
+    Missing model tiles (``None`` / short sequence) render as ``n/a`` placeholders.
+    """
+    n_rows = min(int(max_rows), len(unstained_u8))
+    if n_rows < 1:
+        raise ValueError("Need at least one unstained sample to render the panel")
+    th, tw = np.asarray(unstained_u8[0]).shape[:2]
+    cols = [baseline0_u8, track_a_u8, track_b_u8, track_c_hybrid_u8]
+    unc_keys = ("baseline0", "track_a", "track_b", "track_c_hybrid")
+    n_cols = len(WAVE5_SIX_COLUMN_TITLES)
+
+    unc_scale = 1.0
+    if uncertainty_maps:
+        vals = [
+            np.nan_to_num(np.asarray(m, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0).ravel()
+            for k in unc_keys
+            for m in list(uncertainty_maps.get(k, ()))[:n_rows]
+        ]
+        if vals:
+            unc_scale = max(float(np.percentile(np.concatenate(vals), 99.0)), 1e-8)
+
+    def _get(seq: Sequence[Optional[np.ndarray]], i: int) -> Optional[np.ndarray]:
+        return seq[i] if i < len(seq) else None
+
+    rows_img: List[np.ndarray] = []
+    for r in range(n_rows):
+        tiles = [_fit_tile_u8(unstained_u8[r], (th, tw))]
+        tiles += [_fit_tile_u8(_get(c, r), (th, tw)) for c in cols]
+        tiles.append(_fit_tile_u8(real_he_u8[r % len(real_he_u8)] if len(real_he_u8) else None, (th, tw)))
+        rows_img.append(np.concatenate(_interleave_gap(tiles, gap_px, th), axis=1))
+        if uncertainty_maps:
+            left_tag = np.full((th, tw, 3), 20, dtype=np.uint8)
+            right_tag = np.full((th, tw, 3), 20, dtype=np.uint8)
+            tag_scale = float(max(0.22, min(0.38, tw / 140.0)))
+            cv2.putText(
+                left_tag, "Cividis", (4, max(12, th // 2)), cv2.FONT_HERSHEY_SIMPLEX, tag_scale, (220, 220, 220), 1
+            )
+            cv2.putText(
+                right_tag,
+                f"p99={unc_scale:.2g}",
+                (4, max(12, th // 2)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                tag_scale,
+                (220, 220, 220),
+                1,
+            )
+            utiles = [left_tag]
+            for k in unc_keys:
+                ms = list(uncertainty_maps.get(k, ()))
+                if r < len(ms):
+                    m = np.nan_to_num(
+                        np.asarray(ms[r], dtype=np.float32), nan=0.0, posinf=unc_scale, neginf=0.0
+                    )
+                    if m.shape != (th, tw):
+                        m = cv2.resize(m, (tw, th), interpolation=cv2.INTER_AREA)
+                    m8 = np.clip(m / unc_scale * 255.0, 0, 255).astype(np.uint8)
+                    cm = cv2.applyColorMap(m8, cv2.COLORMAP_CIVIDIS)
+                    utiles.append(cv2.cvtColor(cm, cv2.COLOR_BGR2RGB))
+                else:
+                    utiles.append(_fit_tile_u8(None, (th, tw)))
+            utiles.append(right_tag)
+            rows_img.append(np.concatenate(_interleave_gap(utiles, gap_px, th), axis=1))
+
+    body_w = rows_img[0].shape[1]
+    header = np.full((int(header_px), body_w, 3), 255, dtype=np.uint8)
+    for ci, title in enumerate(WAVE5_SIX_COLUMN_TITLES):
+        x0 = ci * (tw + gap_px)
+        head, _, tail = title.partition(" (")
+        lines = [head] + ([f"({tail}"] if tail else [])
+        scale = float(min(0.4, tw / max(1.0, 11.0 * max(len(s) for s in lines))))
+        scale = max(scale, 0.18)
+        for li, text in enumerate(lines):
+            cv2.putText(
+                header, text, (x0 + 2, 14 + li * 14), cv2.FONT_HERSHEY_SIMPLEX, scale, (0, 0, 0), 1, cv2.LINE_AA
+            )
+    gap_row = np.full((gap_px, body_w, 3), 255, dtype=np.uint8)
+    stacked: List[np.ndarray] = [header]
+    for ri, row in enumerate(rows_img):
+        stacked.append(row)
+        if ri != len(rows_img) - 1:
+            stacked.append(gap_row)
+    panel = np.ascontiguousarray(np.concatenate(stacked, axis=0))
+
+    if out_path is not None:
+        op = Path(out_path)
+        op.parent.mkdir(parents=True, exist_ok=True)
+        if not cv2.imwrite(str(op), cv2.cvtColor(panel, cv2.COLOR_RGB2BGR)):
+            raise OSError(f"Failed to write panel image: {op.name}")
+    return panel
+
+
+def _interleave_gap(tiles: Sequence[np.ndarray], gap_px: int, height: int) -> List[np.ndarray]:
+    out: List[np.ndarray] = []
+    for i, t in enumerate(tiles):
+        out.append(t)
+        if i != len(tiles) - 1 and gap_px > 0:
+            out.append(np.full((height, gap_px, 3), 255, dtype=np.uint8))
+    return out
+
+
+# =============================================================================
 # 10. End-to-End Bounded-RAM Orchestrator & Honest Head-to-Head Scorecard
 # =============================================================================
 def _build_head_to_head_summary(
@@ -2312,7 +2797,7 @@ def _build_head_to_head_summary(
     ta_aurc = a2["track_a"]["aurc"]
     tb_aurc = a2["track_b"]["aurc"]
 
-    return {
+    summary = {
         "axis1_optical_stain": {
             "clean_glass_od_leak_winner": min(a1.keys(), key=lambda k: a1[k]["clean_glass_od_leak"]),
             "w1_he_mean_winner": min(a1.keys(), key=lambda k: a1[k]["w1_he_mean"]),
@@ -2363,6 +2848,22 @@ def _build_head_to_head_summary(
             "untrained_quadrant_top1": a4["track_c_untrained"]["overlap_quadrant_retrieval_top1"],
         },
     }
+    if "track_c_hybrid" in a1 and "track_c_hybrid" in a2 and "track_c_hybrid" in a3:
+        summary["track_c_hybrid_vs_baseline0"] = {
+            "w1_he_mean_delta": round(a1["track_c_hybrid"]["w1_he_mean"] - b0_w1, 5),
+            "overlap_od_mae_delta": round(
+                a2["track_c_hybrid"]["overlap_od_mae"] - a2["baseline0"]["overlap_od_mae"], 5
+            ),
+            "beats_baseline0_aurc": bool(a2["track_c_hybrid"]["aurc"] < b0_aurc),
+            "var_error_spearman": a2["track_c_hybrid"]["var_error_spearman"],
+            "overall_fp_nuclear_od_rate": a3["track_c_hybrid"]["overall_fp_nuclear_od_rate"],
+            "fp_rate_delta_vs_baseline0": round(
+                a3["track_c_hybrid"]["overall_fp_nuclear_od_rate"]
+                - a3["baseline0"]["overall_fp_nuclear_od_rate"],
+                6,
+            ),
+        }
+    return summary
 
 
 def run_head_to_head_benchmark(config: Optional[BenchmarkConfig] = None) -> Dict[str, Any]:
@@ -2376,6 +2877,8 @@ def run_head_to_head_benchmark(config: Optional[BenchmarkConfig] = None) -> Dict
     ta_ckpt = cfg.track_a_ckpt or discovered.get("track_a_ckpt")
     tb_ckpt = cfg.track_b_ckpt or discovered.get("track_b_ckpt")
     tc_ckpt = cfg.track_c_ckpt or discovered.get("track_c_ckpt")
+    hy_ckpt = cfg.track_c_hybrid_ckpt or discovered.get("track_c_hybrid_ckpt")
+    hy_meta: Optional[Dict[str, Any]] = None
     tho_paths = tuple(cfg.tho_images) if cfg.tho_images else tuple(discovered.get("tho_images", ()))
     he_ref_path = cfg.he_ref_image or discovered.get("he_ref_image")
     use_synthetic = bool(cfg.synthetic) or (not tho_paths) or (he_ref_path is None)
@@ -2472,6 +2975,7 @@ def run_head_to_head_benchmark(config: Optional[BenchmarkConfig] = None) -> Dict
             device=dev,
             track_a_k=cfg.track_a_k,
             track_a_nfe=cfg.track_a_nfe,
+            track_c_k=cfg.track_c_hybrid_k,
             seed=cfg.seed + 10,
         )
         pb = _run_stainer_batch(
@@ -2481,6 +2985,7 @@ def run_head_to_head_benchmark(config: Optional[BenchmarkConfig] = None) -> Dict
             device=dev,
             track_a_k=cfg.track_a_k,
             track_a_nfe=cfg.track_a_nfe,
+            track_c_k=cfg.track_c_hybrid_k,
             seed=cfg.seed + 50,
         )
         preds_a[mkey] = pa
@@ -2497,6 +3002,7 @@ def run_head_to_head_benchmark(config: Optional[BenchmarkConfig] = None) -> Dict
             device=dev,
             track_a_k=cfg.track_a_k,
             track_a_nfe=cfg.track_a_nfe,
+            track_c_k=cfg.track_c_hybrid_k,
             seed=cfg.seed + 90,
             deterministic_track_a=True,
         )
@@ -2507,6 +3013,7 @@ def run_head_to_head_benchmark(config: Optional[BenchmarkConfig] = None) -> Dict
             device=dev,
             track_a_k=cfg.track_a_k,
             track_a_nfe=cfg.track_a_nfe,
+            track_c_k=cfg.track_c_hybrid_k,
             seed=cfg.seed + 130,
             deterministic_track_a=False,
         )
@@ -2546,6 +3053,26 @@ def run_head_to_head_benchmark(config: Optional[BenchmarkConfig] = None) -> Dict
     del tb_model
     gc.collect()
     stage_timings["track_b_sec"] = round(time.perf_counter() - ts, 3)
+
+    # 2c'. Track C-Hybrid (Wave-5 Branch 3: LP-FT generative Beer-Lambert decoder)
+    run_hybrid = (
+        bool(cfg.include_track_c_hybrid)
+        if cfg.include_track_c_hybrid is not None
+        else (cfg.track_c_hybrid_ckpt is not None or (not use_synthetic and hy_ckpt is not None))
+    )
+    if run_hybrid:
+        ts = time.perf_counter()
+        hy_use_syn = bool(use_synthetic and cfg.track_c_hybrid_ckpt is None)
+        hy_model, hy_meta = load_track_c_hybrid_10x(
+            None if hy_use_syn else hy_ckpt,
+            device=dev,
+            variant="tiny" if hy_use_syn else "base",
+            synthetic=hy_use_syn,
+        )
+        _run_and_store("track_c_hybrid", hy_model)
+        del hy_model
+        gc.collect()
+        stage_timings["track_c_hybrid_sec"] = round(time.perf_counter() - ts, 3)
 
     # 2d. Track C (trained, then untrained peer — bounded RAM!)
     ts = time.perf_counter()
@@ -2615,6 +3142,27 @@ def run_head_to_head_benchmark(config: Optional[BenchmarkConfig] = None) -> Dict
             "baseline0_encoder": b0_repr_metrics,
         },
     }
+    axis5: Optional[Dict[str, Any]] = None
+    if bool(cfg.include_sealed_phikonv2):
+        axis5 = compute_sealed_phikonv2_feature_metrics(
+            he_ref_crops,
+            {k: list(v["rgb_u8"]) for k, v in preds_all.items()},
+            backend="mock" if use_synthetic else "auto",
+            device=dev,
+            seed=int(cfg.seed),
+        )
+    if cfg.wave5_panel_path:
+        n_pan = min(4, len(crops_a))
+        render_wave5_six_column_panel(
+            crops_a[:n_pan],
+            list(preds_a["baseline0"]["rgb_u8"])[:n_pan],
+            list(preds_a["track_a"]["rgb_u8"])[:n_pan],
+            list(preds_a["track_b"]["rgb_u8"])[:n_pan],
+            list(preds_a["track_c_hybrid"]["rgb_u8"])[:n_pan] if "track_c_hybrid" in preds_a else [],
+            he_ref_crops,
+            uncertainty_maps={k: list(v["unc_map"])[:n_pan] for k, v in preds_a.items()},
+            out_path=cfg.wave5_panel_path,
+        )
     stage_timings["metrics_sec"] = round(time.perf_counter() - ts, 3)
 
     elapsed_sec = time.perf_counter() - t_start
@@ -2640,6 +3188,7 @@ def run_head_to_head_benchmark(config: Optional[BenchmarkConfig] = None) -> Dict
             "zero_downsampling_lapvar": True,
             "strict_3x3_warp_perspective": True,
             "law04_sealed_judge_excluded": True,
+            "track_c_hybrid_included": bool(hy_meta is not None),
         },
         "models_loaded": {
             "baseline0": b0_meta,
@@ -2658,6 +3207,11 @@ def run_head_to_head_benchmark(config: Optional[BenchmarkConfig] = None) -> Dict
             "stage_timings": stage_timings,
         },
     }
+
+    if hy_meta is not None:
+        results["models_loaded"]["track_c_hybrid"] = hy_meta
+    if axis5 is not None:
+        results["axis5_sealed_phikonv2_feature_metrics"] = axis5
 
     out_path = cfg.output_json
     if out_path is None and not cfg.synthetic:
@@ -2690,59 +3244,131 @@ def format_head_to_head_table(results: Mapping[str, Any]) -> str:
     b0_m64 = f"{b0_mrl['64']['overlap_margin']:+.3f}" if "64" in b0_mrl else "n/a"
     b0_m256 = f"{b0_mrl['256']['overlap_margin']:+.3f}" if "256" in b0_mrl else "n/a"
 
+    has_hybrid = "track_c_hybrid" in a1 and "track_c_hybrid" in a2 and "track_c_hybrid" in a3
+    hm = meta.get("track_c_hybrid", {})
+    hy_ckpt_hdr = (
+        f" | TrackCHybrid={hm.get('checkpoint', 'n/a')}(step {hm.get('step', 0)})"
+        if has_hybrid
+        else ""
+    )
+
+    def _row(label: str, c_b0: str, c_ta: str, c_tb: str, c_hy: Optional[str] = None) -> str:
+        if has_hybrid and c_hy is not None:
+            return f"| {label} | {c_b0} | {c_ta} | {c_tb} | {c_hy} |"
+        return f"| {label} | {c_b0} | {c_ta} | {c_tb} |"
+
+    h1 = a1.get("track_c_hybrid", {})
+    h2 = a2.get("track_c_hybrid", {})
+    h3 = a3.get("track_c_hybrid", {})
+    hc = h3.get("controls", {})
+
     lines = [
         f"Head-to-Head vs Baseline 0 ({results['data_source']}, "
         f"{results['runtime']['elapsed_sec']:.2f}s, {results['runtime']['peak_rss_mb']:.0f} MiB RSS)",
         f"Checkpoints: B0={meta['baseline0']['checkpoint']} | "
         f"TrackA={meta['track_a']['checkpoint']}(step {meta['track_a']['step']}) | "
         f"TrackB={meta['track_b']['checkpoint']}(s2={meta['track_b']['stage2_step']}) | "
-        f"TrackC={meta['track_c']['checkpoint']}(step {meta['track_c']['step']})",
+        f"TrackC={meta['track_c']['checkpoint']}(step {meta['track_c']['step']}){hy_ckpt_hdr}",
         "",
-        "| Metric | Baseline 0 (ResNet-9) | Track A (Bridge) | Track B (Panoptic) |",
-        "|---|---:|---:|---:|",
-        f"| A1: W1-32Q (C_H / C_E / Mean) ↓ | "
-        f"{a1['baseline0']['w1_ch_32q']:.4f} / {a1['baseline0']['w1_ce_32q']:.4f} / {a1['baseline0']['w1_he_mean']:.4f} | "
-        f"{a1['track_a']['w1_ch_32q']:.4f} / {a1['track_a']['w1_ce_32q']:.4f} / {a1['track_a']['w1_he_mean']:.4f} | "
-        f"{a1['track_b']['w1_ch_32q']:.4f} / {a1['track_b']['w1_ce_32q']:.4f} / {a1['track_b']['w1_he_mean']:.4f} |",
-        f"| A1: WB 2D (C_H, C_E) Patch-SWD (Tex) ↓ | "
-        f"{a1['baseline0']['wb_patch_swd_2d']:.4f} ({a1['baseline0']['wb_patch_swd_2d_texture']:.4f}) | "
-        f"{a1['track_a']['wb_patch_swd_2d']:.4f} ({a1['track_a']['wb_patch_swd_2d_texture']:.4f}) | "
-        f"{a1['track_b']['wb_patch_swd_2d']:.4f} ({a1['track_b']['wb_patch_swd_2d_texture']:.4f}) |",
-        f"| A1: Frangi Worm-Ridge Index (vs Real) ↓ | "
-        f"{a1['baseline0']['frangi_worm_ridge_index']:.4f} ({a1['baseline0']['worm_ridge_ratio_vs_real_he']:.2f}x) | "
-        f"{a1['track_a']['frangi_worm_ridge_index']:.4f} ({a1['track_a']['worm_ridge_ratio_vs_real_he']:.2f}x) | "
-        f"{a1['track_b']['frangi_worm_ridge_index']:.4f} ({a1['track_b']['worm_ridge_ratio_vs_real_he']:.2f}x) |",
-        f"| A1: DoG Bandpass / Eosin Stroma / WhiteGap | "
-        f"{a1['baseline0']['dog_bandpass_ratio']:.4f} / {a1['baseline0']['eosin_stroma_fraction']:.3f} / {a1['baseline0']['intratissue_white_gap_fraction']:.3f} | "
-        f"{a1['track_a']['dog_bandpass_ratio']:.4f} / {a1['track_a']['eosin_stroma_fraction']:.3f} / {a1['track_a']['intratissue_white_gap_fraction']:.3f} | "
-        f"{a1['track_b']['dog_bandpass_ratio']:.4f} / {a1['track_b']['eosin_stroma_fraction']:.3f} / {a1['track_b']['intratissue_white_gap_fraction']:.3f} |",
-        f"| A1: Clean-Glass OD Leak ↓ | {a1['baseline0']['clean_glass_od_leak']:.5f} | "
-        f"{a1['track_a']['clean_glass_od_leak']:.5f} | {a1['track_b']['clean_glass_od_leak']:.5f} |",
-        f"| A1: BIGR Hue Invariance ↑ | {a1['baseline0']['bigr_hue_invariance']:.4f} | "
-        f"{a1['track_a']['bigr_hue_invariance']:.4f} | {a1['track_b']['bigr_hue_invariance']:.4f} |",
-        f"| A1: Native 1:1 LapVar Ratio (WB) | {a1['baseline0']['sharpness_ratio_vs_real_he_wb']:.3f}x | "
-        f"{a1['track_a']['sharpness_ratio_vs_real_he_wb']:.3f}x | {a1['track_b']['sharpness_ratio_vs_real_he_wb']:.3f}x |",
-        f"| A2: 3x3 Overlap OD MAE ↓ | {a2['baseline0']['overlap_od_mae']:.4f} | "
-        f"{a2['track_a']['overlap_od_mae']:.4f} | {a2['track_b']['overlap_od_mae']:.4f} |",
-        f"| A2: Var-Error Spearman ↑ | {a2['baseline0']['var_error_spearman']:.4f} | "
-        f"{a2['track_a']['var_error_spearman']:.4f} | {a2['track_b']['var_error_spearman']:.4f} |",
-        f"| A2: Vacuity BG-vs-FG Gap ↑ | n/a | n/a | "
-        f"{a2['track_b'].get('vacuity_bg_vs_fg_gap', 0.0):+.4f} "
-        f"(glass={a2['track_b'].get('vacuity_glass_mean', 0.0):.3f}, fg={a2['track_b'].get('vacuity_nuclear_fg_mean', 0.0):.3f}) |",
-        f"| A2: AURC ↓ (Risk 100/80/60%) | "
-        f"{a2['baseline0']['aurc']:.4f} ({a2['baseline0']['risk_at_cov_100']:.3f}/{a2['baseline0']['risk_at_cov_80']:.3f}/{a2['baseline0']['risk_at_cov_60']:.3f}) | "
-        f"{a2['track_a']['aurc']:.4f} ({a2['track_a']['risk_at_cov_100']:.3f}/{a2['track_a']['risk_at_cov_80']:.3f}/{a2['track_a']['risk_at_cov_60']:.3f}) | "
-        f"{a2['track_b']['aurc']:.4f} ({a2['track_b']['risk_at_cov_100']:.3f}/{a2['track_b']['risk_at_cov_80']:.3f}/{a2['track_b']['risk_at_cov_60']:.3f}) |",
-        f"| A3: NegCtrl FP Nuc OD (Glass/Ghost/RBC) ↓ | "
-        f"{a3['baseline0']['controls']['clean_glass']['fp_nuclear_od_rate']:.4f}/"
-        f"{a3['baseline0']['controls']['ghost_crypt']['fp_nuclear_od_rate']:.4f}/"
-        f"{a3['baseline0']['controls']['anucleate_rbc']['fp_nuclear_od_rate']:.4f} | "
-        f"{a3['track_a']['controls']['clean_glass']['fp_nuclear_od_rate']:.4f}/"
-        f"{a3['track_a']['controls']['ghost_crypt']['fp_nuclear_od_rate']:.4f}/"
-        f"{a3['track_a']['controls']['anucleate_rbc']['fp_nuclear_od_rate']:.4f} | "
-        f"{a3['track_b']['controls']['clean_glass']['fp_nuclear_od_rate']:.4f}/"
-        f"{a3['track_b']['controls']['ghost_crypt']['fp_nuclear_od_rate']:.4f}/"
-        f"{a3['track_b']['controls']['anucleate_rbc']['fp_nuclear_od_rate']:.4f}{tb_pan} |",
+        "| Metric | Baseline 0 (ResNet-9) | Track A (Bridge) | Track B (Panoptic) | Track C-Hybrid (LP-FT + Conformal) |"
+        if has_hybrid
+        else "| Metric | Baseline 0 (ResNet-9) | Track A (Bridge) | Track B (Panoptic) |",
+        "|---|---:|---:|---:|---:|" if has_hybrid else "|---|---:|---:|---:|",
+        _row(
+            "A1: W1-32Q (C_H / C_E / Mean) ↓",
+            f"{a1['baseline0']['w1_ch_32q']:.4f} / {a1['baseline0']['w1_ce_32q']:.4f} / {a1['baseline0']['w1_he_mean']:.4f}",
+            f"{a1['track_a']['w1_ch_32q']:.4f} / {a1['track_a']['w1_ce_32q']:.4f} / {a1['track_a']['w1_he_mean']:.4f}",
+            f"{a1['track_b']['w1_ch_32q']:.4f} / {a1['track_b']['w1_ce_32q']:.4f} / {a1['track_b']['w1_he_mean']:.4f}",
+            f"{h1['w1_ch_32q']:.4f} / {h1['w1_ce_32q']:.4f} / {h1['w1_he_mean']:.4f}" if has_hybrid else None,
+        ),
+        _row(
+            "A1: WB 2D (C_H, C_E) Patch-SWD (Tex) ↓",
+            f"{a1['baseline0']['wb_patch_swd_2d']:.4f} ({a1['baseline0']['wb_patch_swd_2d_texture']:.4f})",
+            f"{a1['track_a']['wb_patch_swd_2d']:.4f} ({a1['track_a']['wb_patch_swd_2d_texture']:.4f})",
+            f"{a1['track_b']['wb_patch_swd_2d']:.4f} ({a1['track_b']['wb_patch_swd_2d_texture']:.4f})",
+            f"{h1['wb_patch_swd_2d']:.4f} ({h1['wb_patch_swd_2d_texture']:.4f})" if has_hybrid else None,
+        ),
+        _row(
+            "A1: Frangi Worm-Ridge Index (vs Real) ↓",
+            f"{a1['baseline0']['frangi_worm_ridge_index']:.4f} ({a1['baseline0']['worm_ridge_ratio_vs_real_he']:.2f}x)",
+            f"{a1['track_a']['frangi_worm_ridge_index']:.4f} ({a1['track_a']['worm_ridge_ratio_vs_real_he']:.2f}x)",
+            f"{a1['track_b']['frangi_worm_ridge_index']:.4f} ({a1['track_b']['worm_ridge_ratio_vs_real_he']:.2f}x)",
+            f"{h1['frangi_worm_ridge_index']:.4f} ({h1['worm_ridge_ratio_vs_real_he']:.2f}x)" if has_hybrid else None,
+        ),
+        _row(
+            "A1: DoG Bandpass / Eosin Stroma / WhiteGap",
+            f"{a1['baseline0']['dog_bandpass_ratio']:.4f} / {a1['baseline0']['eosin_stroma_fraction']:.3f} / {a1['baseline0']['intratissue_white_gap_fraction']:.3f}",
+            f"{a1['track_a']['dog_bandpass_ratio']:.4f} / {a1['track_a']['eosin_stroma_fraction']:.3f} / {a1['track_a']['intratissue_white_gap_fraction']:.3f}",
+            f"{a1['track_b']['dog_bandpass_ratio']:.4f} / {a1['track_b']['eosin_stroma_fraction']:.3f} / {a1['track_b']['intratissue_white_gap_fraction']:.3f}",
+            f"{h1['dog_bandpass_ratio']:.4f} / {h1['eosin_stroma_fraction']:.3f} / {h1['intratissue_white_gap_fraction']:.3f}" if has_hybrid else None,
+        ),
+        _row(
+            "A1: Clean-Glass OD Leak ↓",
+            f"{a1['baseline0']['clean_glass_od_leak']:.5f}",
+            f"{a1['track_a']['clean_glass_od_leak']:.5f}",
+            f"{a1['track_b']['clean_glass_od_leak']:.5f}",
+            f"{h1['clean_glass_od_leak']:.5f}" if has_hybrid else None,
+        ),
+        _row(
+            "A1: BIGR Hue Invariance ↑",
+            f"{a1['baseline0']['bigr_hue_invariance']:.4f}",
+            f"{a1['track_a']['bigr_hue_invariance']:.4f}",
+            f"{a1['track_b']['bigr_hue_invariance']:.4f}",
+            f"{h1['bigr_hue_invariance']:.4f}" if has_hybrid else None,
+        ),
+        _row(
+            "A1: Native 1:1 LapVar Ratio (WB)",
+            f"{a1['baseline0']['sharpness_ratio_vs_real_he_wb']:.3f}x",
+            f"{a1['track_a']['sharpness_ratio_vs_real_he_wb']:.3f}x",
+            f"{a1['track_b']['sharpness_ratio_vs_real_he_wb']:.3f}x",
+            f"{h1['sharpness_ratio_vs_real_he_wb']:.3f}x" if has_hybrid else None,
+        ),
+        _row(
+            "A2: 3x3 Overlap OD MAE ↓",
+            f"{a2['baseline0']['overlap_od_mae']:.4f}",
+            f"{a2['track_a']['overlap_od_mae']:.4f}",
+            f"{a2['track_b']['overlap_od_mae']:.4f}",
+            f"{h2['overlap_od_mae']:.4f}" if has_hybrid else None,
+        ),
+        _row(
+            "A2: Var-Error Spearman ↑",
+            f"{a2['baseline0']['var_error_spearman']:.4f}",
+            f"{a2['track_a']['var_error_spearman']:.4f}",
+            f"{a2['track_b']['var_error_spearman']:.4f}",
+            f"{h2['var_error_spearman']:.4f}" if has_hybrid else None,
+        ),
+        _row(
+            "A2: Vacuity BG-vs-FG Gap ↑",
+            "n/a",
+            "n/a",
+            f"{a2['track_b'].get('vacuity_bg_vs_fg_gap', 0.0):+.4f} "
+            f"(glass={a2['track_b'].get('vacuity_glass_mean', 0.0):.3f}, fg={a2['track_b'].get('vacuity_nuclear_fg_mean', 0.0):.3f})",
+            "n/a" if has_hybrid else None,
+        ),
+        _row(
+            "A2: AURC ↓ (Risk 100/80/60%)",
+            f"{a2['baseline0']['aurc']:.4f} ({a2['baseline0']['risk_at_cov_100']:.3f}/{a2['baseline0']['risk_at_cov_80']:.3f}/{a2['baseline0']['risk_at_cov_60']:.3f})",
+            f"{a2['track_a']['aurc']:.4f} ({a2['track_a']['risk_at_cov_100']:.3f}/{a2['track_a']['risk_at_cov_80']:.3f}/{a2['track_a']['risk_at_cov_60']:.3f})",
+            f"{a2['track_b']['aurc']:.4f} ({a2['track_b']['risk_at_cov_100']:.3f}/{a2['track_b']['risk_at_cov_80']:.3f}/{a2['track_b']['risk_at_cov_60']:.3f})",
+            f"{h2['aurc']:.4f} ({h2['risk_at_cov_100']:.3f}/{h2['risk_at_cov_80']:.3f}/{h2['risk_at_cov_60']:.3f})" if has_hybrid else None,
+        ),
+        _row(
+            "A3: NegCtrl FP Nuc OD (Glass/Ghost/RBC) ↓",
+            f"{a3['baseline0']['controls']['clean_glass']['fp_nuclear_od_rate']:.4f}/"
+            f"{a3['baseline0']['controls']['ghost_crypt']['fp_nuclear_od_rate']:.4f}/"
+            f"{a3['baseline0']['controls']['anucleate_rbc']['fp_nuclear_od_rate']:.4f}",
+            f"{a3['track_a']['controls']['clean_glass']['fp_nuclear_od_rate']:.4f}/"
+            f"{a3['track_a']['controls']['ghost_crypt']['fp_nuclear_od_rate']:.4f}/"
+            f"{a3['track_a']['controls']['anucleate_rbc']['fp_nuclear_od_rate']:.4f}",
+            f"{a3['track_b']['controls']['clean_glass']['fp_nuclear_od_rate']:.4f}/"
+            f"{a3['track_b']['controls']['ghost_crypt']['fp_nuclear_od_rate']:.4f}/"
+            f"{a3['track_b']['controls']['anucleate_rbc']['fp_nuclear_od_rate']:.4f}{tb_pan}",
+            f"{hc['clean_glass']['fp_nuclear_od_rate']:.4f}/"
+            f"{hc['ghost_crypt']['fp_nuclear_od_rate']:.4f}/"
+            f"{hc['anucleate_rbc']['fp_nuclear_od_rate']:.4f}"
+            if has_hybrid
+            else None,
+        ),
         "",
         "| Axis 4 (Foundation Representation) | Track C (Trained) | Track C (Untrained) | Baseline 0 Encoder |",
         "|---|---:|---:|---:|",
@@ -2770,6 +3396,16 @@ def format_head_to_head_table(results: Mapping[str, Any]) -> str:
         f"{a4['track_c_untrained']['matryoshka_64_to_768']['768']['overlap_margin']:+.3f} | "
         f"{b0_m64}/{b0_m256}/n/a |",
     ]
+    a5 = results.get("axis5_sealed_phikonv2_feature_metrics")
+    if a5:
+        lines += [
+            "",
+            f"| Axis 5 (Sealed Phikon-v2, backend={a5['backend']}) | MMD² vs Real H&E ↓ | Cos→Real Centroid ↑ |",
+            "|---|---:|---:|",
+        ]
+        for mk, mv in a5["models"].items():
+            mmd = "n/a" if mv["mmd2_vs_real_he"] is None else f"{mv['mmd2_vs_real_he']:.4f}"
+            lines.append(f"| {mk} | {mmd} | {mv['cosine_to_real_centroid']:.4f} |")
     return "\n".join(lines)
 
 
@@ -2789,6 +3425,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--crop-size", type=int, default=256, help="Native 1:1 crop size (default: 256)")
     ap.add_argument("--track-a-k", type=int, default=2, help="Track A posterior MC samples K (default: 2)")
     ap.add_argument("--track-a-nfe", type=int, default=1, help="Track A Shortcut NFE steps (default: 1)")
+    ap.add_argument("--track-c-hybrid-ckpt", default=None, help="Path to Track C-Hybrid checkpoint_wiseft_final.pt")
+    ap.add_argument("--with-track-c-hybrid", action="store_true", help="Include Wave-5 Track C-Hybrid in Axes 1-3")
+    ap.add_argument("--with-sealed-phikonv2", action="store_true", help="Add sealed Phikon-v2 feature scoring (Axis 5)")
+    ap.add_argument("--panel-out", default=None, help="Write the Wave-5 six-column comparison panel PNG")
     ap.add_argument("--device", default="cpu", help="Torch device (default: cpu)")
     ap.add_argument("--seed", type=int, default=2026, help="Deterministic RNG seed")
     ap.add_argument("--synthetic", action="store_true", help="Run fast deterministic synthetic smoke mode")
@@ -2810,6 +3450,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         seed=int(args.seed),
         device=str(args.device),
         synthetic=bool(args.synthetic),
+        track_c_hybrid_ckpt=args.track_c_hybrid_ckpt,
+        include_track_c_hybrid=True if (args.with_track_c_hybrid or args.track_c_hybrid_ckpt) else None,
+        include_sealed_phikonv2=bool(args.with_sealed_phikonv2),
+        wave5_panel_path=args.panel_out,
     )
     results = run_head_to_head_benchmark(cfg)
     print(format_head_to_head_table(results))
