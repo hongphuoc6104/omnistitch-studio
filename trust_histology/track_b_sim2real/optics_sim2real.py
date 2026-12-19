@@ -185,10 +185,15 @@ class PixelLayerNorm2d(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        mu = x.mean(dim=1, keepdim=True)
-        var = (x - mu).pow(2).mean(dim=1, keepdim=True)
-        x_hat = (x - mu) / torch.sqrt(var + self.eps)
-        return x_hat * self.weight + self.bias
+        c = x.shape[1]
+        y = F.layer_norm(
+            x.permute(0, 2, 3, 1),
+            (c,),
+            self.weight.view(c),
+            self.bias.view(c),
+            self.eps,
+        )
+        return y.permute(0, 3, 1, 2)
 
 
 class ResBlockLN(nn.Module):

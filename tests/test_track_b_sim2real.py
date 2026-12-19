@@ -368,6 +368,31 @@ class TestTrackBSim2Real(unittest.TestCase):
             self.assertTrue(np.array_equal(crop1, crop2))
             self.assertEqual(cache.used_bytes, arr.nbytes)
 
+    def test_fused_pixel_layernorm_parity_and_high_ram_cache_budget(self) -> None:
+        """Fused `PixelLayerNorm2d` matches exact formula `< 1e-5` & High-RAM cache scales to `<= 96 GiB`."""
+        import psutil
+        from types import SimpleNamespace
+
+        ln = _tb_optics.PixelLayerNorm2d(16, eps=1e-5)
+        with torch.no_grad():
+            ln.weight.copy_(torch.randn(1, 16, 1, 1))
+            ln.bias.copy_(torch.randn(1, 16, 1, 1))
+        x = torch.randn(2, 16, 12, 14)
+        mu = x.mean(dim=1, keepdim=True)
+        var = (x - mu).pow(2).mean(dim=1, keepdim=True)
+        ref = ((x - mu) / torch.sqrt(var + 1e-5)) * ln.weight + ln.bias
+        got = ln(x)
+        self.assertLess(float((got - ref).abs().max().item()), 1e-5)
+        self.assertEqual(tuple(ln.state_dict()["weight"].shape), (1, 16, 1, 1))
+
+        gib = 1024 ** 3
+        with mock.patch.object(psutil, "virtual_memory", return_value=SimpleNamespace(available=167 * gib)):
+            self.assertEqual(_BoundedUInt8FrameCache().max_bytes, int(167 * gib * 0.56))
+        with mock.patch.object(psutil, "virtual_memory", return_value=SimpleNamespace(available=200 * gib)):
+            self.assertEqual(_BoundedUInt8FrameCache().max_bytes, 96 * gib)
+        with mock.patch.object(psutil, "virtual_memory", return_value=SimpleNamespace(available=64 * gib)):
+            self.assertEqual(_BoundedUInt8FrameCache().max_bytes, int(64 * gib * 0.22))
+
 
 if __name__ == "__main__":
     unittest.main()

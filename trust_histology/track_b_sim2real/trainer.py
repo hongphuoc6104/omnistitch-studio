@@ -223,7 +223,12 @@ class _BoundedUInt8FrameCache:
                 import psutil
 
                 avail = int(psutil.virtual_memory().available)
-                max_bytes = min(30 * (1024 ** 3), int(avail * 0.22)) if avail >= 24 * (1024 ** 3) else 0
+                if avail >= 120 * (1024 ** 3):
+                    max_bytes = min(96 * (1024 ** 3), int(avail * 0.56))
+                elif avail >= 24 * (1024 ** 3):
+                    max_bytes = min(30 * (1024 ** 3), int(avail * 0.22))
+                else:
+                    max_bytes = 0
             except Exception:
                 max_bytes = 0
         self.max_bytes = int(max(0, max_bytes))

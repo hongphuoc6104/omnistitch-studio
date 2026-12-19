@@ -377,6 +377,18 @@ class TestTrackCFoundation(unittest.TestCase):
             self.assertNotIn(str(big_path), cache._store)
             self.assertLessEqual(cache.used_bytes, cache.max_bytes)
 
+            # High-RAM (avail >= 120 GiB) scales up to min(96 GiB, 56% avail); mid-RAM stays conservative
+            import psutil
+            from types import SimpleNamespace
+
+            gib = 1024 ** 3
+            with mock.patch.object(psutil, "virtual_memory", return_value=SimpleNamespace(available=170 * gib)):
+                self.assertEqual(_TrackCBoundedUInt8Cache(enabled=True).max_bytes, int(170 * gib * 0.56))
+            with mock.patch.object(psutil, "virtual_memory", return_value=SimpleNamespace(available=200 * gib)):
+                self.assertEqual(_TrackCBoundedUInt8Cache(enabled=True).max_bytes, 96 * gib)
+            with mock.patch.object(psutil, "virtual_memory", return_value=SimpleNamespace(available=64 * gib)):
+                self.assertEqual(_TrackCBoundedUInt8Cache(enabled=True).max_bytes, int(64 * gib * 0.28))
+
 
 if __name__ == "__main__":
     unittest.main()
