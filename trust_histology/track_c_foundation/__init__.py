@@ -17,6 +17,7 @@ from typing import Any, Dict, List, Tuple
 __all__ = [
     "BANNED_EVAL_TEACHERS",
     "CIVIDIS_CONTOUR_RGB_UINT8",
+    "CTransPathConvStem",
     "CalifuseConformalGate",
     "DebiasedUnbalancedSinkhornLoss",
     "DryBridgeMRLStudent",
@@ -42,6 +43,7 @@ __all__ = [
 
 _SYMBOL_TO_MODULE: Dict[str, str] = {
     "BANNED_EVAL_TEACHERS": ".models",
+    "CTransPathConvStem": ".models",
     "DryBridgeMRLStudent": ".models",
     "FrozenPFMTeacherEnsemble": ".models",
     "HaarDeGritStem": ".models",

@@ -152,6 +152,8 @@ class MatryoshkaMultiTeacherLoss(nn.Module):
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         total_mrl = torch.tensor(0.0, dtype=torch.float32)
         total_mucodi = torch.tensor(0.0, dtype=torch.float32)
+        total_cos_sim = 0.0
+        per_teacher_metrics: Dict[str, float] = {}
         active_teachers = 0
         device: Optional[torch.device] = None
 
@@ -177,14 +179,21 @@ class MatryoshkaMultiTeacherLoss(nn.Module):
                 l2_loss = F.mse_loss(s_u, t_u)
                 t_mrl = t_mrl + (cos_loss + self.l2_weight * l2_loss) / float(len(valid_ds))
             total_mrl = total_mrl + t_mrl
+            per_teacher_metrics[f"loss_mrl_{t_key}"] = float(t_mrl.detach().item())
 
             # MuCoDi cached teacher queue InfoNCE
             s_full = F.normalize(s_vec, p=2, dim=-1, eps=1e-6)
             t_full = F.normalize(t_vec, p=2, dim=-1, eps=1e-6)
+            pos_cos = (s_full * t_full).sum(dim=-1)
+            total_cos_sim += float(pos_cos.mean().detach().item())
             queue: torch.Tensor = getattr(self, f"queue_{t_key}")
             q_snap = queue.detach().clone()
-            pos_logits = (s_full * t_full).sum(dim=-1, keepdim=True) / self.temperature
+            pos_logits = pos_cos.unsqueeze(-1) / self.temperature
             neg_logits = torch.matmul(s_full, q_snap.T) / self.temperature
+            # Mask exact/near-duplicate teacher keys in queue (false negatives) so MuCoDi
+            # never repels a student embedding from its own identical teacher target.
+            dup_mask = torch.matmul(t_full, q_snap.T) > 0.995
+            neg_logits = neg_logits.masked_fill(dup_mask, -1e4)
             all_logits = torch.cat([pos_logits, neg_logits], dim=1)
             labels = torch.zeros(s_full.shape[0], dtype=torch.long, device=s_full.device)
             total_mucodi = total_mucodi + F.cross_entropy(all_logits, labels)
@@ -199,21 +208,40 @@ class MatryoshkaMultiTeacherLoss(nn.Module):
         mean_mrl = total_mrl / float(active_teachers)
         mean_mucodi = total_mucodi / float(active_teachers)
         loss = mean_mrl + self.contrast_weight * mean_mucodi
-        return loss, {
+        metrics: Dict[str, float] = {
             "loss_mrl": float(mean_mrl.detach().item()),
             "loss_mucodi": float(mean_mucodi.detach().item()),
+            "mrl_cos_sim": total_cos_sim / float(active_teachers),
         }
+        metrics.update(per_teacher_metrics)
+        return loss, metrics
 
 
 class MultiViewOverlapEquivarianceLoss(nn.Module):
     """Physical same-cell multi-view overlap equivariance + variance-covariance anti-collapse."""
 
-    def __init__(self, var_target: float = 1.0, cov_weight: float = 0.04) -> None:
+    def __init__(
+        self,
+        var_target: float = 1.0,
+        cov_weight: float = 0.04,
+        var_cov_weight: float = 1.0,
+        spatial_var_target: float = 0.50,
+        spatial_var_weight: float = 0.50,
+    ) -> None:
         super().__init__()
         self.var_target = float(var_target)
         self.cov_weight = float(cov_weight)
+        self.var_cov_weight = float(var_cov_weight)
+        self.spatial_var_target = float(spatial_var_target)
+        self.spatial_var_weight = float(spatial_var_weight)
 
     def _var_cov_reg(self, z: torch.Tensor) -> torch.Tensor:
+        """Scale-decoupled VICReg variance + finite-batch-calibrated correlation decorrelation.
+
+        Computes off-diagonal correlation on standardized channels (`z_centered / std`) so the
+        covariance penalty cannot be cheated by shrinking `std -> 0`, and calibrates the
+        high-dimensional Wishart baseline when `batch_size < dim` (`min(1, (B-1)/(D-1))`).
+        """
         zf = z.float()
         bsz, dim = zf.shape
         if bsz < 2:
@@ -222,10 +250,21 @@ class MultiViewOverlapEquivarianceLoss(nn.Module):
         std = torch.sqrt(z_centered.var(dim=0, unbiased=False) + 1e-4)
         var_loss = F.relu(self.var_target - std).mean()
 
-        cov = (z_centered.T @ z_centered) / float(max(1, bsz - 1))
-        off_diag = cov - torch.diag(torch.diag(cov))
-        cov_loss = (off_diag.pow(2).sum()) / float(dim)
+        z_unit = z_centered / std.clamp_min(1e-4)
+        corr = (z_unit.T @ z_unit) / float(max(1, bsz - 1))
+        off_diag = corr - torch.diag(torch.diag(corr))
+        batch_scale = min(1.0, float(max(1, bsz - 1)) / float(max(1, dim - 1)))
+        cov_loss = (off_diag.pow(2).sum() / float(dim)) * batch_scale
         return var_loss + self.cov_weight * cov_loss
+
+    def _spatial_var_reg(self, feat_map: torch.Tensor) -> Tuple[torch.Tensor, float]:
+        """Prevent `stride8_feat` from collapsing to a spatially constant vector."""
+        ff = feat_map.float()
+        flat = ff.permute(0, 2, 3, 1).reshape(-1, ff.shape[1])
+        if flat.shape[0] < 2:
+            return ff.new_tensor(0.0), 0.0
+        std = torch.sqrt(flat.var(dim=0, unbiased=False) + 1e-4)
+        return F.relu(self.spatial_var_target - std).mean(), float(std.mean().detach().item())
 
     def forward(
         self,
@@ -263,17 +302,43 @@ class MultiViewOverlapEquivarianceLoss(nn.Module):
 
         warped_a, warped_valid = warp_tensor_homography_3x3(stride8_a.float(), h_feat, m8_a)
         joint_mask = (warped_valid * m8_b).clamp(0.0, 1.0)
+        mask_denom = joint_mask.sum().clamp_min(1.0)
 
-        ua = F.normalize(warped_a.detach(), p=2, dim=1, eps=1e-6)
+        # Symmetric stop-grad cosine equivariance balances gradients across views A and B
+        ua = F.normalize(warped_a, p=2, dim=1, eps=1e-6)
         ub = F.normalize(stride8_b.float(), p=2, dim=1, eps=1e-6)
-        cos_diff = 1.0 - (ua * ub).sum(dim=1, keepdim=True)
-        spatial_equiv = (cos_diff * joint_mask).sum() / joint_mask.sum().clamp_min(1.0)
+        cos_a_to_b = 1.0 - (ua.detach() * ub).sum(dim=1, keepdim=True)
+        cos_b_to_a = 1.0 - (ua * ub.detach()).sum(dim=1, keepdim=True)
+        spatial_equiv = 0.5 * ((cos_a_to_b + cos_b_to_a) * joint_mask).sum() / mask_denom
 
         reg = 0.5 * (self._var_cov_reg(z_shared_a) + self._var_cov_reg(z_shared_b))
-        total = spatial_equiv + 0.15 * reg
+        s8_reg_a, s8_std_a = self._spatial_var_reg(stride8_a)
+        s8_reg_b, s8_std_b = self._spatial_var_reg(stride8_b)
+        s8_reg = 0.5 * (s8_reg_a + s8_reg_b)
+
+        with torch.no_grad():
+            za_f = z_shared_a.float()
+            zb_f = z_shared_b.float()
+            z_std = (
+                0.5
+                * (
+                    torch.sqrt(za_f.var(dim=0, unbiased=False) + 1e-4).mean()
+                    + torch.sqrt(zb_f.var(dim=0, unbiased=False) + 1e-4).mean()
+                )
+                if bsz >= 2
+                else za_f.new_tensor(0.0)
+            )
+
+        total = (
+            spatial_equiv
+            + self.var_cov_weight * reg
+            + self.spatial_var_weight * s8_reg
+        )
         return total, {
             "loss_overlap_spatial": float(spatial_equiv.detach().item()),
             "loss_var_cov": float(reg.detach().item()),
+            "z_shared_std": float(z_std.item()),
+            "stride8_std": 0.5 * (s8_std_a + s8_std_b),
         }
 
 
@@ -357,21 +422,26 @@ class IntraPatientHardNegativeNCELoss(nn.Module):
         if len(patient_ids) != bsz:
             raise ValueError(f"Expected {bsz} patient_ids, got {len(patient_ids)}")
 
-        logits = (za @ zp.T) / self.temperature  # (B, B)
-        same_pat = torch.zeros((bsz, bsz), device=za.device, dtype=torch.bool)
-        for i in range(bsz):
-            for j in range(bsz):
-                if i != j and str(patient_ids[i]) == str(patient_ids[j]):
-                    same_pat[i, j] = True
+        logits_ab = (za @ zp.T) / self.temperature  # (B, B)
+        logits_ba = logits_ab.T
+
+        pat_map: Dict[str, int] = {}
+        pat_indices = [pat_map.setdefault(str(p), len(pat_map)) for p in patient_ids]
+        pat_tensor = torch.tensor(pat_indices, device=za.device, dtype=torch.long)
+        eye = torch.eye(bsz, device=za.device, dtype=torch.bool)
+        same_pat = (pat_tensor.unsqueeze(1) == pat_tensor.unsqueeze(0)) & (~eye)
 
         # Upweight off-diagonal intra-patient negatives so learning patient exposure signature fails
         if bool(same_pat.any().item()):
-            logits = logits + same_pat.float() * float(
-                torch.log(torch.tensor(self.intra_patient_boost))
-            )
+            boost_log = float(torch.log(torch.tensor(self.intra_patient_boost)))
+            boost_mat = same_pat.float() * boost_log
+            logits_ab = logits_ab + boost_mat
+            logits_ba = logits_ba + boost_mat
 
         targets = torch.arange(bsz, device=za.device, dtype=torch.long)
-        return F.cross_entropy(logits, targets)
+        return 0.5 * (
+            F.cross_entropy(logits_ab, targets) + F.cross_entropy(logits_ba, targets)
+        )
 
 
 class TrackCLossSuite(nn.Module):
@@ -407,7 +477,10 @@ class TrackCLossSuite(nn.Module):
         homography_a_to_b_3x3: torch.Tensor,
         patient_ids: Sequence[str],
         serial_he_teacher_bag: Optional[Mapping[str, torch.Tensor]] = None,
+        serial_student_out: Optional[Mapping[str, object]] = None,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        # Strictly pair pointwise KD, 3x3 overlap equivariance, and intra-patient NCE on
+        # spatially aligned `(out_view_a, out_view_b, teacher_targets_a)` views.
         student_embs_a = out_view_a["teacher_embeddings"]  # type: ignore[assignment]
         kd_loss, kd_metrics = self.mrl_kd(student_embs_a, teacher_targets_a)  # type: ignore[arg-type]
 
@@ -427,19 +500,29 @@ class TrackCLossSuite(nn.Module):
             patient_ids=patient_ids,
         )
 
+        # Unpaired real unstained slides align solely at the distributional level (Debiased UOT)
+        # plus variance-covariance anti-collapse — never falsely matched 1-to-1 to random H&E crops.
         uot_loss = kd_loss.new_tensor(0.0)
+        serial_reg = kd_loss.new_tensor(0.0)
         if serial_he_teacher_bag:
+            serial_src = serial_student_out if serial_student_out is not None else out_view_a
+            serial_embs = serial_src["teacher_embeddings"]  # type: ignore[assignment]
             n_t = 0
-            for t_key, s_bag in student_embs_a.items():  # type: ignore[union-attr]
+            for t_key, s_bag in serial_embs.items():  # type: ignore[union-attr]
                 if t_key in serial_he_teacher_bag:
                     uot_loss = uot_loss + self.serial_uot(s_bag, serial_he_teacher_bag[t_key])
                     n_t += 1
             if n_t > 0:
                 uot_loss = uot_loss / float(n_t)
 
+        if serial_student_out is not None:
+            serial_reg = self.overlap_equiv._var_cov_reg(
+                serial_student_out["z_shared"]  # type: ignore[arg-type]
+            )
+
         total = (
             kd_loss
-            + self.w_overlap * ov_loss
+            + self.w_overlap * (ov_loss + 0.5 * self.overlap_equiv.var_cov_weight * serial_reg)
             + self.w_intra_nce * nce_loss
             + self.w_serial_uot * uot_loss
         )
@@ -450,4 +533,6 @@ class TrackCLossSuite(nn.Module):
         }
         metrics.update(kd_metrics)
         metrics.update(ov_metrics)
+        if serial_student_out is not None:
+            metrics["loss_var_cov_serial"] = float(serial_reg.detach().item())
         return total, metrics

@@ -65,6 +65,7 @@ run_steganography_audit = _tb_optics.run_steganography_audit
 
 TrackBConfig = _tb_trainer.TrackBConfig
 TrackBTrainer = _tb_trainer.TrackBTrainer
+RealPublicGIPanopticSampler = _tb_trainer.RealPublicGIPanopticSampler
 _BoundedUInt8FrameCache = _tb_trainer._BoundedUInt8FrameCache
 _compute_hv_maps = _tb_trainer._compute_hv_maps
 _load_crop_normalized_rgb01_fast = _tb_trainer._load_crop_normalized_rgb01_fast
@@ -392,6 +393,227 @@ class TestTrackBSim2Real(unittest.TestCase):
             self.assertEqual(_BoundedUInt8FrameCache().max_bytes, 96 * gib)
         with mock.patch.object(psutil, "virtual_memory", return_value=SimpleNamespace(available=64 * gib)):
             self.assertEqual(_BoundedUInt8FrameCache().max_bytes, int(64 * gib * 0.22))
+
+    def test_real_public_gi_sampler_glas_crc_and_75_25_blend(self) -> None:
+        """Verify GlaS exact GT glands + CRC-VAL-HE-7K 9-class priors + 75/25 blend & fallback."""
+        import cv2
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            glas_dir = root / "GlaS"
+            crc_dir = root / "CRC_VAL_HE_7K"
+            glas_dir.mkdir(parents=True)
+            for cls_name in ("LYM", "TUM", "NORM", "MUC", "STR", "MUS", "DEB", "ADI", "BACK"):
+                (crc_dir / cls_name).mkdir(parents=True)
+
+            # Build a synthetic H&E GlaS pair with bright mucin lumen + purple chromatin ring inside GT gland.
+            sample = generate_procedural_gi_sample(patch_size=128, magnification="10X", rng=np.random.default_rng(11))
+            he_u8 = np.clip(np.transpose(sample["he_rgb_01"], (1, 2, 0)) * 255.0, 0, 255).astype(np.uint8)
+            anno_u8 = (sample["gland_mask"][0] > 0.5).astype(np.uint8)
+            cv2.imwrite(str(glas_dir / "train_1.bmp"), cv2.cvtColor(he_u8, cv2.COLOR_RGB2BGR))
+            cv2.imwrite(str(glas_dir / "train_1_anno.bmp"), anno_u8)
+
+            # Populate all 9 CRC-VAL-HE-7K folders (BACK = bright glass, others = H&E tissue).
+            blank_u8 = np.full((64, 64, 3), 240, dtype=np.uint8)
+            he_64 = cv2.resize(he_u8, (64, 64), interpolation=cv2.INTER_AREA)
+            for cls_name in ("LYM", "TUM", "NORM", "MUC", "STR", "MUS", "DEB", "ADI", "BACK"):
+                arr = blank_u8 if cls_name == "BACK" else he_64
+                tifffile.imwrite(str(crc_dir / cls_name / f"{cls_name}_001.tif"), arr)
+
+            sampler = RealPublicGIPanopticSampler(str(root), magnification="10X", patch_size=64, seed=2026)
+            self.assertTrue(sampler.has_glas)
+            self.assertTrue(sampler.has_crc)
+            self.assertEqual(len(sampler.glas_pairs), 1)
+            self.assertEqual(sampler.summary()["crc_patches"], 9)
+
+            # GlaS sample check: exact GT gland decomposition + valid nuclei + Hv parity.
+            g_out = sampler._sample_glas(np.random.default_rng(5))
+            self.assertEqual(g_out["he_rgb_01"].shape, (3, 64, 64))
+            self.assertEqual(g_out["gland_mask"].shape, (3, 64, 64))
+            interior, lumen, wall = g_out["gland_mask"]
+            self.assertLess(float(np.abs((lumen + wall) - interior).max()), 1e-5)
+            self.assertEqual(float((lumen * (1.0 - interior)).sum()), 0.0)
+            self.assertGreater(int((g_out["inst_map"] > 0).sum()), 0)
+            self.assertLess(float(np.abs(g_out["hv_map"] - _compute_hv_maps(g_out["inst_map"])).max()), 1e-5)
+
+            # CRC BACK must produce zero nuclei and zero glands; LYM -> class 2; STR -> class 4; TUM -> class 1.
+            for cls_name, expected_cls in (("BACK", 0), ("LYM", 2), ("STR", 4), ("TUM", 1)):
+                sub_s = RealPublicGIPanopticSampler(str(crc_dir / cls_name), magnification="10X", patch_size=64)
+                # Point at parent containing only that single class folder via a dedicated temp dir.
+                sub_root = root / f"only_{cls_name}"
+                (sub_root / cls_name).mkdir(parents=True)
+                tifffile.imwrite(str(sub_root / cls_name / "p.tif"), blank_u8 if cls_name == "BACK" else he_64)
+                sub_s = RealPublicGIPanopticSampler(str(sub_root), magnification="10X", patch_size=64)
+                c_out = sub_s.sample_one(np.random.default_rng(7))
+                if expected_cls == 0:
+                    self.assertEqual(int((c_out["inst_map"] > 0).sum()), 0)
+                    self.assertEqual(float(c_out["gland_mask"].sum()), 0.0)
+                else:
+                    fg_ct = c_out["ct_label"][c_out["inst_map"] > 0]
+                    self.assertGreater(fg_ct.size, 0)
+                    self.assertTrue(bool(np.all(fg_ct == expected_cls)))
+
+            # Verify 75%/25% blend inside TrackBTrainer and seamless fallback when empty.
+            out_dir = Path(tmp) / "run"
+            cfg = TrackBConfig(
+                patch_size=64,
+                batch_size=4,
+                stage1_batch_size=6,
+                base_ch=16,
+                degrad_hidden=16,
+                degrad_blocks=2,
+                stage1_iters=1,
+                stage2_iters=1,
+                use_amp=False,
+                public_gi_root=str(root),
+                real_gi_ratio=0.75,
+                out_dir=str(out_dir),
+                seed=2026,
+            )
+            tr = TrackBTrainer(cfg, device=torch.device("cpu"))
+            self.assertEqual(tr.effective_stage1_batch_size, 6)
+            for _ in range(15):
+                batch = tr._sample_labeled_gi_batch(4)
+                self.assertEqual(tuple(batch["he_rgb_01"].shape), (4, 3, 64, 64))
+            real_frac = tr._real_gi_samples_served / float(tr._real_gi_samples_served + tr._proc_gi_samples_served)
+            self.assertGreater(real_frac, 0.55)
+            self.assertLess(real_frac, 0.95)
+
+            empty_dir = Path(tmp) / "empty_gi"
+            empty_dir.mkdir()
+            cfg_empty = TrackBConfig(
+                patch_size=64,
+                batch_size=2,
+                base_ch=16,
+                degrad_hidden=16,
+                degrad_blocks=2,
+                use_amp=False,
+                public_gi_root=str(empty_dir),
+                out_dir=str(Path(tmp) / "run_empty"),
+            )
+            tr_empty = TrackBTrainer(cfg_empty, device=torch.device("cpu"))
+            self.assertFalse(tr_empty.public_gi_sampler.has_real_data)
+            _ = tr_empty._sample_labeled_gi_batch(2)
+            self.assertEqual(tr_empty._real_gi_samples_served, 0)
+            self.assertEqual(tr_empty._proc_gi_samples_served, 2)
+
+    def test_stage2_split_backward_matches_combined_gradients_and_stage1_bs_default(self) -> None:
+        """Split micro-backward in Stage-2 must match unsplit combined backward gradients `< 1e-5`."""
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = TrackBConfig(
+                patch_size=64,
+                batch_size=2,
+                base_ch=16,
+                degrad_hidden=16,
+                degrad_blocks=2,
+                use_amp=False,
+                out_dir=tmp,
+                seed=2026,
+            )
+            tr = TrackBTrainer(cfg, device=torch.device("cpu"))
+            # Verify auto stage1_batch_size=64 resolution on simulated 80GB A100.
+            tr.device = torch.device("cuda")
+            with mock.patch.object(
+                torch.cuda, "get_device_properties", return_value=SimpleNamespace(total_memory=80 * (1024 ** 3))
+            ):
+                self.assertEqual(tr._resolve_stage1_batch_size(), 64)
+            tr.device = torch.device("cpu")
+
+            # Use deterministic inputs and compare combined vs split backward gradients on identical weights.
+            gi = tr._sample_labeled_gi_batch(2)
+            with torch.no_grad():
+                phys = tr.physics_sim(gi["he_rgb_01"], gi["tissue_mask"], randomize_optics=False)
+                x_sim = tr.degrad_net(phys["tho_phys_01"], phys["tissue_mask"], noise_z=torch.zeros_like(gi["tissue_mask"]))
+                c_h_gt, c_e_gt, _ = beer_lambert_unmix_torch(gi["he_rgb_01"], magnification="10X")
+            real_a = x_sim.clone()
+            real_b = torch.flip(x_sim, dims=[-1])
+            real_he = gi["he_rgb_01"].clone()
+            H_id = torch.eye(3).unsqueeze(0).expand(2, -1, -1)
+            m_real_he = _tb_optics.estimate_adaptive_tissue_mask(real_he)
+
+            for p in tr.he_teacher.parameters():
+                p.requires_grad_(False)
+            tr.panoptic_net.eval()  # disable stochastic dropout for exact deterministic parity check
+
+            # 1. Reference unsplit combined backward
+            tr.opt_pan.zero_grad(set_to_none=True)
+            torch.manual_seed(999)
+            out_sim = tr.panoptic_net(x_sim)
+            l_od = tr.od_loss(
+                out_sim["stain_mu_ch"], out_sim["stain_mu_ce"], out_sim["stain_logvar_ch"], out_sim["stain_logvar_ce"],
+                out_sim["virt_od"], c_h_gt, c_e_gt, gi["tissue_mask"],
+            )
+            l_inst = tr.inst_loss(
+                out_sim["inst_np_logit"], out_sim["inst_hv"], out_sim["inst_seed_logit"], out_sim["inst_bnd_logit"],
+                gi["np_mask"], gi["hv_map"],
+            )
+            l_edl = tr.edl_loss(out_sim["ct_alpha"], out_sim["ct_vacuity"], gi["ct_label"], anneal_factor=0.5)
+            l_gl = tr.gland_loss(out_sim["gland_logits"], gi["gland_mask"])
+            t_v = tr.he_teacher(out_sim["virt_he_01"])
+            l_cl = (
+                torch.nn.functional.binary_cross_entropy_with_logits(t_v["inst_np_logit"].float(), gi["np_mask"].float())
+                + torch.nn.functional.mse_loss(t_v["inst_hv"].float(), gi["hv_map"].float())
+                + torch.nn.functional.binary_cross_entropy_with_logits(t_v["gland_logits"].float(), gi["gland_mask"].float())
+            )
+            out_a1 = tr.panoptic_net(real_a)
+            out_a2 = tr.panoptic_net(real_a)
+            out_b = tr.panoptic_net(real_b)
+            l_m = tr.match_loss(out_a1, out_a2)
+            l_mvo = tr.mvo_loss(out_a1, out_b, H_id)
+            m_rv = _tb_optics.estimate_adaptive_tissue_mask(out_a1["virt_he_01"].detach())
+            l_swd = tr.swd_loss(out_a1["virt_he_01"], real_he, m_rv, m_real_he)
+            loss_comb = (
+                1.0 * l_od["od_total"] + 1.5 * l_inst["inst_total"] + 1.0 * l_edl["edl_total"]
+                + 1.0 * l_gl["gland_total"] + 0.4 * l_cl + 0.35 * l_m + 0.50 * l_mvo["mvo_total"] + 0.60 * l_swd
+            )
+            loss_comb.backward()
+            ref_grads = [p.grad.detach().clone() for p in tr.panoptic_net.parameters() if p.grad is not None]
+
+            # 2. Split micro-backward matching train_stage2_step
+            tr.opt_pan.zero_grad(set_to_none=True)
+            torch.manual_seed(999)
+            out_sim = tr.panoptic_net(x_sim)
+            l_od = tr.od_loss(
+                out_sim["stain_mu_ch"], out_sim["stain_mu_ce"], out_sim["stain_logvar_ch"], out_sim["stain_logvar_ce"],
+                out_sim["virt_od"], c_h_gt, c_e_gt, gi["tissue_mask"],
+            )
+            l_inst = tr.inst_loss(
+                out_sim["inst_np_logit"], out_sim["inst_hv"], out_sim["inst_seed_logit"], out_sim["inst_bnd_logit"],
+                gi["np_mask"], gi["hv_map"],
+            )
+            l_edl = tr.edl_loss(out_sim["ct_alpha"], out_sim["ct_vacuity"], gi["ct_label"], anneal_factor=0.5)
+            l_gl = tr.gland_loss(out_sim["gland_logits"], gi["gland_mask"])
+            t_v = tr.he_teacher(out_sim["virt_he_01"])
+            l_cl = (
+                torch.nn.functional.binary_cross_entropy_with_logits(t_v["inst_np_logit"].float(), gi["np_mask"].float())
+                + torch.nn.functional.mse_loss(t_v["inst_hv"].float(), gi["hv_map"].float())
+                + torch.nn.functional.binary_cross_entropy_with_logits(t_v["gland_logits"].float(), gi["gland_mask"].float())
+            )
+            (
+                1.0 * l_od["od_total"] + 1.5 * l_inst["inst_total"] + 1.0 * l_edl["edl_total"]
+                + 1.0 * l_gl["gland_total"] + 0.4 * l_cl
+            ).backward()
+            del out_sim, t_v
+
+            out_a1 = tr.panoptic_net(real_a)
+            out_a2 = tr.panoptic_net(real_a)
+            l_m = 0.35 * tr.match_loss(out_a1, out_a2)
+            l_m.backward(retain_graph=True)
+            del out_a2, l_m
+
+            out_b = tr.panoptic_net(real_b)
+            l_mvo = tr.mvo_loss(out_a1, out_b, H_id)
+            m_rv = _tb_optics.estimate_adaptive_tissue_mask(out_a1["virt_he_01"].detach())
+            l_swd = tr.swd_loss(out_a1["virt_he_01"], real_he, m_rv, m_real_he)
+            (0.50 * l_mvo["mvo_total"] + 0.60 * l_swd).backward()
+            del out_a1, out_b
+
+            split_grads = [p.grad.detach().clone() for p in tr.panoptic_net.parameters() if p.grad is not None]
+            self.assertEqual(len(ref_grads), len(split_grads))
+            max_diff = max(float((rg - sg).abs().max().item()) for rg, sg in zip(ref_grads, split_grads))
+            self.assertLess(max_diff, 1e-5)
 
 
 if __name__ == "__main__":

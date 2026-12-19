@@ -21,11 +21,13 @@ from __future__ import annotations
 
 import argparse
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import csv
 from dataclasses import asdict, dataclass
 import hashlib
 import json
 import math
+import mmap
 import os
 from pathlib import Path
 import random
@@ -54,6 +56,7 @@ if __package__ in (None, ""):
         sys.path.insert(0, _PKG_PARENT)
     from track_a_bridge.losses import (  # type: ignore
         TrackABridgeLossSuite,
+        build_ot_aligned_od_target,
         compute_multiview_overlap_loss,
         extract_od_structure_descriptor,
         warp_perspective_3x3_torch,
@@ -71,6 +74,7 @@ if __package__ in (None, ""):
 else:
     from .losses import (
         TrackABridgeLossSuite,
+        build_ot_aligned_od_target,
         compute_multiview_overlap_loss,
         extract_od_structure_descriptor,
         warp_perspective_3x3_torch,
@@ -138,6 +142,7 @@ class TrackATrainConfig:
     amp_dtype: str = "auto"  # "auto" | "bf16" | "fp32"
     use_checkpoint: bool = False
     num_workers: int = 0
+    precache_ram: bool = True
     seed: int = 2026
     device: str = "auto"
     resume: str = ""
@@ -509,6 +514,11 @@ def load_overlap_manifest(
 _WORKER_FRAME_CACHE: "OrderedDict[str, np.ndarray]" = OrderedDict()
 _WORKER_CACHE_BYTES: int = 0
 _WORKER_MAX_CACHE_BYTES: Optional[int] = None
+_WORKER_CACHE_DIVISOR: int = 4
+
+# Zero-copy POSIX anonymous shared-memory RAM cache populated BEFORE DataLoader fork
+_SHARED_MMAP_BUF: Optional[mmap.mmap] = None
+_SHARED_FRAME_INDEX: Dict[str, Tuple[int, int, int, int]] = {}
 
 
 def _get_worker_max_cache_bytes() -> int:
@@ -518,21 +528,17 @@ def _get_worker_max_cache_bytes() -> int:
             import psutil
 
             avail = int(psutil.virtual_memory().available)
-            # Budget up to 4% of available RAM per worker (<= 5 GiB/worker; 0 if < 12 GiB free)
-            _WORKER_MAX_CACHE_BYTES = min(5 * (1024 ** 3), int(avail * 0.04)) if avail >= 12 * (1024 ** 3) else 0
+            div = max(1, int(_WORKER_CACHE_DIVISOR))
+            # Budget up to 50% of available RAM split evenly across workers (<= 24 GiB/worker; 0 if < 12 GiB free)
+            _WORKER_MAX_CACHE_BYTES = (
+                min(24 * (1024 ** 3), int(avail * 0.50 / div)) if avail >= 12 * (1024 ** 3) else 0
+            )
         except Exception:
             _WORKER_MAX_CACHE_BYTES = 0
     return _WORKER_MAX_CACHE_BYTES
 
 
-def _read_rgb_uint8(path: Union[str, Path]) -> np.ndarray:
-    global _WORKER_CACHE_BYTES
-    key = str(path)
-    max_b = _get_worker_max_cache_bytes()
-    if max_b > 0 and key in _WORKER_FRAME_CACHE:
-        _WORKER_FRAME_CACHE.move_to_end(key)
-        return _WORKER_FRAME_CACHE[key]
-
+def _decode_rgb_uint8_uncached(path: Union[str, Path]) -> np.ndarray:
     p = Path(path)
     if p.suffix.lower() in (".tif", ".tiff"):
         arr = tifffile.imread(str(p))
@@ -546,10 +552,141 @@ def _read_rgb_uint8(path: Union[str, Path]) -> np.ndarray:
         elif arr.dtype != np.uint8:
             scale = 255.0 if float(arr.max()) <= 1.5 else 1.0
             arr = np.clip(np.round(arr.astype(np.float32) * scale), 0, 255).astype(np.uint8)
-        out = np.ascontiguousarray(arr)
-    else:
-        with Image.open(str(p)) as im:
-            out = np.ascontiguousarray(np.asarray(im.convert("RGB"), dtype=np.uint8))
+        return np.ascontiguousarray(arr)
+    with Image.open(str(p)) as im:
+        return np.ascontiguousarray(np.asarray(im.convert("RGB"), dtype=np.uint8))
+
+
+def _probe_image_hw(path: Path) -> Optional[Tuple[int, int]]:
+    try:
+        if path.suffix.lower() in (".tif", ".tiff"):
+            with tifffile.TiffFile(str(path)) as tf:
+                sh = tf.pages[0].shape
+                if len(sh) == 2:
+                    return int(sh[0]), int(sh[1])
+                if len(sh) == 3:
+                    if sh[0] in (3, 4) and sh[-1] not in (3, 4):
+                        return int(sh[1]), int(sh[2])
+                    return int(sh[0]), int(sh[1])
+                return None
+        with Image.open(str(path)) as im:
+            w, h = im.size
+            return int(h), int(w)
+    except Exception:
+        return None
+
+
+def _precache_frames_shared_mmap(paths: Sequence[Path], max_ram_frac: float = 0.72) -> Dict[str, Any]:
+    """Decode all unique train frames ONCE into a single anonymous `MAP_SHARED` `mmap` buffer.
+
+    Populated in the parent process BEFORE `DataLoader` forks so every worker reads 100% of
+    frames directly from shared uint8 RAM with zero disk I/O, zero TIFF decode overhead, and
+    zero Copy-on-Write duplication across workers.
+    """
+    global _SHARED_MMAP_BUF, _SHARED_FRAME_INDEX
+    if not paths or not hasattr(mmap, "MAP_SHARED") or sys.platform == "win32":
+        return {"enabled": False, "reason": "unsupported_or_empty"}
+    try:
+        import psutil
+
+        avail = int(psutil.virtual_memory().available)
+    except Exception:
+        return {"enabled": False, "reason": "no_psutil"}
+
+    if avail < 24 * (1024 ** 3):
+        return {"enabled": False, "reason": "low_ram", "avail_gib": round(avail / (1024 ** 3), 2)}
+
+    unique_paths = sorted({p.resolve() for p in paths if p.is_file()})
+    if not unique_paths:
+        return {"enabled": False, "reason": "no_files"}
+
+    # Quick header scan to compute exact byte offsets before allocating shared mmap
+    t0 = time.perf_counter()
+    n_threads = max(2, min(12, os.cpu_count() or 4))
+    with ThreadPoolExecutor(max_workers=n_threads) as pool:
+        hw_list = list(pool.map(_probe_image_hw, unique_paths))
+
+    budget = int(avail * max_ram_frac)
+    entries: List[Tuple[Path, int, int, int]] = []
+    offset = 0
+    for p, hw in zip(unique_paths, hw_list):
+        if hw is None or hw[0] <= 0 or hw[1] <= 0:
+            continue
+        nbytes = hw[0] * hw[1] * 3
+        if offset + nbytes > budget:
+            break
+        entries.append((p, offset, hw[0], hw[1]))
+        offset += nbytes
+
+    if not entries or offset <= 0:
+        return {"enabled": False, "reason": "exceeds_budget", "avail_gib": round(avail / (1024 ** 3), 2)}
+
+    # Release any prior shared buffer cleanly before allocating a new one
+    if _SHARED_MMAP_BUF is not None:
+        try:
+            _SHARED_MMAP_BUF.close()
+        except Exception:
+            pass
+        _SHARED_MMAP_BUF = None
+        _SHARED_FRAME_INDEX = {}
+
+    buf = mmap.mmap(-1, offset, flags=mmap.MAP_SHARED, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+    new_index: Dict[str, Tuple[int, int, int, int]] = {}
+    failed = 0
+
+    def _fill_slot(item: Tuple[Path, int, int, int]) -> Tuple[str, Optional[Tuple[int, int, int, int]]]:
+        p_i, off_i, h_i, w_i = item
+        try:
+            arr = _decode_rgb_uint8_uncached(p_i)
+            if arr.shape[0] != h_i or arr.shape[1] != w_i or arr.shape[2] != 3:
+                return str(p_i), None
+            view = np.frombuffer(buf, dtype=np.uint8, count=h_i * w_i * 3, offset=off_i).reshape(h_i, w_i, 3)
+            np.copyto(view, arr)
+            return str(p_i), (off_i, h_i, w_i, 3)
+        except Exception:
+            return str(p_i), None
+
+    with ThreadPoolExecutor(max_workers=n_threads) as pool:
+        for key, meta in pool.map(_fill_slot, entries):
+            if meta is not None:
+                new_index[key] = meta
+            else:
+                failed += 1
+
+    _SHARED_MMAP_BUF = buf
+    _SHARED_FRAME_INDEX = new_index
+    elapsed = round(time.perf_counter() - t0, 2)
+    return {
+        "enabled": True,
+        "cached_frames": len(new_index),
+        "total_frames": len(unique_paths),
+        "failed": failed,
+        "cached_gib": round(offset / (1024 ** 3), 2),
+        "elapsed_s": elapsed,
+    }
+
+
+def _read_rgb_uint8(path: Union[str, Path]) -> np.ndarray:
+    global _WORKER_CACHE_BYTES
+    key = str(path)
+    meta = _SHARED_FRAME_INDEX.get(key)
+    if meta is not None and _SHARED_MMAP_BUF is not None:
+        off, h, w, c = meta
+        return np.frombuffer(_SHARED_MMAP_BUF, dtype=np.uint8, count=h * w * c, offset=off).reshape(h, w, c)
+    # Also check resolved path key in case path string wasn't canonicalized
+    if _SHARED_FRAME_INDEX and _SHARED_MMAP_BUF is not None:
+        rkey = os.path.realpath(key)
+        meta = _SHARED_FRAME_INDEX.get(rkey)
+        if meta is not None:
+            off, h, w, c = meta
+            return np.frombuffer(_SHARED_MMAP_BUF, dtype=np.uint8, count=h * w * c, offset=off).reshape(h, w, c)
+
+    max_b = _get_worker_max_cache_bytes()
+    if max_b > 0 and key in _WORKER_FRAME_CACHE:
+        _WORKER_FRAME_CACHE.move_to_end(key)
+        return _WORKER_FRAME_CACHE[key]
+
+    out = _decode_rgb_uint8_uncached(path)
 
     if max_b > 0 and out.nbytes <= max_b // 4:
         while _WORKER_FRAME_CACHE and (_WORKER_CACHE_BYTES + out.nbytes > max_b):
@@ -579,18 +716,19 @@ def _crop_native_patch(rgb_u8: np.ndarray, patch_size: int, rng: random.Random) 
     best_crop = rgb_u8[0:ps, 0:ps]
     best_y, best_x = 0, 0
     best_score = -1.0
+    stride = 4 if ps >= 128 else 1
     for _ in range(6):
         y0 = rng.randint(0, max_y) if max_y > 0 else 0
         x0 = rng.randint(0, max_x) if max_x > 0 else 0
         crop = rgb_u8[y0 : y0 + ps, x0 : x0 + ps]
         # Prefer tissue-bearing regions (higher local contrast / lower gray luminance)
-        gray = crop.mean(axis=2)
+        gray = crop[::stride, ::stride].mean(axis=2)
         score = float(gray.std()) + max(0.0, 185.0 - float(gray.mean())) * 0.4
         if score > best_score:
             best_score = score
             best_crop = crop
             best_y, best_x = y0, x0
-    return np.ascontiguousarray(best_crop), best_y, best_x
+    return np.ascontiguousarray(best_crop.copy()), best_y, best_x
 
 
 def _make_synthetic_vignette_overlap(
@@ -695,8 +833,8 @@ def _sample_physical_overlap_crop_pair(
     xa0 = max(0, min(wa - ps, xa0))
     ya0 = max(0, min(ha - ps, ya0))
 
-    crop_a = np.ascontiguousarray(img_a[ya0 : ya0 + ps, xa0 : xa0 + ps])
-    crop_b = np.ascontiguousarray(img_b[yb0 : yb0 + ps, xb0 : xb0 + ps])
+    crop_a = np.ascontiguousarray(img_a[ya0 : ya0 + ps, xa0 : xa0 + ps].copy())
+    crop_b = np.ascontiguousarray(img_b[yb0 : yb0 + ps, xb0 : xb0 + ps].copy())
 
     T_a = np.array([[1.0, 0.0, float(xa0)], [0.0, 1.0, float(ya0)], [0.0, 0.0, 1.0]], dtype=np.float64)
     T_b_inv = np.array([[1.0, 0.0, float(-xb0)], [0.0, 1.0, float(-yb0)], [0.0, 0.0, 1.0]], dtype=np.float64)
@@ -985,29 +1123,41 @@ def _save_validation_panel(
     x_m11: torch.Tensor,
     post: Dict[str, torch.Tensor],
 ) -> None:
-    """Save compact horizontal PIL panel: [Input | Mean H&E | Sample 1 | Sample 2 | OD Var | Risk]."""
+    """Save compact PIL panel: [Input | Mean H&E | Sample 1 | Sample 2 | OD Var | Risk].
+
+    Saves 1 row for tiny smoke-test crops (`<=64px` or `B<=2`) and stacks up to 4 diverse
+    patient rows vertically for full `256px` training validation panels.
+    """
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    x_01 = ((x_m11[0].detach().cpu().float() * 0.5 + 0.5).clamp(0.0, 1.0).permute(1, 2, 0).numpy() * 255.0)
-    mean_he = (post["mean_he_rgb"][0].detach().cpu().float().clamp(0.0, 1.0).permute(1, 2, 0).numpy() * 255.0)
-    s0 = (post["samples_he_rgb"][0, 0].detach().cpu().float().clamp(0.0, 1.0).permute(1, 2, 0).numpy() * 255.0)
-    s1 = (post["samples_he_rgb"][0, 1].detach().cpu().float().clamp(0.0, 1.0).permute(1, 2, 0).numpy() * 255.0)
+    bsz = int(x_m11.shape[0])
+    w_px = int(x_m11.shape[-1])
+    n_rows = 1 if (w_px <= 64 or bsz <= 2) else min(4, bsz)
 
-    var_tot = post["od_epistemic_variance_map"][0].detach().cpu().float().sum(dim=0).numpy()
-    vmax = max(0.05, float(np.percentile(var_tot, 99.0)))
-    var_rgb = _heatmap_u8(var_tot, vmax=vmax)
+    rows: List[np.ndarray] = []
+    for idx in range(n_rows):
+        x_01 = ((x_m11[idx].detach().cpu().float() * 0.5 + 0.5).clamp(0.0, 1.0).permute(1, 2, 0).numpy() * 255.0)
+        mean_he = (post["mean_he_rgb"][idx].detach().cpu().float().clamp(0.0, 1.0).permute(1, 2, 0).numpy() * 255.0)
+        s0 = (post["samples_he_rgb"][idx, 0].detach().cpu().float().clamp(0.0, 1.0).permute(1, 2, 0).numpy() * 255.0)
+        s1 = (post["samples_he_rgb"][idx, 1].detach().cpu().float().clamp(0.0, 1.0).permute(1, 2, 0).numpy() * 255.0)
 
-    risk_2d = post["hallucination_risk_map"][0, 0].detach().cpu().float().numpy()
-    risk_rgb = _heatmap_u8(risk_2d, vmax=1.0)
+        var_tot = post["od_epistemic_variance_map"][idx].detach().cpu().float().sum(dim=0).numpy()
+        vmax = max(0.02, float(np.percentile(var_tot, 99.0)))
+        var_rgb = _heatmap_u8(var_tot, vmax=vmax)
 
-    tiles = [
-        np.clip(np.round(x_01), 0, 255).astype(np.uint8),
-        np.clip(np.round(mean_he), 0, 255).astype(np.uint8),
-        np.clip(np.round(s0), 0, 255).astype(np.uint8),
-        np.clip(np.round(s1), 0, 255).astype(np.uint8),
-        var_rgb,
-        risk_rgb,
-    ]
-    panel = np.concatenate(tiles, axis=1)
+        risk_2d = post["hallucination_risk_map"][idx, 0].detach().cpu().float().numpy()
+        risk_rgb = _heatmap_u8(risk_2d, vmax=1.0)
+
+        tiles = [
+            np.clip(np.round(x_01), 0, 255).astype(np.uint8),
+            np.clip(np.round(mean_he), 0, 255).astype(np.uint8),
+            np.clip(np.round(s0), 0, 255).astype(np.uint8),
+            np.clip(np.round(s1), 0, 255).astype(np.uint8),
+            var_rgb,
+            risk_rgb,
+        ]
+        rows.append(np.concatenate(tiles, axis=1))
+
+    panel = rows[0] if len(rows) == 1 else np.concatenate(rows, axis=0)
     Image.fromarray(panel, mode="RGB").save(str(out_path))
 
 
@@ -1070,6 +1220,13 @@ class TrackATrainer:
             self._maybe_resume(self.cfg.resume)
 
     def _build_data(self) -> Tuple[DataLoader, Dict[str, torch.Tensor]]:
+        global _WORKER_CACHE_DIVISOR
+        _WORKER_CACHE_DIVISOR = max(1, int(self.cfg.num_workers))
+        self.precache_info: Dict[str, Any] = {"enabled": False}
+        val_tho_pool: List[Path] = []
+        overlap_edges_for_val: List[Dict[str, Any]] = []
+        he_paths_for_val: List[Path] = []
+
         if self.cfg.smoke_test or not self.cfg.data_root:
             ds: Dataset = SyntheticHistologySmokeDataset(
                 patch_size=self.cfg.patch_size,
@@ -1083,6 +1240,12 @@ class TrackATrainer:
             tho_paths, he_paths = _discover_unpaired_slides(
                 self.cfg.data_root, mag=self.cfg.mag, excluded_hashes=excluded
             )
+            # Also discover held-out val THO slides (zero train leakage) for diverse visual panels
+            if splits["val"]:
+                val_excl = splits["train"] | splits["test"]
+                val_tho_pool, _ = _discover_unpaired_slides(
+                    self.cfg.data_root, mag=self.cfg.mag, excluded_hashes=val_excl
+                )
             overlap_edges = load_overlap_manifest(
                 self.cfg.overlap_manifest,
                 data_root=self.cfg.data_root,
@@ -1091,12 +1254,22 @@ class TrackATrainer:
                 mag=self.cfg.mag,
                 tho_paths=tho_paths,
             )
+            overlap_edges_for_val = overlap_edges
+            he_paths_for_val = he_paths
             if overlap_edges:
                 self.overlap_source = f"physical_manifest({len(overlap_edges)}_edges)"
             else:
                 self.overlap_source = "synthetic_vignette_fallback"
 
             if tho_paths and he_paths:
+                if self.cfg.precache_ram:
+                    all_train_paths: List[Path] = list(tho_paths) + list(he_paths)
+                    for e in overlap_edges:
+                        all_train_paths.append(Path(e["view_a"]))
+                        all_train_paths.append(Path(e["view_b"]))
+                    self.precache_info = _precache_frames_shared_mmap(all_train_paths)
+                    if self.precache_info.get("enabled"):
+                        print(f"[track_a] Shared RAM precache ready: {self.precache_info}", flush=True)
                 ds = TrackABridgeDataset(
                     tho_paths=tho_paths,
                     he_paths=he_paths,
@@ -1124,8 +1297,45 @@ class TrackATrainer:
             loader_kwargs["persistent_workers"] = True
             loader_kwargs["prefetch_factor"] = 4
         loader = DataLoader(ds, **loader_kwargs)
+
         # Fixed validation batch for consistent longitudinal tracking
-        val_samples = [ds[i] for i in range(min(2, len(ds)))]
+        if isinstance(ds, TrackABridgeDataset) and self.cfg.patch_size > 64:
+            val_rng = random.Random(self.cfg.seed + 777)
+            src_pool = val_tho_pool if val_tho_pool else ds.tho_paths
+            # Pick 4 evenly spaced slides across distinct patients (avoiding single-patient bias)
+            n_val = 4
+            val_samples: List[Dict[str, torch.Tensor]] = []
+            for vi in range(n_val):
+                p_tho = src_pool[(vi * len(src_pool)) // n_val + min(len(src_pool) - 1, len(src_pool) // (2 * n_val))]
+                p_he = he_paths_for_val[(vi * len(he_paths_for_val)) // n_val]
+                tho_u8, _, _ = _crop_native_patch(_read_rgb_uint8(p_tho), self.cfg.patch_size, val_rng)
+                he_u8, _, _ = _crop_native_patch(_read_rgb_uint8(p_he), self.cfg.patch_size, val_rng)
+                ov_s: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None
+                is_r = 0.0
+                if overlap_edges_for_val:
+                    for tries in range(6):
+                        e_idx = ((vi * len(overlap_edges_for_val)) // n_val + tries * 7) % len(overlap_edges_for_val)
+                        ov_s = _sample_physical_overlap_crop_pair(
+                            overlap_edges_for_val[e_idx], self.cfg.patch_size, val_rng
+                        )
+                        if ov_s is not None:
+                            is_r = 1.0
+                            break
+                if ov_s is None:
+                    ov_s = _make_synthetic_vignette_overlap(tho_u8, val_rng)
+                va_u8, vb_u8, H_ab = ov_s
+                val_samples.append(
+                    {
+                        "unstained": _numpy_u8_to_m11(tho_u8),
+                        "he": _numpy_u8_to_m11(he_u8),
+                        "overlap_a": _numpy_u8_to_m11(va_u8),
+                        "overlap_b": _numpy_u8_to_m11(vb_u8),
+                        "H_a_to_b": torch.from_numpy(H_ab),
+                        "is_real_overlap": torch.tensor(is_r, dtype=torch.float32),
+                    }
+                )
+        else:
+            val_samples = [ds[i] for i in range(min(2, len(ds)))]
         val_batch = {
             k: torch.stack([s[k] for s in val_samples], dim=0)
             for k in val_samples[0].keys()
@@ -1165,12 +1375,13 @@ class TrackATrainer:
             cond = extract_physical_gland_conditioning(x_m11, mag=self.cfg.mag)
             y_01 = (y_m11 * 0.5 + 0.5).clamp(0.0, 1.0)
             ch_gt, ce_gt = deconvolve_ctump_od(y_01, mag=self.cfg.mag)
-            c1_gt = torch.cat([ch_gt, ce_gt], dim=1)
+            # Keep real H&E targets inside the exact reachable physical OD codomain of the head
+            c1_gt = torch.cat([ch_gt.clamp(0.0, 2.15), ce_gt.clamp(0.0, 1.52)], dim=1)
 
             # Unbalanced Sinkhorn OT coupling (eps=0.04, tau=0.30) in OD/structure space
             if bsz >= 2:
                 x_desc = extract_od_structure_descriptor(cond["c0_dry"], cond["m_tissue"], cond["m_lumen_clean"])
-                mt_y = ((ch_gt + ce_gt) > 0.08).float()
+                mt_y = ((c1_gt[:, 0:1] + c1_gt[:, 1:2]) > 0.08).float()
                 y_desc = extract_od_structure_descriptor(c1_gt, mt_y, None)
                 rho_tis_x = cond["m_tissue"].mean(dim=(1, 2, 3))
                 rho_lum_x = cond["m_lumen_clean"].mean(dim=(1, 2, 3))
@@ -1189,6 +1400,10 @@ class TrackATrainer:
                 c1_coupled = c1_gt
                 ot_weights = torch.ones((bsz,), device=self.device, dtype=torch.float32)
 
+            # Build spatially-aligned 1D-OT joint (C_H, C_E) bridge endpoint from coupled real H&E
+            # so pixelwise CFM regression never cancels tissue structure into flat lavender blur!
+            c1_aligned = build_ot_aligned_od_target(cond, c1_coupled)
+
             tau_gate = cond["tau_gate"]
             c0_dry = cond["c0_dry"] * tau_gate
             # Logit-normal flow time t in [1e-3, 1 - 1e-3]
@@ -1199,19 +1414,19 @@ class TrackATrainer:
         with torch.amp.autocast(device_type=self.device.type, dtype=self.amp_dtype, enabled=self.amp_enabled):
             sigma_lat, _ = self.model.predict_uncertainty_scales(cond)
             c_t, v_target = self.model.sample_bridge_state(
-                c0_dry, c1_coupled, t, tau_gate=tau_gate, sigma_lat=sigma_lat
+                c0_dry, c1_aligned, t, tau_gate=tau_gate, sigma_lat=sigma_lat
             )
             v_pred = self.model.forward_velocity(c_t, t, d_base, cond, z_latent=z_lat, sigma_lat=sigma_lat)
 
-        # Shortcut Self-Consistency Branch (Frans et al. ICLR 2025) on shared latent z_sc
-        n_sc = max(1, bsz // 2) if bsz >= 2 else 1
-        d_choices = torch.tensor([0.125, 0.25, 0.5], device=self.device, dtype=torch.float32)
-        d_sc = d_choices[torch.randint(0, 3, (n_sc,), device=self.device)]
+        # Shortcut Self-Consistency Branch (Frans et al. ICLR 2025) covering both d=0.5 (nfe=2) & d=1.0 (nfe=1)
+        n_sc = max(1, min(8, bsz // 4)) if bsz >= 4 else 1
+        d_choices = torch.tensor([0.25, 0.5], device=self.device, dtype=torch.float32)
+        d_sc = d_choices[torch.randint(0, 2, (n_sc,), device=self.device)]
         t_sc = torch.rand((n_sc,), device=self.device, dtype=torch.float32) * (1.0 - 2.0 * d_sc).clamp(min=0.0)
         cond_sc = {k: v[:n_sc] for k, v in cond.items()}
         z_sc = z_lat[:n_sc]
         c_t_sc, _ = self.model.sample_bridge_state(
-            c0_dry[:n_sc], c1_coupled[:n_sc], t_sc, tau_gate=tau_gate[:n_sc], sigma_lat=sigma_lat[:n_sc]
+            c0_dry[:n_sc], c1_aligned[:n_sc], t_sc, tau_gate=tau_gate[:n_sc], sigma_lat=sigma_lat[:n_sc]
         )
 
         with torch.no_grad():
@@ -1237,19 +1452,37 @@ class TrackATrainer:
                 * tau_gate[:n_sc].float()
             )
 
-        # Multi-View Physical Overlap Equivariance & Posterior Contraction Loss (L_mvo)
+        # True t=0->1 rollout branches (zero c_t leakage!) for direct 2D real-H&E SWD + sharpness supervision
+        n_roll = max(1, min(8, bsz // 4)) if bsz >= 4 else 1
+        n_nfe1 = max(1, min(4, bsz // 8)) if bsz >= 8 else 1
+        cond_roll = {k: v[:n_roll] for k, v in cond.items()}
+        cond_nfe1 = {k: v[:n_nfe1] for k, v in cond.items()}
+        with torch.amp.autocast(device_type=self.device.type, dtype=self.amp_dtype, enabled=self.amp_enabled):
+            c1_roll_x, _, _ = self.model.integrate_concentration(
+                cond_roll, nfe=self.cfg.nfe, z_latent=z_lat[:n_roll], sigma_lat=sigma_lat[:n_roll], deterministic=False
+            )
+            c1_nfe1_x, _, _ = self.model.integrate_concentration(
+                cond_nfe1, nfe=1, z_latent=z_lat[:n_nfe1], sigma_lat=sigma_lat[:n_nfe1], deterministic=False
+            )
+
+        # Multi-View Physical Overlap Equivariance & Posterior Contraction Loss (L_mvo) at EXACT inference NFE!
         mvo_loss: Optional[torch.Tensor] = None
         mvo_metrics: Optional[Dict[str, float]] = None
+        c1_rollout_all = c1_roll_x
+        mt_rollout_all = cond_roll["m_tissue"]
+        ml_rollout_all = cond_roll["m_lumen_clean"]
+        c0_rollout_all = c0_dry[:n_roll]
         if run_mvo:
-            ov_a = batch["overlap_a"][:n_sc].to(self.device, dtype=torch.float32)
-            ov_b = batch["overlap_b"][:n_sc].to(self.device, dtype=torch.float32)
-            H_ab = batch["H_a_to_b"][:n_sc].to(self.device, dtype=torch.float32)
+            n_mvo = max(1, min(6, bsz // 4)) if bsz >= 4 else 1
+            ov_a = batch["overlap_a"][:n_mvo].to(self.device, dtype=torch.float32)
+            ov_b = batch["overlap_b"][:n_mvo].to(self.device, dtype=torch.float32)
+            H_ab = batch["H_a_to_b"][:n_mvo].to(self.device, dtype=torch.float32)
             with torch.amp.autocast(device_type=self.device.type, dtype=self.amp_dtype, enabled=self.amp_enabled):
                 post_a = self.model.sample_posterior_detailed(
-                    ov_a, num_samples=self.cfg.mvo_train_samples, nfe=1
+                    ov_a, num_samples=self.cfg.mvo_train_samples, nfe=self.cfg.nfe
                 )
                 post_b = self.model.sample_posterior_detailed(
-                    ov_b, num_samples=self.cfg.mvo_train_samples, nfe=1
+                    ov_b, num_samples=self.cfg.mvo_train_samples, nfe=self.cfg.nfe
                 )
             mvo_loss, mvo_metrics = compute_multiview_overlap_loss(
                 mu_a=post_a["mean_conc"],
@@ -1259,6 +1492,25 @@ class TrackATrainer:
                 var_b=post_b["od_epistemic_variance_map"],
                 tau_b=post_b["tau_gate"],
                 H_a_to_b=H_ab,
+                cal_weight=0.35,
+            )
+            # Couple MVO posterior means directly into 2D real-H&E distribution/sharpness supervision
+            # so L_mvo can NEVER collapse post_a/post_b toward zero or constant color!
+            c1_rollout_all = torch.cat([c1_roll_x, post_a["mean_conc"], post_b["mean_conc"]], dim=0)
+            mt_rollout_all = torch.cat([cond_roll["m_tissue"], post_a["m_tissue"], post_b["m_tissue"]], dim=0)
+            with torch.no_grad():
+                cond_ova = extract_physical_gland_conditioning(ov_a, mag=self.cfg.mag)
+                cond_ovb = extract_physical_gland_conditioning(ov_b, mag=self.cfg.mag)
+            ml_rollout_all = torch.cat(
+                [cond_roll["m_lumen_clean"], cond_ova["m_lumen_clean"], cond_ovb["m_lumen_clean"]], dim=0
+            )
+            c0_rollout_all = torch.cat(
+                [
+                    c0_dry[:n_roll],
+                    cond_ova["c0_dry"] * post_a["tau_gate"].detach(),
+                    cond_ovb["c0_dry"] * post_b["tau_gate"].detach(),
+                ],
+                dim=0,
             )
 
         # Strict FP32 Beer-Lambert reconstruction & unified Track A loss
@@ -1293,6 +1545,13 @@ class TrackATrainer:
                 shortcut_tau_gate=tau_gate[:n_sc].float(),
                 mvo_loss=mvo_loss,
                 mvo_metrics=mvo_metrics,
+                c1_rollout=c1_rollout_all,
+                m_tissue_rollout=mt_rollout_all,
+                m_lumen_rollout=ml_rollout_all,
+                c0_dry_rollout=c0_rollout_all,
+                c1_nfe1=c1_nfe1_x,
+                m_tissue_nfe1=cond_nfe1["m_tissue"],
+                m_lumen_nfe1=cond_nfe1["m_lumen_clean"],
             )
             metrics["ot_weight_min"] = round(float(ot_weights.min().item()), 4)
             metrics["ot_weight_mean"] = round(float(ot_weights.mean().item()), 4)
@@ -1321,9 +1580,26 @@ class TrackATrainer:
             ov_b, num_samples=self.cfg.num_posterior_samples, nfe=self.cfg.nfe, seed=self.cfg.seed + 23
         )
 
+        post_nfe1 = eval_model.sample_posterior_detailed(
+            x_val,
+            num_samples=2,
+            nfe=1,
+            seed=self.cfg.seed + 5,
+        )
+
         # Clean-glass zero-OD leak & stray-light OD ceiling compliance
         mg = post["m_glass"].float()
+        mt = post["m_tissue"].float()
         mean_c = post["mean_conc"].float()
+        mean_c1 = post_nfe1["mean_conc"].float()
+        mt_sum = mt.sum().clamp(min=1.0)
+        val_ch_mean = float(((mean_c[:, 0:1] * mt).sum() / mt_sum).item())
+        val_ce_mean = float(((mean_c[:, 1:2] * mt).sum() / mt_sum).item())
+        val_nfe1_ch_mean = float(((mean_c1[:, 0:1] * mt).sum() / mt_sum).item())
+        val_nfe1_ce_mean = float(((mean_c1[:, 1:2] * mt).sum() / mt_sum).item())
+        mc_var_t = post["samples_conc"].var(dim=1, unbiased=True).clamp(min=0.0)
+        val_mc_var = float(((mc_var_t.mean(dim=1, keepdim=True) * mt).sum() / mt_sum).item())
+        val_base_var = float(((post["base_var_od"].mean(dim=1, keepdim=True) * mt).sum() / mt_sum).item())
         glass_od_leak = float((((mean_c[:, 0:1] + mean_c[:, 1:2]) * mg).sum() / mg.sum().clamp(min=1.0)).item())
 
         od_rgb = eval_model.bl_head.conc_to_rgb_od(mean_c[:, 0:1], mean_c[:, 1:2], m_glass=mg, apply_ceiling=True)
@@ -1353,6 +1629,12 @@ class TrackATrainer:
             "overlap_source": self.overlap_source,
             "mean_hallucination_risk": round(float(post["hallucination_risk_score"].mean().item()), 5),
             "mean_od_epistemic_var": round(float(post["od_epistemic_variance_map"].mean().item()), 6),
+            "val_mc_var_mean": round(val_mc_var, 6),
+            "val_base_var_mean": round(val_base_var, 6),
+            "val_ch_mean": round(val_ch_mean, 5),
+            "val_ce_mean": round(val_ce_mean, 5),
+            "val_nfe1_ch_mean": round(val_nfe1_ch_mean, 5),
+            "val_nfe1_ce_mean": round(val_nfe1_ce_mean, 5),
             "glass_od_leak": round(glass_od_leak, 6),
             "stray_light_max_excess": round(max_ceil_excess, 6),
             "overlap_od_mae": round(ov_mae, 5),
@@ -1400,8 +1682,11 @@ class TrackATrainer:
         last_val: Optional[Dict[str, Any]] = None
 
         self.model.train()
+        t_log_win = time.perf_counter()
+        steps_in_win = 0
         while self.step < self.cfg.iters:
             self.step += 1
+            steps_in_win += 1
             lr_now = self.cfg.lr * self._lr_scale(self.step - 1)
             for pg in self.optimizer.param_groups:
                 pg["lr"] = lr_now
@@ -1435,8 +1720,12 @@ class TrackATrainer:
             last_metrics["lr"] = round(lr_now, 7)
 
             if self.step % max(1, self.cfg.log_every) == 0 or self.step == self.cfg.iters:
+                dt_win = max(1e-6, time.perf_counter() - t_log_win)
+                last_metrics["sec_per_step"] = round(dt_win / float(max(1, steps_in_win)), 4)
                 with metrics_log_path.open("a", encoding="utf-8") as f:
                     f.write(json.dumps(last_metrics) + "\n")
+                t_log_win = time.perf_counter()
+                steps_in_win = 0
 
             do_val = (self.cfg.val_every > 0 and self.step % self.cfg.val_every == 0) or (self.step == self.cfg.iters)
             if do_val:
@@ -1500,6 +1789,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> TrackATrainConfig:
     parser.add_argument("--amp-dtype", type=str, default="auto", choices=["auto", "bf16", "fp32"])
     parser.add_argument("--use-checkpoint", action="store_true", help="Enable activation gradient checkpointing")
     parser.add_argument("--num-workers", type=int, default=0, help="PyTorch DataLoader worker count")
+    parser.add_argument("--no-precache-ram", action="store_true", help="Disable shared-mmap RAM precaching")
     parser.add_argument("--seed", type=int, default=2026, help="Deterministic RNG seed")
     parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
     parser.add_argument("--resume", type=str, default="", help="Checkpoint path or 'auto' to resume last.pt")
@@ -1535,6 +1825,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> TrackATrainConfig:
         amp_dtype=ns.amp_dtype,
         use_checkpoint=ns.use_checkpoint,
         num_workers=ns.num_workers,
+        precache_ram=not bool(ns.no_precache_ram),
         seed=ns.seed,
         device=ns.device,
         resume=ns.resume,

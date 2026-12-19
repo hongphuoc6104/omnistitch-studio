@@ -22,6 +22,7 @@ import concurrent.futures
 from dataclasses import asdict, dataclass
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import random
@@ -60,6 +61,7 @@ class TrackCConfig:
     variant: str = "small"
     teachers: Tuple[str, ...] = ("kaiko_vitb8", "ctranspath")
     pretrained_teachers: bool = True
+    allow_mock_fallback: Optional[bool] = None
     crop_size: int = 224
     batch_size: int = 16
     iters: int = 2000
@@ -330,7 +332,7 @@ class _DirectoryOrSyntheticBatchSource:
         seeds = [random.randint(0, 2**31 - 1) for _ in chosen]
         if len(chosen) >= 6 and not self.cfg.smoke_test:
             if self._pool is None:
-                n_w = min(20, max(2, os.cpu_count() or 4))
+                n_w = min(32, max(2, os.cpu_count() or 4))
                 self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=n_w)
             futs = [
                 self._pool.submit(self._load_random_crop_np, p, crop_size, s)
@@ -414,11 +416,21 @@ class TrackCTrainer:
             torch.backends.cudnn.allow_tf32 = True
 
         use_pretrained = bool(cfg.pretrained_teachers and not cfg.smoke_test)
+        if cfg.allow_mock_fallback is None:
+            # Strict fail-fast on GPU whenever pretrained real teachers are requested
+            allow_mock = bool(cfg.smoke_test or not use_pretrained or self.device.type != "cuda")
+        else:
+            allow_mock = bool(cfg.allow_mock_fallback)
         self.teachers = FrozenPFMTeacherEnsemble(
             teacher_keys=cfg.teachers,
             pretrained=use_pretrained,
-            allow_mock_fallback=True,
+            allow_mock_fallback=allow_mock,
         ).to(self.device)
+        if use_pretrained and not allow_mock and not all(self.teachers.using_pretrained.values()):
+            raise RuntimeError(
+                f"Expected all requested teachers to load real pretrained weights, got "
+                f"{self.teachers.using_pretrained} (errors={self.teachers.load_errors})"
+            )
 
         student_variant = "tiny" if cfg.smoke_test and cfg.variant == "base" else cfg.variant
         self.student = DryBridgeMRLStudent(
@@ -481,6 +493,19 @@ class TrackCTrainer:
         self.step_count = int(ckpt.get("step", 0))
         return ckpt
 
+    def _scheduled_lr(self, step: int, total_iters: int) -> float:
+        base_lr = float(self.cfg.lr)
+        if total_iters <= 20:
+            return base_lr
+        warmup_steps = min(50, max(5, total_iters // 50))
+        if step <= warmup_steps:
+            frac = float(step) / float(max(1, warmup_steps))
+            return base_lr * (0.1 + 0.9 * frac)
+        progress = float(step - warmup_steps) / float(max(1, total_iters - warmup_steps))
+        progress = min(1.0, max(0.0, progress))
+        cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+        return base_lr * (0.05 + 0.95 * cosine)
+
     def train(self) -> Dict[str, object]:
         out_dir = Path(self.cfg.out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -497,12 +522,33 @@ class TrackCTrainer:
         self.teachers.eval()
 
         total_iters = 2 if self.cfg.smoke_test and self.cfg.iters > 10 else int(self.cfg.iters)
+        if not self.cfg.smoke_test:
+            init_banner = {
+                "event": "track_c_init",
+                "device": str(self.device),
+                "variant": self.student.variant,
+                "batch_size": int(self.cfg.batch_size),
+                "iters": int(total_iters),
+                "using_pretrained_teachers": dict(self.teachers.using_pretrained),
+                "all_teachers_pretrained": bool(all(self.teachers.using_pretrained.values())),
+                "train_he_files": len(train_source.he_files),
+                "train_unstained_files": len(train_source.unstained_files),
+                "unique_train_he_patients": len({p for _, p in train_source.he_files}),
+                "unique_train_unstained_patients": len({p for _, p in train_source.unstained_files}),
+                "val_he_files": len(val_source.he_files),
+            }
+            print(json.dumps(init_banner), flush=True)
+
         last_metrics: Dict[str, float] = {}
         t0 = time.time()
 
         with metrics_path.open("a", encoding="utf-8") as log_f:
             while self.step_count < total_iters:
                 self.step_count += 1
+                cur_lr = self._scheduled_lr(self.step_count, total_iters)
+                for pg in self.optimizer.param_groups:
+                    pg["lr"] = cur_lr
+
                 batch = train_source.next_batch(self.device)
                 he_crops: torch.Tensor = batch["he_crops"]  # type: ignore[assignment]
                 dry_a: torch.Tensor = batch["dry_view_a"]  # type: ignore[assignment]
@@ -528,10 +574,11 @@ class TrackCTrainer:
                     out_b = self.student(dry_b)
                     serial_student_out = self.student(serial_dry) if serial_dry is not None else None
 
+                    # Strictly keep paired (out_a, out_b, teacher_targets) aligned for MRL KD,
+                    # MuCoDi, 3x3 overlap equivariance, and intra-patient NCE; pass unpaired
+                    # real unstained `serial_student_out` solely for distributional UOT + var-cov.
                     loss, step_metrics = self.loss_suite(
-                        out_view_a=(
-                            serial_student_out if serial_student_out is not None else out_a
-                        ),
+                        out_view_a=out_a,
                         out_view_b=out_b,
                         teacher_targets_a=teacher_targets,
                         homography_a_to_b_3x3=h_3x3,
@@ -539,20 +586,14 @@ class TrackCTrainer:
                         serial_he_teacher_bag=(
                             teacher_targets if serial_student_out is not None else None
                         ),
+                        serial_student_out=serial_student_out,
                     )
-                    if serial_student_out is not None:
-                        # Anchor paired Sim2Real token alignment simultaneously alongside serial UOT
-                        paired_kd, _ = self.loss_suite.mrl_kd(
-                            out_a["teacher_embeddings"],  # type: ignore[arg-type]
-                            teacher_targets,
-                            update_queue=False,
-                        )
-                        loss = loss + paired_kd
 
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(self.student.parameters(), max_norm=2.0)
                 self.optimizer.step()
 
+                step_metrics["lr"] = round(cur_lr, 8)
                 step_metrics["step"] = float(self.step_count)
                 step_metrics["elapsed_sec"] = round(time.time() - t0, 3)
                 last_metrics = step_metrics

@@ -27,6 +27,7 @@ import math
 import os
 from pathlib import Path
 import random
+import re
 import threading
 import time
 from typing import Dict, List, Optional, Set, Tuple
@@ -54,6 +55,7 @@ from .losses import (
 )
 from .models import BioSim2RealPanopticNet, CompactHEPanopticTeacher, warp_feature_homography_3x3
 from .optics_sim2real import (
+    CTUMP_OPTICS_PROFILES,
     MKTV8ForwardPhysics,
     PRDegradNetV2,
     SpectralHaarPatchCritic,
@@ -67,6 +69,9 @@ from .optics_sim2real import (
 
 
 VALID_IMAGE_EXTS = (".tif", ".tiff", ".png", ".jpg", ".jpeg")
+PUBLIC_GI_IMAGE_EXTS = (".tif", ".tiff", ".png", ".jpg", ".jpeg", ".bmp")
+CRC9_CLASSES: Tuple[str, ...] = ("ADI", "BACK", "DEB", "LYM", "MUC", "MUS", "NORM", "STR", "TUM")
+_STEP_CKPT_RE = re.compile(r"track_b_step_(\d+)\.pt$")
 
 
 def set_deterministic_seed(seed: int) -> None:
@@ -81,20 +86,464 @@ def _compute_hv_maps(inst_map: np.ndarray) -> np.ndarray:
     """Compute HoVer-Net horizontal & vertical normalized center-of-mass maps `(2, H, W)` in `[-1, 1]`."""
     h, w = inst_map.shape
     hv = np.zeros((2, h, w), dtype=np.float32)
-    for oid in np.unique(inst_map):
-        if oid <= 0:
-            continue
-        ys, xs = np.nonzero(inst_map == oid)
-        if ys.size == 0:
-            continue
-        cy, cx = float(ys.mean()), float(xs.mean())
-        dx = xs.astype(np.float32) - cx
-        dy = ys.astype(np.float32) - cy
-        mx = max(float(np.abs(dx).max()), 1.0)
-        my = max(float(np.abs(dy).max()), 1.0)
-        hv[0, ys, xs] = dx / mx
-        hv[1, ys, xs] = dy / my
+    fg_ys, fg_xs = np.nonzero(inst_map > 0)
+    if fg_ys.size == 0:
+        return hv
+    oids = inst_map[fg_ys, fg_xs].astype(np.int64, copy=False)
+    max_id = int(oids.max())
+    counts = np.bincount(oids, minlength=max_id + 1)
+    xs_f = fg_xs.astype(np.float64)
+    ys_f = fg_ys.astype(np.float64)
+    sum_x = np.bincount(oids, weights=xs_f, minlength=max_id + 1)
+    sum_y = np.bincount(oids, weights=ys_f, minlength=max_id + 1)
+    denom = np.maximum(counts, 1)
+    cx = (sum_x / denom)[oids]
+    cy = (sum_y / denom)[oids]
+    dx = (xs_f - cx).astype(np.float32)
+    dy = (ys_f - cy).astype(np.float32)
+    max_dx = np.zeros(max_id + 1, dtype=np.float32)
+    max_dy = np.zeros(max_id + 1, dtype=np.float32)
+    np.maximum.at(max_dx, oids, np.abs(dx))
+    np.maximum.at(max_dy, oids, np.abs(dy))
+    hv[0, fg_ys, fg_xs] = dx / np.maximum(max_dx[oids], 1.0)
+    hv[1, fg_ys, fg_xs] = dy / np.maximum(max_dy[oids], 1.0)
     return hv
+
+
+def _get_numpy_stain_pinv(magnification: str) -> Tuple[np.ndarray, np.ndarray]:
+    """Return normalized Beer-Lambert `(V [3x2], V_pinv [2x3])` in float32 for fast CPU unmixing."""
+    mag = magnification.upper().strip()
+    prof = CTUMP_OPTICS_PROFILES.get(mag, CTUMP_OPTICS_PROFILES["10X"])
+    v_h = np.asarray(prof["v_h"], dtype=np.float32)
+    v_e = np.asarray(prof["v_e"], dtype=np.float32)
+    v_h = v_h / max(float(np.linalg.norm(v_h)), 1e-6)
+    v_e = v_e / max(float(np.linalg.norm(v_e)), 1e-6)
+    V = np.stack([v_h, v_e], axis=1)  # (3, 2)
+    gram = V.T @ V + 1e-6 * np.eye(2, dtype=np.float32)
+    V_pinv = np.linalg.solve(gram, V.T).astype(np.float32)  # (2, 3)
+    return V, V_pinv
+
+
+def _unmix_he_numpy(
+    he_rgb_01_hwc: np.ndarray,
+    V: np.ndarray,
+    V_pinv: np.ndarray,
+    min_i0: float = 0.84,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Fast NumPy Beer-Lambert stain unmixing `(H, W, 3) [0,1] -> (C_H, C_E)` float32."""
+    x = np.clip(he_rgb_01_hwc, 0.0, 1.0).astype(np.float32, copy=False)
+    q95 = np.percentile(x.reshape(-1, 3), 95, axis=0).astype(np.float32)
+    i0_ref = np.clip(np.maximum(q95, min_i0), 0.65, 0.99).reshape(1, 1, 3)
+    od = np.maximum(-np.log10((x + 0.05) / (i0_ref + 0.05)), 0.0).astype(np.float32)
+    conc = np.tensordot(od, V_pinv.T, axes=([2], [0]))
+    c_h = np.maximum(conc[..., 0], 0.0)
+    c_e = np.maximum(conc[..., 1], 0.0)
+    dot_h = np.maximum(np.tensordot(od, V[:, 0], axes=([2], [0])), 0.0)
+    dot_e = np.maximum(np.tensordot(od, V[:, 1], axes=([2], [0])), 0.0)
+    c_h = np.where(c_e <= 1e-6, dot_h, c_h)
+    c_e = np.where(c_h <= 1e-6, dot_e, c_e)
+    return c_h, c_e
+
+
+def _extract_hematoxylin_nuclei_watershed(
+    c_h: np.ndarray,
+    c_e: np.ndarray,
+    min_ch: float = 0.26,
+    min_area: int = 6,
+    max_area: int = 1200,
+) -> np.ndarray:
+    """Beer-Lambert Hematoxylin Otsu + distance-transform watershed nuclear instance segmentation."""
+    h, w = c_h.shape
+    scale = max(float(np.percentile(c_h, 99.5)), 0.45)
+    ch_u8 = np.clip((c_h / scale) * 255.0, 0.0, 255.0).astype(np.uint8)
+    ch_blur = cv2.GaussianBlur(ch_u8, (3, 3), 0)
+    thr_otsu, _ = cv2.threshold(ch_blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    eff_thr = max(int(thr_otsu), 70)
+    fg = ((ch_blur >= eff_thr) & (c_h >= min_ch) & (c_h > 0.55 * c_e)).astype(np.uint8)
+    if int(fg.sum()) < min_area:
+        return np.zeros((h, w), dtype=np.int32)
+
+    k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, k3)
+    if int(fg.sum()) < min_area:
+        return np.zeros((h, w), dtype=np.int32)
+
+    dist = cv2.distanceTransform(fg, cv2.DIST_L2, 5)
+    dil = cv2.dilate(dist, np.ones((5, 5), dtype=np.uint8))
+    peaks = ((dist >= 1.2) & (dist >= dil - 1e-5) & (fg > 0)).astype(np.uint8)
+
+    n_seeds, seed_cc = cv2.connectedComponents(peaks, connectivity=8)
+    # Preserve small valid isolated nuclear components that fell below dist >= 1.2 (e.g., small lymphocytes).
+    n_fg, fg_cc = cv2.connectedComponents(fg, connectivity=4)
+    if n_fg > 1:
+        has_seed = np.zeros(n_fg, dtype=bool)
+        if n_seeds > 1:
+            seeded_fg_ids = np.unique(fg_cc[seed_cc > 0])
+            has_seed[seeded_fg_ids] = True
+        fg_areas = np.bincount(fg_cc.ravel(), minlength=n_fg)
+        next_seed = n_seeds
+        for fid in range(1, n_fg):
+            if not has_seed[fid] and min_area <= fg_areas[fid] <= 320:
+                seed_cc[fg_cc == fid] = next_seed
+                next_seed += 1
+        n_seeds = next_seed
+
+    if n_seeds <= 1:
+        return np.zeros((h, w), dtype=np.int32)
+
+    markers = np.zeros((h, w), dtype=np.int32)
+    markers[fg == 0] = 1
+    markers[seed_cc > 0] = seed_cc[seed_cc > 0] + 1
+    inv_bgr = cv2.cvtColor(255 - ch_blur, cv2.COLOR_GRAY2BGR)
+    cv2.watershed(inv_bgr, markers)
+
+    raw_inst = np.where((markers >= 2) & (fg > 0), markers - 1, 0).astype(np.int32)
+    max_id = int(raw_inst.max())
+    if max_id == 0:
+        return raw_inst
+    areas = np.bincount(raw_inst.ravel(), minlength=max_id + 1)
+    valid = (areas >= min_area) & (areas <= max_area)
+    valid[0] = False
+    lut = np.zeros(max_id + 1, dtype=np.int32)
+    valid_ids = np.nonzero(valid)[0]
+    if valid_ids.size == 0:
+        return np.zeros((h, w), dtype=np.int32)
+    lut[valid_ids] = np.arange(1, valid_ids.size + 1, dtype=np.int32)
+    return lut[raw_inst]
+
+
+def _apply_d4_aug(
+    img: np.ndarray,
+    rng: np.random.Generator,
+    mask: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, Optional[np.ndarray]]:
+    """Random dihedral D4 flip + 90-deg rotation applied identically to image & optional mask."""
+    k = int(rng.integers(0, 4))
+    flip_h = bool(rng.integers(0, 2))
+    flip_v = bool(rng.integers(0, 2))
+    out_img = np.rot90(img, k) if k else img
+    out_mask = (np.rot90(mask, k) if k else mask) if mask is not None else None
+    if flip_h:
+        out_img = out_img[:, ::-1]
+        if out_mask is not None:
+            out_mask = out_mask[:, ::-1]
+    if flip_v:
+        out_img = out_img[::-1, :]
+        if out_mask is not None:
+            out_mask = out_mask[::-1, :]
+    out_img = np.ascontiguousarray(out_img)
+    out_mask = np.ascontiguousarray(out_mask) if out_mask is not None else None
+    return out_img, out_mask
+
+
+class RealPublicGIPanopticSampler:
+    """Fast RAM-cached sampler for real public human GI H&E datasets (`GlaS` + `CRC-VAL-HE-7K`).
+
+    - **GlaS**: Loads real colonic H&E images + exact ground-truth gland instance masks (`*_anno.bmp`),
+      extracting topologically enclosed `(gland_interior, gland_lumen, gland_wall)`, Beer-Lambert
+      Hematoxylin Otsu/watershed nuclear instances & HoVer maps, and glandular/stromal cell priors.
+    - **CRC-VAL-HE-7K**: Loads real 9-class human colorectal H&E patches mapped to biophysically
+      grounded cellular/tissue priors (`LYM -> lymphocyte`, `MUC/TUM/NORM -> epithelial+gland`,
+      `STR/MUS -> connective`, `DEB/ADI/BACK -> negative/stroma`).
+    """
+
+    def __init__(
+        self,
+        public_gi_root: Optional[str],
+        magnification: str = "10X",
+        patch_size: int = 256,
+        seed: int = 2026,
+        max_cache_bytes: int = 4 * (1024 ** 3),
+    ) -> None:
+        self.magnification = magnification.upper().strip()
+        self.patch_size = int(patch_size)
+        self.V, self.V_pinv = _get_numpy_stain_pinv(self.magnification)
+        self.glas_pairs: List[Tuple[Path, Path]] = []
+        self.crc_by_class: Dict[str, List[Path]] = {}
+        self.crc_classes: List[str] = []
+        self._rgb_cache = _BoundedUInt8FrameCache(max_bytes=max_cache_bytes)
+        self._anno_lock = threading.Lock()
+        self._anno_cache: "OrderedDict[str, np.ndarray]" = OrderedDict()
+        self._anno_used_bytes = 0
+        self._anno_max_bytes = max(64 * 1024 * 1024, max_cache_bytes // 4)
+        self._crc_total = 0
+
+        if public_gi_root is not None:
+            root = Path(public_gi_root)
+            if root.is_dir():
+                self._index_directory(root)
+
+    def _index_directory(self, root: Path) -> None:
+        crc_set = set(CRC9_CLASSES)
+        seen_glas: Set[str] = set()
+        for p in sorted(root.rglob("*")):
+            if not p.is_file():
+                continue
+            ext = p.suffix.lower()
+            if ext not in PUBLIC_GI_IMAGE_EXTS:
+                continue
+            stem_low = p.stem.lower()
+            # 1. Check GlaS paired `(image, *_anno)` masks.
+            if stem_low.endswith("_anno"):
+                continue
+            for anno_ext in (ext, ".bmp", ".png"):
+                cand_anno = p.with_name(f"{p.stem}_anno{anno_ext}")
+                if cand_anno.is_file():
+                    key = str(p.resolve())
+                    if key not in seen_glas:
+                        self.glas_pairs.append((p, cand_anno))
+                        seen_glas.add(key)
+                    break
+            else:
+                # 2. Check CRC-VAL-HE-7K 9-class folder layout (parent folder is class code).
+                parent_up = p.parent.name.upper().strip()
+                if parent_up in crc_set:
+                    self.crc_by_class.setdefault(parent_up, []).append(p)
+                    self._crc_total += 1
+        self.crc_classes = sorted(self.crc_by_class.keys())
+
+    @property
+    def has_glas(self) -> bool:
+        return len(self.glas_pairs) > 0
+
+    @property
+    def has_crc(self) -> bool:
+        return self._crc_total > 0
+
+    @property
+    def has_real_data(self) -> bool:
+        return self.has_glas or self.has_crc
+
+    def summary(self) -> Dict[str, object]:
+        return {
+            "glas_pairs": len(self.glas_pairs),
+            "crc_patches": self._crc_total,
+            "crc_classes": self.crc_classes,
+            "has_real_data": self.has_real_data,
+        }
+
+    def _get_anno_mask(self, path: Path) -> np.ndarray:
+        key = str(path)
+        with self._anno_lock:
+            hit = self._anno_cache.get(key)
+            if hit is not None:
+                self._anno_cache.move_to_end(key)
+                return hit
+        raw = cv2.imread(key, cv2.IMREAD_UNCHANGED)
+        if raw is None:
+            raise FileNotFoundError(f"Could not read GlaS annotation mask: {path}")
+        if raw.ndim == 3:
+            raw = raw[..., 0]
+        arr = np.ascontiguousarray(raw.astype(np.int32))
+        with self._anno_lock:
+            if key not in self._anno_cache and arr.nbytes <= self._anno_max_bytes // 2:
+                while self._anno_cache and (self._anno_used_bytes + arr.nbytes > self._anno_max_bytes):
+                    _, old = self._anno_cache.popitem(last=False)
+                    self._anno_used_bytes = max(0, self._anno_used_bytes - old.nbytes)
+                self._anno_cache[key] = arr
+                self._anno_used_bytes += arr.nbytes
+        return arr
+
+    def _assign_glas_cell_types(
+        self,
+        inst_map: np.ndarray,
+        gland_interior: np.ndarray,
+        c_h: np.ndarray,
+        c_e: np.ndarray,
+    ) -> np.ndarray:
+        """Assign biophysically grounded 6-class priors to GlaS nuclei in one vectorized pass."""
+        ct_map = np.zeros(inst_map.shape, dtype=np.int64)
+        fg_ys, fg_xs = np.nonzero(inst_map > 0)
+        if fg_ys.size == 0:
+            return ct_map
+        oids = inst_map[fg_ys, fg_xs].astype(np.int64, copy=False)
+        max_id = int(oids.max())
+        areas = np.bincount(oids, minlength=max_id + 1)
+        in_gland = np.bincount(
+            oids, weights=(gland_interior[fg_ys, fg_xs] > 0.5).astype(np.float64), minlength=max_id + 1
+        )
+        sum_ch = np.bincount(oids, weights=c_h[fg_ys, fg_xs].astype(np.float64), minlength=max_id + 1)
+        sum_ce = np.bincount(oids, weights=c_e[fg_ys, fg_xs].astype(np.float64), minlength=max_id + 1)
+
+        min_x = np.full(max_id + 1, inst_map.shape[1], dtype=np.int32)
+        max_x = np.zeros(max_id + 1, dtype=np.int32)
+        min_y = np.full(max_id + 1, inst_map.shape[0], dtype=np.int32)
+        max_y = np.zeros(max_id + 1, dtype=np.int32)
+        np.minimum.at(min_x, oids, fg_xs)
+        np.maximum.at(max_x, oids, fg_xs)
+        np.minimum.at(min_y, oids, fg_ys)
+        np.maximum.at(max_y, oids, fg_ys)
+
+        denom = np.maximum(areas, 1).astype(np.float64)
+        gland_frac = in_gland / denom
+        mean_ch = sum_ch / denom
+        mean_ce = sum_ce / denom
+        bw = np.maximum(max_x - min_x + 1, 1).astype(np.float64)
+        bh = np.maximum(max_y - min_y + 1, 1).astype(np.float64)
+        aspect = np.maximum(bw / bh, bh / bw)
+
+        cls_lut = np.zeros(max_id + 1, dtype=np.int64)
+        # Default stromal nuclei -> plasma (3), refined by morphology & chromatin:
+        cls_lut[1:] = 3
+        # Connective/fibroblast: elongated spindle or lower hematoxylin density.
+        cls_lut[(aspect > 1.75) | (mean_ch < 0.42)] = 4
+        # Lymphocyte: compact, round, hyperchromatic stromal nucleus.
+        cls_lut[(areas <= 60) & (mean_ch >= 0.48) & (aspect <= 1.65)] = 2
+        # Eosinophil: strong eosinophilic cytoplasmic signal around stromal nucleus.
+        cls_lut[(mean_ce > 0.65) & (aspect <= 1.65) & (gland_frac < 0.35)] = 6
+        # Epithelial: nuclei residing inside exact Warwick GlaS ground-truth glands!
+        cls_lut[gland_frac >= 0.35] = 1
+        cls_lut[0] = 0
+        return cls_lut[inst_map]
+
+    def _sample_glas(self, rng: np.random.Generator) -> Dict[str, np.ndarray]:
+        img_path, anno_path = self.glas_pairs[int(rng.integers(0, len(self.glas_pairs)))]
+        rgb_u8 = self._rgb_cache.get_rgb_u8(img_path)
+        anno = self._get_anno_mask(anno_path)
+        h, w = rgb_u8.shape[:2]
+        if anno.shape[:2] != (h, w):
+            anno = cv2.resize(anno, (w, h), interpolation=cv2.INTER_NEAREST)
+
+        ps = self.patch_size
+        # Random FOV scale jitter [1.0, 1.45] to bridge 20X GlaS -> 10X/15X CTUMP scale.
+        max_side = min(h, w)
+        if max_side >= ps:
+            src_ps = int(round(ps * float(rng.uniform(1.0, min(1.45, max_side / float(ps))))))
+            src_ps = max(ps, min(src_ps, max_side))
+            y0 = int(rng.integers(0, h - src_ps + 1))
+            x0 = int(rng.integers(0, w - src_ps + 1))
+            crop_rgb = rgb_u8[y0 : y0 + src_ps, x0 : x0 + src_ps]
+            crop_anno = anno[y0 : y0 + src_ps, x0 : x0 + src_ps]
+            if src_ps != ps:
+                crop_rgb = cv2.resize(crop_rgb, (ps, ps), interpolation=cv2.INTER_CUBIC)
+                crop_anno = cv2.resize(crop_anno, (ps, ps), interpolation=cv2.INTER_NEAREST)
+        else:
+            crop_rgb = cv2.resize(rgb_u8, (ps, ps), interpolation=cv2.INTER_CUBIC)
+            crop_anno = cv2.resize(anno, (ps, ps), interpolation=cv2.INTER_NEAREST)
+
+        crop_rgb, crop_anno = _apply_d4_aug(crop_rgb, rng, crop_anno)
+        assert crop_anno is not None
+        he_hwc = np.clip(crop_rgb.astype(np.float32) * (1.0 / 255.0), 0.0, 1.0)
+        c_h, c_e = _unmix_he_numpy(he_hwc, self.V, self.V_pinv)
+
+        gland_bin = (crop_anno > 0).astype(np.uint8)
+        gland_interior = gland_bin.astype(np.float32)
+
+        k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        tissue_raw = (((c_h + c_e) > 0.08) | (gland_bin > 0)).astype(np.uint8)
+        tissue = cv2.morphologyEx(tissue_raw, cv2.MORPH_CLOSE, k5).astype(np.float32)
+
+        inst_map = _extract_hematoxylin_nuclei_watershed(c_h, c_e)
+        hv_map = _compute_hv_maps(inst_map)
+
+        # Topologically enclosed lumen strictly inside eroded GT gland boundary so wall encloses lumen!
+        inner_gland = cv2.erode(gland_bin, k5)
+        gland_lumen = ((inner_gland > 0) & (c_h < 0.20) & (c_e < 0.26) & (inst_map == 0)).astype(np.float32)
+        gland_wall = np.clip(gland_interior - gland_lumen, 0.0, 1.0).astype(np.float32)
+        ct_map = self._assign_glas_cell_types(inst_map, gland_interior, c_h, c_e)
+
+        he_chw = np.ascontiguousarray(np.transpose(he_hwc, (2, 0, 1)))
+        np_mask = (inst_map > 0).astype(np.float32)[None, ...]
+        gland_3ch = np.stack([gland_interior, gland_lumen, gland_wall], axis=0).astype(np.float32)
+        return {
+            "he_rgb_01": he_chw,
+            "inst_map": inst_map,
+            "np_mask": np_mask,
+            "hv_map": hv_map,
+            "ct_label": ct_map,
+            "gland_mask": gland_3ch,
+            "tissue_mask": tissue[None, ...],
+        }
+
+    def _sample_crc(self, rng: np.random.Generator) -> Dict[str, np.ndarray]:
+        cls_name = self.crc_classes[int(rng.integers(0, len(self.crc_classes)))]
+        paths = self.crc_by_class[cls_name]
+        img_path = paths[int(rng.integers(0, len(paths)))]
+        rgb_u8 = self._rgb_cache.get_rgb_u8(img_path)
+        ps = self.patch_size
+        h, w = rgb_u8.shape[:2]
+        if (h, w) != (ps, ps):
+            crop_rgb = cv2.resize(rgb_u8, (ps, ps), interpolation=cv2.INTER_CUBIC)
+        else:
+            crop_rgb = rgb_u8
+        crop_rgb, _ = _apply_d4_aug(crop_rgb, rng, None)
+
+        he_hwc = np.clip(crop_rgb.astype(np.float32) * (1.0 / 255.0), 0.0, 1.0)
+        c_h, c_e = _unmix_he_numpy(he_hwc, self.V, self.V_pinv)
+        k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+
+        gland_interior = np.zeros((ps, ps), dtype=np.float32)
+        gland_lumen = np.zeros((ps, ps), dtype=np.float32)
+        gland_wall = np.zeros((ps, ps), dtype=np.float32)
+
+        if cls_name == "BACK":
+            # Open glass / background negative control: zero nuclei, zero glands.
+            tissue = ((c_h + c_e) > 0.16).astype(np.float32)
+            inst_map = np.zeros((ps, ps), dtype=np.int32)
+            hv_map = np.zeros((2, ps, ps), dtype=np.float32)
+            ct_map = np.zeros((ps, ps), dtype=np.int64)
+        elif cls_name in ("DEB", "ADI"):
+            # Negative / acellular debris & adipose stroma control.
+            tissue = cv2.morphologyEx(((c_h + c_e) > 0.08).astype(np.uint8), cv2.MORPH_CLOSE, k5).astype(np.float32)
+            inst_map = _extract_hematoxylin_nuclei_watershed(c_h, c_e, min_ch=0.38)
+            hv_map = _compute_hv_maps(inst_map)
+            ct_map = np.where(inst_map > 0, 4, 0).astype(np.int64)
+        elif cls_name == "LYM":
+            tissue = cv2.morphologyEx(((c_h + c_e) > 0.07).astype(np.uint8), cv2.MORPH_CLOSE, k5).astype(np.float32)
+            inst_map = _extract_hematoxylin_nuclei_watershed(c_h, c_e)
+            hv_map = _compute_hv_maps(inst_map)
+            ct_map = np.where(inst_map > 0, 2, 0).astype(np.int64)  # Lymphocyte
+        elif cls_name in ("STR", "MUS"):
+            tissue = cv2.morphologyEx(((c_h + c_e) > 0.07).astype(np.uint8), cv2.MORPH_CLOSE, k5).astype(np.float32)
+            inst_map = _extract_hematoxylin_nuclei_watershed(c_h, c_e)
+            hv_map = _compute_hv_maps(inst_map)
+            ct_map = np.where(inst_map > 0, 4, 0).astype(np.int64)  # Connective
+        else:
+            # MUC / TUM / NORM -> epithelial nuclei + glandular architecture prior.
+            tissue = cv2.morphologyEx(((c_h + c_e) > 0.06).astype(np.uint8), cv2.MORPH_CLOSE, k5).astype(np.float32)
+            inst_map = _extract_hematoxylin_nuclei_watershed(c_h, c_e)
+            hv_map = _compute_hv_maps(inst_map)
+            ct_map = np.where(inst_map > 0, 1, 0).astype(np.int64)  # Epithelial
+            k9 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+            if cls_name == "MUC":
+                gland_bin = cv2.morphologyEx(((c_h + c_e) > 0.04).astype(np.uint8), cv2.MORPH_CLOSE, k9)
+                inner_gl = cv2.erode(gland_bin, k5)
+                gland_interior = gland_bin.astype(np.float32)
+                gland_lumen = ((inner_gl > 0) & (c_h < 0.18) & (inst_map == 0)).astype(np.float32)
+                gland_wall = np.clip(gland_interior - gland_lumen, 0.0, 1.0).astype(np.float32)
+            else:
+                epi_seed = ((inst_map > 0) | (c_h > 0.22)).astype(np.uint8)
+                gland_bin = cv2.morphologyEx(cv2.dilate(epi_seed, k9), cv2.MORPH_CLOSE, k9)
+                inner_gl = cv2.erode(gland_bin, k5)
+                gland_interior = gland_bin.astype(np.float32)
+                gland_lumen = (
+                    (inner_gl > 0) & (c_h < 0.18) & (c_e < 0.24) & (inst_map == 0)
+                ).astype(np.float32)
+                gland_wall = np.clip(gland_interior - gland_lumen, 0.0, 1.0).astype(np.float32)
+
+        he_chw = np.ascontiguousarray(np.transpose(he_hwc, (2, 0, 1)))
+        np_mask = (inst_map > 0).astype(np.float32)[None, ...]
+        gland_3ch = np.stack([gland_interior, gland_lumen, gland_wall], axis=0).astype(np.float32)
+        return {
+            "he_rgb_01": he_chw,
+            "inst_map": inst_map,
+            "np_mask": np_mask,
+            "hv_map": hv_map,
+            "ct_label": ct_map,
+            "gland_mask": gland_3ch,
+            "tissue_mask": tissue[None, ...],
+        }
+
+    def sample_one(self, rng: np.random.Generator) -> Dict[str, np.ndarray]:
+        if not self.has_real_data:
+            raise RuntimeError("RealPublicGIPanopticSampler has no indexed GlaS or CRC-VAL-HE-7K data.")
+        if self.has_glas and self.has_crc:
+            if float(rng.random()) < 0.50:
+                return self._sample_glas(rng)
+            return self._sample_crc(rng)
+        if self.has_glas:
+            return self._sample_glas(rng)
+        return self._sample_crc(rng)
 
 
 def generate_procedural_gi_sample(
@@ -504,6 +953,7 @@ class TrackBConfig:
     magnification: str = "10X"
     patch_size: int = 256
     batch_size: int = 8
+    stage1_batch_size: Optional[int] = None
     base_ch: int = 32
     degrad_hidden: int = 48
     degrad_blocks: int = 4
@@ -514,10 +964,12 @@ class TrackBConfig:
     log_every: int = 25
     save_every: int = 500
     neg_control_prob: float = 0.15
+    real_gi_ratio: float = 0.75
     target_mpp: float = 0.65
     seed: int = 2026
     use_amp: bool = True
     data_root: Optional[str] = None
+    public_gi_root: Optional[str] = None
     manifest_path: Optional[str] = None
     overlap_manifest_path: Optional[str] = None
     resume: Optional[str] = None
@@ -582,6 +1034,15 @@ class TrackBTrainer:
             split="train",
             seed=cfg.seed,
         )
+        # Real public human GI sampler (GlaS + CRC-VAL-HE-7K; falls back to 100% procedural if unset/empty).
+        self.public_gi_sampler = RealPublicGIPanopticSampler(
+            public_gi_root=cfg.public_gi_root,
+            magnification=cfg.magnification,
+            patch_size=cfg.patch_size,
+            seed=cfg.seed,
+        )
+        self._real_gi_samples_served = 0
+        self._proc_gi_samples_served = 0
         self.overlap_edge_count = 0
         if cfg.overlap_manifest_path is not None and Path(cfg.overlap_manifest_path).exists():
             odata = json.loads(Path(cfg.overlap_manifest_path).read_text(encoding="utf-8"))
@@ -598,12 +1059,43 @@ class TrackBTrainer:
         if cfg.resume:
             self._try_resume(cfg.resume)
 
+        self.effective_stage1_batch_size = self._resolve_stage1_batch_size()
+        pgi = self.public_gi_sampler.summary()
+        print(
+            f"[TrackB] device={self.device} stage1_bs={self.effective_stage1_batch_size} "
+            f"stage2_bs={self.cfg.batch_size} base_ch={self.cfg.base_ch} degrad_hidden={self.cfg.degrad_hidden} "
+            f"ctump_tho={len(self.real_sampler.tho_paths)} ctump_he={len(self.real_sampler.he_paths)} "
+            f"public_gi_glas={pgi['glas_pairs']} public_gi_crc={pgi['crc_patches']} "
+            f"real_gi_ratio={self.cfg.real_gi_ratio if self.public_gi_sampler.has_real_data else 0.0:.2f} "
+            f"ram_cache_gib={self.real_sampler._cache.max_bytes / (1024 ** 3):.1f} "
+            f"stage1_done={self.stage1_done} start_s2={self.start_stage2_step}",
+            flush=True,
+        )
+
+    def _resolve_stage1_batch_size(self) -> int:
+        if self.cfg.stage1_batch_size is not None and int(self.cfg.stage1_batch_size) > 0:
+            return int(self.cfg.stage1_batch_size)
+        if self.device.type == "cuda":
+            vram_gb = torch.cuda.get_device_properties(self.device).total_memory / (1024 ** 3)
+            if vram_gb >= 70.0:
+                return 64
+            if vram_gb >= 36.0:
+                return 32
+        return int(self.cfg.batch_size)
+
     def _try_resume(self, resume_spec: str) -> None:
         ckpt: Optional[Path] = None
         if resume_spec.lower() == "auto":
-            cands = sorted(self.out_dir.glob("track_b_step_*.pt"))
-            if cands:
-                ckpt = cands[-1]
+            step_cands = []
+            for p in self.out_dir.glob("track_b_step_*.pt"):
+                m = _STEP_CKPT_RE.search(p.name)
+                if m:
+                    step_cands.append((int(m.group(1)), p))
+            if step_cands:
+                step_cands.sort(key=lambda x: x[0])
+                ckpt = step_cands[-1][1]
+            elif (self.out_dir / "track_b_stage1_done.pt").exists():
+                ckpt = self.out_dir / "track_b_stage1_done.pt"
             elif (self.out_dir / "track_b_final.pt").exists():
                 ckpt = self.out_dir / "track_b_final.pt"
         else:
@@ -627,29 +1119,36 @@ class TrackBTrainer:
             return torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
         return torch.amp.autocast(device_type=self.device.type, enabled=False)
 
+    def _sample_one_gi_item(self, use_real: bool, seed_val: int) -> Dict[str, np.ndarray]:
+        rng_local = np.random.default_rng(int(seed_val))
+        if use_real and self.public_gi_sampler.has_real_data:
+            return self.public_gi_sampler.sample_one(rng_local)
+        return generate_procedural_gi_sample(self.cfg.patch_size, self.cfg.magnification, rng_local)
+
     def _sample_labeled_gi_batch(self, batch_size: int) -> Dict[str, torch.Tensor]:
         seeds = self.rng.integers(0, 2**31 - 1, size=batch_size)
-        if batch_size >= 6 and self.device.type == "cuda":
+        use_real_flags: List[bool] = []
+        if self.public_gi_sampler.has_real_data and self.cfg.real_gi_ratio > 0.0:
+            draws = self.rng.random(size=batch_size)
+            use_real_flags = [bool(d < self.cfg.real_gi_ratio) for d in draws]
+        else:
+            use_real_flags = [False] * batch_size
+
+        n_real = sum(1 for f in use_real_flags if f)
+        self._real_gi_samples_served += n_real
+        self._proc_gi_samples_served += batch_size - n_real
+
+        if batch_size >= 4 and (self.device.type == "cuda" or self.public_gi_sampler.has_real_data):
             if self._proc_pool is None:
                 n_w = min(10, max(2, os.cpu_count() or 4))
                 self._proc_pool = concurrent.futures.ThreadPoolExecutor(max_workers=n_w)
             futs = [
-                self._proc_pool.submit(
-                    generate_procedural_gi_sample,
-                    self.cfg.patch_size,
-                    self.cfg.magnification,
-                    np.random.default_rng(int(s)),
-                )
-                for s in seeds
+                self._proc_pool.submit(self._sample_one_gi_item, use_real_flags[i], int(seeds[i]))
+                for i in range(batch_size)
             ]
             items = [f.result() for f in futs]
         else:
-            items = [
-                generate_procedural_gi_sample(
-                    self.cfg.patch_size, self.cfg.magnification, np.random.default_rng(int(s))
-                )
-                for s in seeds
-            ]
+            items = [self._sample_one_gi_item(use_real_flags[i], int(seeds[i])) for i in range(batch_size)]
 
         def _to_dev(arr: np.ndarray) -> torch.Tensor:
             t = torch.from_numpy(arr)
@@ -679,7 +1178,7 @@ class TrackBTrainer:
     def train_stage1_step(self) -> Dict[str, float]:
         self.degrad_net.train()
         self.stage1_critic.train()
-        real_tho, real_he = self._sample_real_ctump_batch(self.cfg.batch_size)
+        real_tho, real_he = self._sample_real_ctump_batch(self.effective_stage1_batch_size)
         m_real_tho = estimate_adaptive_tissue_mask(real_tho)
 
         with torch.no_grad():
@@ -761,7 +1260,8 @@ class TrackBTrainer:
         real_tho_a, real_tho_b, H_a_to_b = _sample_projective_pair_3x3(real_tho, self.rng)
         m_real_he = estimate_adaptive_tissue_mask(real_he)
 
-        # 4. Update BioSim2RealPanopticNet (Sim2Real supervised + Closed-Loop + Real CTUMP MATCH & MVO).
+        # 4. Update BioSim2RealPanopticNet via memory-efficient sequential micro-backward passes
+        #    (100% mathematically identical gradients while keeping <= 2 PanopticNet graphs live!).
         self.opt_pan.zero_grad(set_to_none=True)
         anneal = min(1.0, float(step + 1) / max(float(total_steps) * 0.35, 1.0))
 
@@ -769,8 +1269,8 @@ class TrackBTrainer:
         for p in self.he_teacher.parameters():
             p.requires_grad_(False)
 
+        # Micro-Pass 1: Sim2Real paired supervision + Closed-Loop Teacher gradients -> backward & free graph.
         with self._amp_ctx():
-            # Sim2Real paired pass
             out_sim = self.panoptic_net(x_sim_tho)
             l_od = self.od_loss(
                 out_sim["stain_mu_ch"],
@@ -807,46 +1307,70 @@ class TrackBTrainer:
                 + F.mse_loss(t_virt["inst_hv"].float(), hv_gt.float())
                 + F.binary_cross_entropy_with_logits(t_virt["gland_logits"].float(), gl_gt.float())
             )
-
-            # Real CTUMP Domain Adaptation: MATCH MC-dropout topo-consistency + 3x3 MVO-Equiv + Real H&E SWD.
-            out_real_a1 = self.panoptic_net(real_tho_a)
-            out_real_a2 = self.panoptic_net(real_tho_a)
-            out_real_b = self.panoptic_net(real_tho_b)
-            l_match = self.match_loss(out_real_a1, out_real_a2)
-            l_mvo = self.mvo_loss(out_real_a1, out_real_b, H_a_to_b)
-            m_real_virt = estimate_adaptive_tissue_mask(out_real_a1["virt_he_01"].detach())
-            l_real_swd = self.swd_loss(out_real_a1["virt_he_01"], real_he, m_real_virt, m_real_he)
-
-            loss_total = (
+            loss_sim = (
                 1.0 * l_od["od_total"]
                 + 1.5 * l_inst["inst_total"]
                 + 1.0 * l_edl["edl_total"]
                 + 1.0 * l_gland["gland_total"]
                 + 0.4 * l_closed_loop
-                + 0.35 * l_match
-                + 0.50 * l_mvo["mvo_total"]
-                + 0.60 * l_real_swd
             )
 
-        loss_total.backward()
+        s2_od = float(l_od["od_total"].detach().item())
+        s2_inst = float(l_inst["inst_total"].detach().item())
+        s2_edl = float(l_edl["edl_total"].detach().item())
+        s2_gland = float(l_gland["gland_total"].detach().item())
+        s2_closed_loop = float(l_closed_loop.detach().item())
+        s2_mean_vacuity = float(out_sim["ct_vacuity"].detach().mean().item())
+        loss_sim_val = float(loss_sim.detach().item())
+        loss_sim.backward()
+        del out_sim, t_virt, l_od, l_inst, l_edl, l_gland, l_closed_loop, loss_sim
+
+        # Micro-Pass 2: Real CTUMP Domain Adaptation (MATCH + 3x3 MVO-Equiv + Real H&E SWD).
+        # Backprop MATCH first (retain_graph=True on out_real_a1, then immediately drop out_real_a2)
+        # before building out_real_b so peak live PanopticNet graphs stay <= 2 (halving peak VRAM!).
+        with self._amp_ctx():
+            out_real_a1 = self.panoptic_net(real_tho_a)
+            out_real_a2 = self.panoptic_net(real_tho_a)
+            l_match = self.match_loss(out_real_a1, out_real_a2)
+            loss_match = 0.35 * l_match
+        s2_match = float(l_match.detach().item())
+        loss_match_val = float(loss_match.detach().item())
+        loss_match.backward(retain_graph=True)
+        del out_real_a2, l_match, loss_match
+
+        with self._amp_ctx():
+            out_real_b = self.panoptic_net(real_tho_b)
+            l_mvo = self.mvo_loss(out_real_a1, out_real_b, H_a_to_b)
+            m_real_virt = estimate_adaptive_tissue_mask(out_real_a1["virt_he_01"].detach())
+            l_real_swd = self.swd_loss(out_real_a1["virt_he_01"], real_he, m_real_virt, m_real_he)
+            loss_real_tail = 0.50 * l_mvo["mvo_total"] + 0.60 * l_real_swd
+        s2_mvo = float(l_mvo["mvo_total"].detach().item())
+        s2_delta_overlap = float(l_mvo["delta_overlap_mean"].detach().item())
+        s2_real_swd = float(l_real_swd.detach().item())
+        loss_real_tail_val = float(loss_real_tail.detach().item())
+        loss_real_tail.backward()
+        del out_real_a1, out_real_b, l_mvo, m_real_virt, l_real_swd, loss_real_tail
+
         torch.nn.utils.clip_grad_norm_(self.panoptic_net.parameters(), max_norm=2.0)
         self.opt_pan.step()
 
         for p in self.he_teacher.parameters():
             p.requires_grad_(True)
 
+        total_gi = max(self._real_gi_samples_served + self._proc_gi_samples_served, 1)
         return {
-            "s2_total": float(loss_total.item()),
-            "s2_od": float(l_od["od_total"].item()),
-            "s2_inst": float(l_inst["inst_total"].item()),
-            "s2_edl": float(l_edl["edl_total"].item()),
-            "s2_gland": float(l_gland["gland_total"].item()),
-            "s2_closed_loop": float(l_closed_loop.item()),
-            "s2_match": float(l_match.item()),
-            "s2_mvo": float(l_mvo["mvo_total"].item()),
-            "s2_delta_overlap": float(l_mvo["delta_overlap_mean"].item()),
-            "s2_real_swd": float(l_real_swd.item()),
-            "s2_mean_vacuity": float(out_sim["ct_vacuity"].mean().item()),
+            "s2_total": loss_sim_val + loss_match_val + loss_real_tail_val,
+            "s2_od": s2_od,
+            "s2_inst": s2_inst,
+            "s2_edl": s2_edl,
+            "s2_gland": s2_gland,
+            "s2_closed_loop": s2_closed_loop,
+            "s2_match": s2_match,
+            "s2_mvo": s2_mvo,
+            "s2_delta_overlap": s2_delta_overlap,
+            "s2_real_swd": s2_real_swd,
+            "s2_mean_vacuity": s2_mean_vacuity,
+            "s2_real_gi_frac": round(self._real_gi_samples_served / float(total_gi), 4),
         }
 
     @torch.no_grad()
@@ -947,17 +1471,45 @@ class TrackBTrainer:
                 for step in range(self.cfg.stage1_iters):
                     last_s1 = self.train_stage1_step()
                     if (step + 1) == 1 or (step + 1) % log_ev == 0 or (step + 1) == self.cfg.stage1_iters:
-                        rec = {"stage": 1, "step": step + 1, "elapsed_sec": round(time.time() - t0, 2), **last_s1}
+                        rec = {
+                            "stage": 1,
+                            "step": step + 1,
+                            "stage1_bs": self.effective_stage1_batch_size,
+                            "elapsed_sec": round(time.time() - t0, 2),
+                            **last_s1,
+                        }
                         log_f.write(json.dumps(rec) + "\n")
                         log_f.flush()
+                        print(
+                            f"[TrackB S1] step={step + 1}/{self.cfg.stage1_iters} bs={self.effective_stage1_batch_size} "
+                            f"g={last_s1['s1_loss_g']:.4f} d={last_s1['s1_loss_d']:.4f} "
+                            f"fft={last_s1['s1_fft']:.4f} swd={last_s1['s1_swd']:.4f} t={rec['elapsed_sec']}s",
+                            flush=True,
+                        )
                 self.stage1_done = True
+                self.save_checkpoint("stage1_done", stage1_done=True, stage2_step=0)
+                if self.device.type == "cuda":
+                    torch.cuda.empty_cache()
 
             for step in range(self.start_stage2_step, self.cfg.stage2_iters):
                 last_s2 = self.train_stage2_step(step, self.cfg.stage2_iters)
                 if (step + 1) == 1 or (step + 1) % log_ev == 0 or (step + 1) == self.cfg.stage2_iters:
-                    rec = {"stage": 2, "step": step + 1, "elapsed_sec": round(time.time() - t0, 2), **last_s2}
+                    rec = {
+                        "stage": 2,
+                        "step": step + 1,
+                        "stage2_bs": self.cfg.batch_size,
+                        "elapsed_sec": round(time.time() - t0, 2),
+                        **last_s2,
+                    }
                     log_f.write(json.dumps(rec) + "\n")
                     log_f.flush()
+                    print(
+                        f"[TrackB S2] step={step + 1}/{self.cfg.stage2_iters} bs={self.cfg.batch_size} "
+                        f"tot={last_s2['s2_total']:.4f} od={last_s2['s2_od']:.3f} inst={last_s2['s2_inst']:.3f} "
+                        f"edl={last_s2['s2_edl']:.3f} gl={last_s2['s2_gland']:.3f} "
+                        f"mvo={last_s2['s2_mvo']:.3f} real_gi={last_s2['s2_real_gi_frac']:.2f} t={rec['elapsed_sec']}s",
+                        flush=True,
+                    )
                 if (step + 1) % max(1, self.cfg.save_every) == 0:
                     self.save_checkpoint(f"step_{step + 1}", stage1_done=True, stage2_step=step + 1)
                     self._save_preview_grid(f"step_{step + 1}")
@@ -970,6 +1522,9 @@ class TrackBTrainer:
             "device": str(self.device),
             "elapsed_sec": round(time.time() - t0, 3),
             "has_real_ctump_data": self.real_sampler.has_real_data,
+            "public_gi_summary": self.public_gi_sampler.summary(),
+            "stage1_batch_size": self.effective_stage1_batch_size,
+            "stage2_batch_size": self.cfg.batch_size,
             "overlap_edges_indexed": self.overlap_edge_count,
             "stage1_final": last_s1,
             "stage2_final": last_s2,
@@ -984,12 +1539,30 @@ class TrackBTrainer:
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Track B (`BioSim2Real-PanopticNet`) Trainer CLI")
     p.add_argument("--data-root", type=str, default=None, help="Root folder of patient-disjoint CTUMP images")
+    p.add_argument(
+        "--public-gi-root",
+        type=str,
+        default=None,
+        help="Optional root folder of real public GI datasets (GlaS, CRC-VAL-HE-7K)",
+    )
+    p.add_argument(
+        "--real-gi-ratio",
+        type=float,
+        default=0.75,
+        help="Blend ratio of real human GI patches vs procedural patches in Stage-2 when --public-gi-root is available",
+    )
     p.add_argument("--manifest", type=str, default=None, help="Path to anonymized ctup_cohort_manifest.json")
     p.add_argument("--overlap-manifest", type=str, default=None, help="Path to ctup_overlap_manifest.json")
     p.add_argument("--out-dir", type=str, default="./track_b_runs", help="Output directory for checkpoints/logs")
     p.add_argument("--mag", type=str, default="10X", choices=["10X", "4X"], help="Objective magnification")
     p.add_argument("--patch-size", type=int, default=256)
-    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--batch-size", type=int, default=8, help="Stage-2 BioSim2RealPanopticNet batch size")
+    p.add_argument(
+        "--stage1-batch-size",
+        type=int,
+        default=None,
+        help="Stage-1 PR-DegradNet v2 batch size (defaults to 64 on >=70GB GPU, else --batch-size)",
+    )
     p.add_argument("--base-ch", type=int, default=32)
     p.add_argument("--degrad-hidden", type=int, default=48)
     p.add_argument("--stage1-iters", type=int, default=2000)
@@ -1009,6 +1582,7 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, object]:
             magnification=args.mag,
             patch_size=64,
             batch_size=2,
+            stage1_batch_size=2,
             base_ch=16,
             degrad_hidden=16,
             degrad_blocks=2,
@@ -1017,6 +1591,7 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, object]:
             save_every=2,
             use_amp=False,
             data_root=args.data_root,
+            public_gi_root=None,
             manifest_path=args.manifest,
             overlap_manifest_path=args.overlap_manifest,
             resume=args.resume,
@@ -1028,13 +1603,16 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, object]:
             magnification=args.mag,
             patch_size=args.patch_size,
             batch_size=args.batch_size,
+            stage1_batch_size=args.stage1_batch_size,
             base_ch=args.base_ch,
             degrad_hidden=args.degrad_hidden,
             stage1_iters=args.stage1_iters,
             stage2_iters=args.iters,
             log_every=args.log_every,
             save_every=args.save_every,
+            real_gi_ratio=args.real_gi_ratio,
             data_root=args.data_root,
+            public_gi_root=args.public_gi_root,
             manifest_path=args.manifest,
             overlap_manifest_path=args.overlap_manifest,
             resume=args.resume,

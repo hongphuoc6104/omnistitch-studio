@@ -247,8 +247,11 @@ def deconvolve_ctump_od(
             chroma = x.max(dim=1, keepdim=True).values - x.min(dim=1, keepdim=True).values
             lum_p = F.pad(lum, (1, 1, 1, 1), mode="replicate")
             l_range = F.max_pool2d(lum_p, 3, stride=1) + F.max_pool2d(-lum_p, 3, stride=1)
-            lum_thr = 0.68 if mag_key == "4X" else 0.78
-            glass_cand = (lum > lum_thr) & (chroma < 0.055) & (l_range < 0.060)
+            # MKTV8 brightfield slide glass is neutral gray (~150-200/255 = 0.59-0.78),
+            # strictly low-chroma & flat; use 0.56 so real 10X H&E glass white-balances properly
+            # while stained tissue (chroma > 0.06) is never touched.
+            lum_thr = 0.56
+            glass_cand = (lum > lum_thr) & (chroma < 0.060) & (l_range < 0.065)
 
             scales: List[torch.Tensor] = []
             for b in range(bsz):
@@ -258,17 +261,41 @@ def deconvolve_ctump_od(
                     if px.shape[1] > 16384:
                         px = px[:, :: max(1, px.shape[1] // 16384)]
                     bg_rgb = torch.quantile(px, 0.85, dim=1).view(3, 1, 1)
-                    sc = (i0[0] / bg_rgb.clamp(min=0.65)).clamp(0.95, 1.18)
+                    sc = (i0[0] / bg_rgb.clamp(min=0.50)).clamp(0.85, 1.65)
                     if float((sc - 1.0).abs().max().item()) < 0.015:
                         sc = torch.ones((3, 1, 1), device=x.device, dtype=torch.float32)
                 else:
-                    sc = torch.ones((3, 1, 1), device=x.device, dtype=torch.float32)
+                    # Pure-tissue MKTV8 crop fallback: only white-balance if top-4% brightest
+                    # pixels are genuinely neutral gray (chroma < 0.10) in MKTV8 glass range,
+                    # leaving synthetic/calibrated chromatic tissue patches untouched.
+                    lum_flat = lum[b, 0].reshape(-1)
+                    if lum_flat.numel() > 16384:
+                        st_s = max(1, lum_flat.numel() // 16384)
+                        lum_sub = lum_flat[::st_s]
+                        ch_sub = chroma[b, 0].reshape(-1)[::st_s]
+                        rgb_sub = x[b].reshape(3, -1)[:, ::st_s]
+                    else:
+                        lum_sub = lum_flat
+                        ch_sub = chroma[b, 0].reshape(-1)
+                        rgb_sub = x[b].reshape(3, -1)
+                    q96 = torch.quantile(lum_sub, 0.96)
+                    hi_sel = (lum_sub >= q96 - 1e-4) & (ch_sub < 0.10) & (lum_sub >= 0.52) & (lum_sub <= 0.86)
+                    if int(hi_sel.sum().item()) >= 32:
+                        bg_rgb = rgb_sub[:, hi_sel].median(dim=1).values.view(3, 1, 1)
+                        sc = (i0[0] / bg_rgb.clamp(min=0.50)).clamp(1.0, 1.50)
+                        if float((sc - 1.0).abs().max().item()) < 0.02:
+                            sc = torch.ones((3, 1, 1), device=x.device, dtype=torch.float32)
+                    else:
+                        sc = torch.ones((3, 1, 1), device=x.device, dtype=torch.float32)
                 scales.append(sc)
             wb_scale = torch.stack(scales, dim=0)
 
         x_wb = (x * wb_scale).clamp(1e-4, 1.0)
         ratio = (x_wb / i0).clamp(1e-4, 1.0)
-        od = (-torch.log10(ratio)).clamp(min=0.0)
+        # Apply C1-smooth physical stray-light OD ceiling [1.860, 1.667, 1.860]: exact identity
+        # on normal tissue (<= 0.85 * ceiling) while preventing clipped G=0 sensor pixels from
+        # exploding C_E to 4.08!
+        od = apply_stray_light_od_ceiling((-torch.log10(ratio)).clamp(min=0.0))
 
         vec_cfg = CTUMP_STAIN_VECTORS[mag_key]
         vh = torch.tensor(vec_cfg["v_h"], device=x.device, dtype=torch.float32)
@@ -335,7 +362,7 @@ def apply_nuclear_cytoplasmic_steric_exclusion(
         ch = F.relu(conc_2ch[:, 0:1].float())
         ce = F.relu(conc_2ch[:, 1:2].float())
         ch = 2.20 * torch.tanh(ch / 2.20)
-        ce = 1.15 * torch.tanh(ce / 1.15)
+        ce = 1.55 * torch.tanh(ce / 1.55)
         ch_eff = ch * torch.sigmoid((ch - 0.14) / 0.045)
         ce_eff = ce * torch.exp(-float(beta_excl) * F.relu(ch_eff - 0.24))
         return torch.cat([ch_eff, ce_eff], dim=1)
@@ -491,8 +518,12 @@ def extract_physical_gland_conditioning(
             )
             dog_ridge = _gaussian_blur_2d(gray_inv, sigma=2.6) - _gaussian_blur_2d(gray_inv, sigma=9.5)
 
-        c0_h = (3.0 * F.relu(dog_ridge - 0.035)).clamp(0.0, 1.30) * tau_gate
-        c0_e = (0.68 * ll3_up * mt_eff + 0.10 * mt_eff + 0.12 * m_debris).clamp(0.0, 1.05) * tau_gate
+        # Include contrast-normalized smooth local darkness z_pos so dark thick mucosa
+        # (meanRGB ~ 38/255) retains nuclear/glandular ridge contrast instead of zeroing c0_h.
+        z_smooth = _gaussian_blur_2d(z_local, sigma=1.6)
+        z_pos = F.relu(z_smooth - 0.25)
+        c0_h = (2.8 * F.relu(dog_ridge - 0.020) + 0.22 * z_pos).clamp(0.0, 1.35) * tau_gate
+        c0_e = (0.68 * ll3_up * mt_eff + 0.12 * mt_eff + 0.12 * m_debris).clamp(0.0, 1.15) * tau_gate
         c0_dry = torch.cat([c0_h, c0_e], dim=1)
 
         # 7. Slide-relative MTF focus gate (smoothed at 1/4 so 1:1 edges never leak)

@@ -24,12 +24,15 @@ import torch
 try:
     from trust_histology.track_c_foundation import (  # type: ignore[import-not-found]
         CIVIDIS_CONTOUR_RGB_UINT8,
+        CTransPathConvStem,
         CalifuseConformalGate,
         DebiasedUnbalancedSinkhornLoss,
         DryBridgeMRLStudent,
         FrozenPFMTeacherEnsemble,
+        MultiViewOverlapEquivarianceLoss,
         OrthogonalSubspaceOODDetector,
         TrackCConfig,
+        TrackCLossSuite,
         TrackCTrainer,
         WholeStripGatedABMIL,
         build_physical_unstained_tensor,
@@ -44,12 +47,15 @@ try:
 except ImportError:
     from track_c_foundation import (
         CIVIDIS_CONTOUR_RGB_UINT8,
+        CTransPathConvStem,
         CalifuseConformalGate,
         DebiasedUnbalancedSinkhornLoss,
         DryBridgeMRLStudent,
         FrozenPFMTeacherEnsemble,
+        MultiViewOverlapEquivarianceLoss,
         OrthogonalSubspaceOODDetector,
         TrackCConfig,
+        TrackCLossSuite,
         TrackCTrainer,
         WholeStripGatedABMIL,
         build_physical_unstained_tensor,
@@ -388,6 +394,142 @@ class TestTrackCFoundation(unittest.TestCase):
                 self.assertEqual(_TrackCBoundedUInt8Cache(enabled=True).max_bytes, 96 * gib)
             with mock.patch.object(psutil, "virtual_memory", return_value=SimpleNamespace(available=64 * gib)):
                 self.assertEqual(_TrackCBoundedUInt8Cache(enabled=True).max_bytes, int(64 * gib * 0.28))
+
+    def test_ctranspath_convstem_and_fail_fast_pretrained_guard(self) -> None:
+        # CTransPathConvStem handles both timm>=0.9 NHWC and legacy flattened token layouts
+        x = torch.randn(2, 3, 224, 224)
+        stem_nhwc = CTransPathConvStem(
+            img_size=224, patch_size=4, in_chans=3, embed_dim=96,
+            norm_layer=torch.nn.LayerNorm, output_fmt="NHWC",
+        )
+        y_nhwc = stem_nhwc(x)
+        self.assertEqual(tuple(y_nhwc.shape), (2, 56, 56, 96))
+
+        stem_flat = CTransPathConvStem(
+            img_size=224, patch_size=4, in_chans=3, embed_dim=96,
+            norm_layer=torch.nn.LayerNorm, flatten=True, output_fmt=None,
+        )
+        y_flat = stem_flat(x)
+        self.assertEqual(tuple(y_flat.shape), (2, 56 * 56, 96))
+
+        # Verify FrozenPFMTeacherEnsemble passes embed_layer=CTransPathConvStem for ctranspath
+        # and fails fast when pretrained=True & allow_mock_fallback=False if creation fails.
+        fake_calls = []
+
+        class _FakeTimm:
+            @staticmethod
+            def create_model(model_id: str, **kwargs: object) -> torch.nn.Module:
+                fake_calls.append((model_id, dict(kwargs)))
+                if "CTransPath" in model_id:
+                    assert kwargs.get("embed_layer") is CTransPathConvStem
+                return torch.nn.Sequential(
+                    torch.nn.AdaptiveAvgPool2d(1),
+                    torch.nn.Flatten(),
+                    torch.nn.Linear(3, 768),
+                )
+
+        with mock.patch.dict("sys.modules", {"timm": _FakeTimm}):
+            ens = FrozenPFMTeacherEnsemble(
+                teacher_keys=("kaiko_vitb8", "ctranspath"),
+                pretrained=True,
+                allow_mock_fallback=False,
+            )
+        self.assertTrue(all(ens.using_pretrained.values()))
+        self.assertEqual(len(fake_calls), 2)
+        self.assertIs(fake_calls[1][1].get("embed_layer"), CTransPathConvStem)
+
+        class _FailingTimm:
+            @staticmethod
+            def create_model(model_id: str, **kwargs: object) -> torch.nn.Module:
+                raise RuntimeError("simulated offline failure")
+
+        with mock.patch.dict("sys.modules", {"timm": _FailingTimm}):
+            with self.assertRaises(RuntimeError):
+                FrozenPFMTeacherEnsemble(
+                    teacher_keys=("ctranspath",),
+                    pretrained=True,
+                    allow_mock_fallback=False,
+                )
+
+    def test_paired_serial_routing_prevents_collapse_and_converges(self) -> None:
+        # Regression test for Bug C2: when serial unstained crops are present alongside paired
+        # (dry_a, dry_b, he_crops), pointwise MRL/MuCoDi/overlap/intra-NCE must operate strictly
+        # on paired views while serial_student_out feeds only distributional UOT + var-cov.
+        torch.manual_seed(2026)
+        loss_fn = MultiViewOverlapEquivarianceLoss()
+        z_good = torch.randn(128, 768)
+        z_collapsed = torch.randn(128, 768) * 0.01
+        self.assertLess(float(loss_fn._var_cov_reg(z_good).item()), 0.15)
+        self.assertGreater(float(loss_fn._var_cov_reg(z_collapsed).item()), 0.90)
+
+        student = DryBridgeMRLStudent(
+            teacher_dims={"kaiko_vitb8": 64, "ctranspath": 64},
+            nested_dims=(32, 64),
+            num_classes=4,
+            variant="tiny",
+            embed_dim=64,
+        )
+        suite = TrackCLossSuite(
+            teacher_dims={"kaiko_vitb8": 64, "ctranspath": 64},
+            nested_dims=(32, 64),
+            queue_size=64,
+        )
+        opt = torch.optim.AdamW(student.parameters(), lr=1e-3, weight_decay=1e-2)
+
+        # Build deterministic structured batches with smooth frozen-teacher targets paired to dry_a
+        # alongside completely unpaired serial_dry crops.
+        bsz = 8
+        yy = torch.linspace(0.0, 6.28, 64)
+        xx = torch.linspace(0.0, 6.28, 64)
+        gy, gx = torch.meshgrid(yy, xx, indexing="ij")
+        eye_h = torch.eye(3).unsqueeze(0).repeat(bsz, 1, 1)
+        pat_ids = [f"P{b % 4}" for b in range(bsz)]
+        w1 = torch.randn(64, 64) / 8.0
+        w2 = torch.randn(64, 64) / 8.0
+
+        history = []
+        for step in range(36):
+            dry_a = torch.zeros((bsz, 3, 64, 64))
+            off = 0.13 * float(step)
+            for b in range(bsz):
+                pat = 0.5 + 0.35 * torch.sin((1.5 + 0.5 * b) * gx + 0.7 * b + off) * torch.cos(
+                    (1.2 + 0.3 * b) * gy - off
+                )
+                dry_a[b] = pat.unsqueeze(0).repeat(3, 1, 1).clamp(0.05, 0.95)
+            dry_b = (dry_a * 0.96).clamp(0.0, 1.0)
+            serial_dry = torch.flip(dry_a, dims=[0, 2, 3])  # completely unpaired!
+            feat = torch.nn.functional.adaptive_avg_pool2d(dry_a[:, 0:1], (8, 8)).flatten(1)
+            t_targets = {"kaiko_vitb8": feat @ w1, "ctranspath": feat @ w2}
+
+            opt.zero_grad(set_to_none=True)
+            out_a = student(dry_a)
+            out_b = student(dry_b)
+            serial_out = student(serial_dry)
+            loss, metrics = suite(
+                out_view_a=out_a,
+                out_view_b=out_b,
+                teacher_targets_a=t_targets,
+                homography_a_to_b_3x3=eye_h,
+                patient_ids=pat_ids,
+                serial_he_teacher_bag=t_targets,
+                serial_student_out=serial_out,
+            )
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(student.parameters(), 2.0)
+            opt.step()
+            history.append(metrics)
+
+        first_metrics = history[0]
+        tail = history[-5:]
+        tail_mean = {k: sum(float(m[k]) for m in tail) / len(tail) for k in tail[0]}
+        self.assertLess(tail_mean["loss_total"], first_metrics["loss_total"])
+        self.assertLess(tail_mean["loss_mrl"], 0.18)
+        self.assertGreater(tail_mean["mrl_cos_sim"], 0.80)
+        self.assertLess(tail_mean["loss_mucodi"], first_metrics["loss_mucodi"])
+        self.assertLess(tail_mean["loss_intra_nce"], 1.1)
+        self.assertLess(tail_mean["loss_var_cov"], 0.25)
+        self.assertGreater(tail_mean["z_shared_std"], 0.75)
+        self.assertGreater(tail_mean["stride8_std"], 0.40)
 
 
 if __name__ == "__main__":

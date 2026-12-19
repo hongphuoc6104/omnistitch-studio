@@ -37,6 +37,7 @@ from .models import (
 __all__ = [
     "warp_perspective_3x3_torch",
     "extract_od_structure_descriptor",
+    "build_ot_aligned_od_target",
     "UnbalancedSinkhornOTCoupler",
     "MultiScaleConvolutionalSWDLoss",
     "compute_shortcut_self_consistency_loss",
@@ -218,6 +219,99 @@ def extract_od_structure_descriptor(
             dim=1,
         )
         return desc
+
+
+@torch.no_grad()
+def build_ot_aligned_od_target(
+    cond: Dict[str, torch.Tensor],
+    c1_coupled: torch.Tensor,
+) -> torch.Tensor:
+    """Build spatially-aligned 1D-OT joint `(C_H, C_E)` bridge endpoint `(B, 2, H, W)` in FP32.
+
+    Prevents unpaired pixel-wise velocity regression collapse (flat purple blur from subtracting
+    unaligned `c1(B)` and `c0(A)` at unrelated coordinates) while preserving exact joint
+    `(C_H, C_E)` chromophore pairs of the Unbalanced-Sinkhorn-coupled real H&E patch `y_pi` and
+    strict `tau_gate` zero-OD lock on clean glass & open crypt lumens.
+    """
+    with _fp32_autocast_off(c1_coupled, cond["c0_dry"], cond["tau_gate"]):
+        c1_f = c1_coupled.detach().float()
+        c0_f = cond["c0_dry"].detach().float()
+        tau = cond["tau_gate"].detach().float().clamp(0.0, 1.0)
+        s_gland = cond["s_gland"].detach().float()
+        dog_band = cond["dog_band"].detach().float()
+        bsz, _, h, w = c0_f.shape
+        dev = c0_f.device
+
+        # Smooth, dry-grit-free physical nuclear-density cue (sigma >= 1.8, zero 1:1 grit):
+        # dark dense nuclei/chromatin peak positively in c0_h, DoG bands, and local optical density.
+        score_x_all = (
+            1.60 * c0_f[:, 0]
+            + 0.55 * dog_band[:, 0]
+            + 0.35 * dog_band[:, 1]
+            + 0.25 * s_gland[:, 0]
+        )
+
+        # Fallback batch-wide real H&E tissue pool in case an individual coupled crop is mostly glass
+        batch_tis_y = (c1_f[:, 0] + c1_f[:, 1]) > 0.08
+        if int(batch_tis_y.sum().item()) >= 32:
+            b_ch = c1_f[:, 0][batch_tis_y]
+            b_ce = c1_f[:, 1][batch_tis_y]
+        else:
+            b_ch = c1_f[:, 0].reshape(-1)
+            b_ce = c1_f[:, 1].reshape(-1)
+
+        out = torch.zeros((bsz, 2, h, w), device=dev, dtype=torch.float32)
+        for b in range(bsz):
+            tau_b = tau[b, 0]
+            tis_x = tau_b > 0.35
+            n_x = int(tis_x.sum().item())
+            if n_x < 16:
+                continue
+
+            ch_yb = c1_f[b, 0]
+            ce_yb = c1_f[b, 1]
+            tis_y = (ch_yb + ce_yb) > 0.08
+            if int(tis_y.sum().item()) >= 32:
+                vy_h = ch_yb[tis_y]
+                vy_e = ce_yb[tis_y]
+            else:
+                vy_h = b_ch
+                vy_e = b_ce
+
+            n_y = int(vy_h.numel())
+            if n_y < 8:
+                out[b] = c0_f[b] * tau_b.unsqueeze(0)
+                continue
+
+            # Sort real H&E tissue pixels jointly primarily by Hematoxylin C_H (tie-broken by H-E
+            # contrast) so pure pink eosinophilic stroma sits at low quantiles and dense dark
+            # blue-violet nuclei sit at high quantiles.
+            s_y = vy_h + 0.15 * (vy_h - vy_e)
+            ord_y = torch.argsort(s_y)
+            if n_y > 4096:
+                st = max(1, n_y // 4096)
+                ord_y = ord_y[::st]
+            ch_sorted = vy_h[ord_y]
+            ce_sorted = vy_e[ord_y]
+            n_sub = int(ch_sorted.numel())
+
+            sx_vals = score_x_all[b][tis_x]
+            ord_x = torch.argsort(sx_vals)
+            idx_y = torch.linspace(0.0, float(n_sub - 1), steps=n_x, device=dev).long().clamp(0, n_sub - 1)
+
+            mapped_h = torch.empty_like(sx_vals)
+            mapped_e = torch.empty_like(sx_vals)
+            mapped_h[ord_x] = ch_sorted[idx_y]
+            mapped_e[ord_x] = ce_sorted[idx_y]
+
+            out_h = torch.zeros((h, w), device=dev, dtype=torch.float32)
+            out_e = torch.zeros((h, w), device=dev, dtype=torch.float32)
+            out_h[tis_x] = mapped_h
+            out_e[tis_x] = mapped_e
+            out[b, 0] = out_h * tau_b
+            out[b, 1] = out_e * tau_b
+
+        return out
 
 
 class UnbalancedSinkhornOTCoupler(nn.Module):
@@ -686,10 +780,10 @@ class TrackABridgeLossSuite(nn.Module):
         ot_tau: float = 0.30,
         ot_queue_size: int = 128,
         num_swd_projections: int = 32,
-        w_vel: float = 4.0,
+        w_vel: float = 1.5,
         w_shortcut: float = 0.6,
-        w_mvo: float = 1.2,
-        w_od_dist: float = 1.2,
+        w_mvo: float = 0.8,
+        w_od_dist: float = 2.5,
         w_macro: float = 1.0,
         w_glass_stray: float = 2.0,
     ) -> None:
@@ -708,6 +802,8 @@ class TrackABridgeLossSuite(nn.Module):
         self.w_od_dist = float(w_od_dist)
         self.w_macro = float(w_macro)
         self.w_glass_stray = float(w_glass_stray)
+        lap = torch.tensor([[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]], dtype=torch.float32).view(1, 1, 3, 3)
+        self.register_buffer("_lap_k", lap, persistent=False)
 
     @staticmethod
     def _weighted_charbonnier(
@@ -781,6 +877,67 @@ class TrackABridgeLossSuite(nn.Module):
         corr_den = torch.sqrt((ep_c.pow(2).sum(dim=1) * es_c.pow(2).sum(dim=1)).clamp(min=1e-8))
         return (1.0 - (corr_num / corr_den)).clamp(min=0.0).mean()
 
+    def _od_contrast_sharpness_loss(
+        self,
+        c_pred: torch.Tensor,
+        c_target: torch.Tensor,
+        m_tissue: torch.Tensor,
+        m_lumen_clean: torch.Tensor,
+    ) -> torch.Tensor:
+        """Match real H&E Hematoxylin/Eosin Laplacian sharpness, p95-p50 gap, std, and H-dominance."""
+        ch_p = c_pred[:, 0:1].float()
+        ce_p = c_pred[:, 1:2].float()
+        ch_t = c_target[:, 0:1].detach().float()
+        ce_t = c_target[:, 1:2].detach().float()
+
+        mp_bin = ((m_tissue.detach().float() > 0.5) & (m_lumen_clean.detach().float() < 0.5)).float()
+        mt_bin = ((ch_t + ce_t) > 0.08).float()
+        if int(mp_bin.sum().item()) < 64 or int(mt_bin.sum().item()) < 64:
+            return ch_p.sum() * 0.0
+
+        # 3x3-eroded interior masks so tissue-to-glass step edges don't dominate Laplacian RMS
+        mp_in = (1.0 - F.max_pool2d(1.0 - mp_bin, 3, stride=1, padding=1)).clamp(0.0, 1.0)
+        mt_in = (1.0 - F.max_pool2d(1.0 - mt_bin, 3, stride=1, padding=1)).clamp(0.0, 1.0)
+        if float(mp_in.sum().item()) < 32.0:
+            mp_in = mp_bin
+        if float(mt_in.sum().item()) < 32.0:
+            mt_in = mt_bin
+
+        lap_k = self._lap_k.to(device=ch_p.device, dtype=torch.float32)
+        lap_p = F.conv2d(F.pad(ch_p, (1, 1, 1, 1), mode="reflect"), lap_k)
+        lap_t = F.conv2d(F.pad(ch_t, (1, 1, 1, 1), mode="reflect"), lap_k)
+        lap_rms_p = torch.sqrt((lap_p.pow(2) * mp_in).sum() / mp_in.sum().clamp(min=1.0) + 1e-6)
+        lap_rms_t = torch.sqrt((lap_t.pow(2) * mt_in).sum() / mt_in.sum().clamp(min=1.0) + 1e-6).detach()
+
+        def _gap_and_std(vals: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+            if vals.numel() > 8192:
+                vals = vals[:: max(1, vals.numel() // 8192)]
+            sv = torch.sort(vals).values
+            n_v = sv.numel()
+            i50 = int(0.50 * (n_v - 1))
+            i95 = int(0.95 * (n_v - 1))
+            gap = (sv[i95] - sv[i50]).clamp(min=1e-4)
+            std = vals.std(unbiased=False).clamp(min=1e-4)
+            return gap, std
+
+        sel_p = mp_bin > 0.5
+        sel_t = mt_bin > 0.5
+        gap_hp, std_hp = _gap_and_std(ch_p[sel_p])
+        gap_ht, std_ht = _gap_and_std(ch_t[sel_t])
+        _, std_ep = _gap_and_std(ce_p[sel_p])
+        _, std_et = _gap_and_std(ce_t[sel_t])
+
+        hdom_p = torch.sigmoid((ch_p[sel_p] - ce_p[sel_p]) * 6.0).mean()
+        hdom_t = torch.sigmoid((ch_t[sel_t] - ce_t[sel_t]) * 6.0).mean().detach()
+
+        dz = 0.05
+        l_lap = F.relu((torch.log(lap_rms_p + 1e-4) - torch.log(lap_rms_t + 1e-4)).abs() - dz)
+        l_gap = F.relu((torch.log(gap_hp + 1e-4) - torch.log(gap_ht.detach() + 1e-4)).abs() - dz)
+        l_std_h = F.relu((torch.log(std_hp + 1e-4) - torch.log(std_ht.detach() + 1e-4)).abs() - dz)
+        l_std_e = F.relu((torch.log(std_ep + 1e-4) - torch.log(std_et.detach() + 1e-4)).abs() - dz)
+        l_hdom = F.relu((hdom_p - hdom_t).abs() - 0.03)
+        return 0.8 * l_lap + 0.8 * l_gap + 0.5 * l_std_h + 0.4 * l_std_e + 1.5 * l_hdom
+
     def compute_bridge_step_loss(
         self,
         v_gated: torch.Tensor,
@@ -803,17 +960,50 @@ class TrackABridgeLossSuite(nn.Module):
         shortcut_tau_gate: Optional[torch.Tensor] = None,
         mvo_loss: Optional[torch.Tensor] = None,
         mvo_metrics: Optional[Dict[str, float]] = None,
+        c1_rollout: Optional[torch.Tensor] = None,
+        m_tissue_rollout: Optional[torch.Tensor] = None,
+        m_lumen_rollout: Optional[torch.Tensor] = None,
+        c0_dry_rollout: Optional[torch.Tensor] = None,
+        c1_nfe1: Optional[torch.Tensor] = None,
+        m_tissue_nfe1: Optional[torch.Tensor] = None,
+        m_lumen_nfe1: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         """Compute full Track A training step loss strictly in FP32."""
-        with _fp32_autocast_off(v_gated, v_target, c1_hat, c1_target, pred_01):
+        with _fp32_autocast_off(v_gated, v_target, c1_hat, c1_target, pred_01, c1_rollout, c1_nfe1):
             l_vel = self._weighted_charbonnier(v_gated, v_target, sample_weights=ot_weights, eps=1e-3)
-            w_t = float(t.detach().float().pow(2).mean().clamp(0.05, 1.0).item())
 
-            l_mscsw = self.ms_csw(c1_hat, c1_target, m_tissue_pred=m_tissue)
-            l_od_qm = self._tissue_od_quantile_loss(c1_hat, c1_target, m_tissue, m_lumen_clean)
-            l_od_dist = 0.6 * l_mscsw + 0.8 * l_od_qm
+            # Supervise distribution/2D-morphology/sharpness directly on the true t=0->1 nfe rollout
+            # (zero c_t leakage!) when provided; fallback to c1_hat for unit-test backward compat.
+            if c1_rollout is not None:
+                c_dist = c1_rollout.float()
+                mt_dist = m_tissue_rollout.float() if m_tissue_rollout is not None else m_tissue.float()[: c_dist.shape[0]]
+                ml_dist = m_lumen_rollout.float() if m_lumen_rollout is not None else m_lumen_clean.float()[: c_dist.shape[0]]
+                c0_mac = c0_dry_rollout.float() if c0_dry_rollout is not None else c0_dry.float()[: c_dist.shape[0]]
+                dist_scale = 1.0
+            else:
+                c_dist = c1_hat.float()
+                mt_dist = m_tissue.float()
+                ml_dist = m_lumen_clean.float()
+                c0_mac = c0_dry.float()
+                dist_scale = float(t.detach().float().pow(2).mean().clamp(0.05, 1.0).item())
 
-            l_macro = self._macro_gland_envelope_loss(c1_hat, c0_dry, m_tissue)
+            l_mscsw = self.ms_csw(c_dist, c1_target, m_tissue_pred=mt_dist)
+            l_od_qm = self._tissue_od_quantile_loss(c_dist, c1_target, mt_dist, ml_dist)
+            l_od_sharp = self._od_contrast_sharpness_loss(c_dist, c1_target, mt_dist, ml_dist)
+            l_od_dist = 0.55 * l_mscsw + 0.65 * l_od_qm + 0.45 * l_od_sharp
+
+            # Anti-collapse anchor on nfe=1 trajectory so d=1.0 can never collapse to zero
+            if c1_nfe1 is not None:
+                mt_1 = m_tissue_nfe1.float() if m_tissue_nfe1 is not None else m_tissue.float()[: c1_nfe1.shape[0]]
+                ml_1 = m_lumen_nfe1.float() if m_lumen_nfe1 is not None else m_lumen_clean.float()[: c1_nfe1.shape[0]]
+                l_nfe1_anchor = (
+                    0.5 * self._tissue_od_quantile_loss(c1_nfe1, c1_target, mt_1, ml_1)
+                    + 0.35 * self._od_contrast_sharpness_loss(c1_nfe1, c1_target, mt_1, ml_1)
+                )
+            else:
+                l_nfe1_anchor = v_gated.float().sum() * 0.0
+
+            l_macro = self._macro_gland_envelope_loss(c_dist, c0_mac, mt_dist)
 
             # Evaluate stray-light ceiling on un-clamped c1_raw so gradients pull excess OD back inside [1.860, 1.667, 1.860]
             l_gl_sl, gl_metrics = compute_glass_and_stray_light_loss(
@@ -841,7 +1031,8 @@ class TrackABridgeLossSuite(nn.Module):
             total = (
                 self.w_vel * l_vel
                 + self.w_shortcut * l_sc
-                + w_t * self.w_od_dist * l_od_dist
+                + dist_scale * self.w_od_dist * l_od_dist
+                + 0.35 * l_nfe1_anchor
                 + self.w_macro * l_macro
                 + self.w_glass_stray * l_gl_sl
                 + self.w_mvo * l_mvo_val
@@ -853,6 +1044,7 @@ class TrackABridgeLossSuite(nn.Module):
                 "loss_shortcut": round(float(l_sc.detach().item()), 5),
                 "loss_ms_csw": round(float(l_mscsw.detach().item()), 5),
                 "loss_od_qm": round(float(l_od_qm.detach().item()), 5),
+                "loss_od_sharp": round(float(l_od_sharp.detach().item()), 5),
                 "loss_macro_env": round(float(l_macro.detach().item()), 5),
                 "loss_glass_lumen": gl_metrics["loss_glass_lumen"],
                 "loss_stray_light": gl_metrics["loss_stray_light"],

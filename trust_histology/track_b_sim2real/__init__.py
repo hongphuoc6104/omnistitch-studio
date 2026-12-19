@@ -45,6 +45,7 @@ _EXPORTS: Dict[str, Tuple[str, str]] = {
     "compute_four_way_panoptic_audit": (".losses", "compute_four_way_panoptic_audit"),
     "compute_hallucination_nonconformity_score": (".losses", "compute_hallucination_nonconformity_score"),
     "compute_planar_betti_numbers": (".losses", "compute_planar_betti_numbers"),
+    "RealPublicGIPanopticSampler": (".trainer", "RealPublicGIPanopticSampler"),
     "TrackBConfig": (".trainer", "TrackBConfig"),
     "TrackBTrainer": (".trainer", "TrackBTrainer"),
 }

@@ -79,6 +79,14 @@ OPEN_PFM_SPECS: Dict[str, OpenPFMSpec] = {
         std=IMAGENET_STD,
         input_size=224,
     ),
+    "lunit_dino_vits8": OpenPFMSpec(
+        key="lunit_dino_vits8",
+        timm_id="hf-hub:1aurent/vit_small_patch8_224.lunit_dino",
+        embed_dim=384,
+        mean=IMAGENET_MEAN,
+        std=IMAGENET_STD,
+        input_size=224,
+    ),
 }
 
 
@@ -619,6 +627,76 @@ class WholeStripGatedABMIL(nn.Module):
         }
 
 
+class CTransPathConvStem(nn.Module):
+    """Convolutional patch stem required to load real pretrained `CTransPath` Swin-Tiny weights.
+
+    `hf-hub:1aurent/swin_tiny_patch4_window7_224.CTransPath` replaces the single linear patch
+    embedding with two stride-2 `3x3` Conv-BN-ReLU blocks followed by a `1x1` projection and
+    LayerNorm. Handles both `timm >= 0.9` (`output_fmt='NHWC'`) and legacy flattened layouts.
+    """
+
+    def __init__(
+        self,
+        img_size: int | Tuple[int, int] = 224,
+        patch_size: int | Tuple[int, int] = 4,
+        in_chans: int = 3,
+        embed_dim: int = 96,
+        norm_layer: Optional[type[nn.Module]] = None,
+        flatten: bool = True,
+        output_fmt: Optional[str] = None,
+        **kwargs: object,
+    ) -> None:
+        super().__init__()
+        img_t = (
+            (int(img_size), int(img_size))
+            if isinstance(img_size, int)
+            else (int(img_size[0]), int(img_size[1]))
+        )
+        patch_t = (
+            (int(patch_size), int(patch_size))
+            if isinstance(patch_size, int)
+            else (int(patch_size[0]), int(patch_size[1]))
+        )
+        if patch_t != (4, 4):
+            raise ValueError(f"CTransPathConvStem requires patch_size=4, got {patch_t}")
+        if int(embed_dim) % 8 != 0:
+            raise ValueError(
+                f"CTransPathConvStem requires embed_dim divisible by 8, got {embed_dim}"
+            )
+        self.img_size = img_t
+        self.patch_size = patch_t
+        self.grid_size = (img_t[0] // patch_t[0], img_t[1] // patch_t[1])
+        self.num_patches = self.grid_size[0] * self.grid_size[1]
+        self.flatten = bool(flatten)
+        self.output_fmt = str(output_fmt).upper() if output_fmt is not None else None
+
+        stem: List[nn.Module] = []
+        in_dim, out_dim = int(in_chans), int(embed_dim) // 8
+        for _ in range(2):
+            stem.append(
+                nn.Conv2d(in_dim, out_dim, kernel_size=3, stride=2, padding=1, bias=False)
+            )
+            stem.append(nn.BatchNorm2d(out_dim))
+            stem.append(nn.ReLU(inplace=True))
+            in_dim = out_dim
+            out_dim *= 2
+        stem.append(nn.Conv2d(in_dim, int(embed_dim), kernel_size=1))
+        self.proj = nn.Sequential(*stem)
+        self.norm = norm_layer(int(embed_dim)) if norm_layer is not None else nn.Identity()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.proj(x)
+        if self.output_fmt == "NCHW":
+            if not isinstance(self.norm, nn.Identity):
+                x = self.norm(x.permute(0, 2, 3, 1)).permute(0, 3, 1, 2)
+            return x
+        if self.output_fmt == "NHWC" or not self.flatten:
+            x = x.permute(0, 2, 3, 1)
+            return self.norm(x)
+        x = x.flatten(2).transpose(1, 2)
+        return self.norm(x)
+
+
 class _DeterministicMockPFM(nn.Module):
     """Lightweight offline/CPU mock PFM teacher for deterministic `<3s` smoke & unit tests."""
 
@@ -668,6 +746,7 @@ class FrozenPFMTeacherEnsemble(nn.Module):
         self.specs: Dict[str, OpenPFMSpec] = {}
         self.teachers = nn.ModuleDict()
         self.using_pretrained: Dict[str, bool] = {}
+        self.load_errors: Dict[str, str] = {}
 
         for idx, raw_key in enumerate(teacher_keys):
             key = str(raw_key).strip().lower()
@@ -689,18 +768,28 @@ class FrozenPFMTeacherEnsemble(nn.Module):
                 try:
                     import timm
 
-                    loaded_net = timm.create_model(
-                        spec.timm_id,
-                        pretrained=True,
-                        num_classes=0,
-                    )
+                    create_kwargs: Dict[str, object] = {
+                        "pretrained": True,
+                        "num_classes": 0,
+                    }
+                    if key == "ctranspath":
+                        create_kwargs["embed_layer"] = CTransPathConvStem
+                    loaded_net = timm.create_model(spec.timm_id, **create_kwargs)
                     is_real = True
-                except Exception:
+                except Exception as exc:
+                    self.load_errors[key] = f"{type(exc).__name__}: {exc}"
                     if not allow_mock_fallback:
-                        raise
+                        raise RuntimeError(
+                            f"Failed to load real pretrained teacher {key!r} ({spec.timm_id}) "
+                            f"with allow_mock_fallback=False: {exc}"
+                        ) from exc
                     loaded_net = None
 
             if loaded_net is None:
+                if pretrained and not allow_mock_fallback:
+                    raise RuntimeError(
+                        f"Teacher {key!r} failed to initialize real pretrained weights."
+                    )
                 loaded_net = _DeterministicMockPFM(spec.embed_dim, seed_offset=17 * (idx + 1))
 
             loaded_net.eval()
