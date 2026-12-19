@@ -45,6 +45,10 @@ _EXPORTS: Dict[str, Tuple[str, str]] = {
         ".benchmark_vs_baseline0",
         "build_overlap_benchmark_pairs",
     ),
+    "extract_native_10x_val_panel_crops": (
+        ".benchmark_vs_baseline0",
+        "extract_native_10x_val_panel_crops",
+    ),
     "extract_real_he_reference_crops": (
         ".benchmark_vs_baseline0",
         "extract_real_he_reference_crops",
@@ -66,6 +70,18 @@ _EXPORTS: Dict[str, Tuple[str, str]] = {
         "compute_wasserstein1_quantiles",
     ),
     "compute_rankme": (".benchmark_vs_baseline0", "compute_rankme"),
+    "compute_unbiased_rbf_mmd2": (
+        ".benchmark_vs_baseline0",
+        "compute_unbiased_rbf_mmd2",
+    ),
+    "compute_multiscale_he_patch_swd": (
+        ".benchmark_vs_baseline0",
+        "compute_multiscale_he_patch_swd",
+    ),
+    "compute_worm_ridge_and_chromatic_metrics": (
+        ".benchmark_vs_baseline0",
+        "compute_worm_ridge_and_chromatic_metrics",
+    ),
     "evaluate_axis1_optical_stain_fidelity": (
         ".benchmark_vs_baseline0",
         "evaluate_axis1_optical_stain_fidelity",

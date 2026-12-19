@@ -498,7 +498,7 @@ def extract_aligned_overlap_crop_pair(
         warp_perspective_3x3(
             (valid_mask.astype(np.uint8) * 255),
             H_a_crop_to_b,
-            (wb, hb),
+            (hb, wb),
             interpolation=cv2.INTER_NEAREST,
             border_value=0,
         )
@@ -595,6 +595,10 @@ class OverlapPairDataset(Dataset):
         self.data_root = Path(data_root).resolve() if data_root is not None else None
         self.crop_size = int(crop_size)
         self.synthetic = bool(synthetic) or (self.data_root is None)
+        if not self.synthetic and self.data_root is not None and not self.data_root.is_dir():
+            raise FileNotFoundError(
+                f"OverlapPairDataset data_root directory does not exist: {str(self.data_root)!r}"
+            )
         self.seed = int(seed)
 
     def __len__(self) -> int:
@@ -607,8 +611,14 @@ class OverlapPairDataset(Dataset):
         if not self.synthetic and self.data_root is not None:
             pa = resolve_contained_path(self.data_root, edge.src_frame_a, require_image_ext=True)
             pb = resolve_contained_path(self.data_root, edge.src_frame_b, require_image_ext=True)
-            img_a = cv2.cvtColor(cv2.imread(str(pa), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
-            img_b = cv2.cvtColor(cv2.imread(str(pb), cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+            bgr_a = cv2.imread(str(pa), cv2.IMREAD_COLOR)
+            if bgr_a is None:
+                raise FileNotFoundError(f"Failed to read overlap frame A: {pa}")
+            bgr_b = cv2.imread(str(pb), cv2.IMREAD_COLOR)
+            if bgr_b is None:
+                raise FileNotFoundError(f"Failed to read overlap frame B: {pb}")
+            img_a = cv2.cvtColor(bgr_a, cv2.COLOR_BGR2RGB)
+            img_b = cv2.cvtColor(bgr_b, cv2.COLOR_BGR2RGB)
         else:
             side = max(self.crop_size + 64, 192)
             img_a, img_b = _synthesize_overlap_frame_pair(

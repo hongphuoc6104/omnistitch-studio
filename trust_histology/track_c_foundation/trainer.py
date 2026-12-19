@@ -70,6 +70,7 @@ class TrackCConfig:
     queue_size: int = 1024
     num_classes: int = 4
     conformal_alpha: float = 0.10
+    w_haar_hh: float = 0.20
     log_every: int = 20
     save_every: int = 200
     val_every: int = 0
@@ -423,14 +424,24 @@ class _DirectoryOrSyntheticBatchSource:
         dry_view_a = stainblind_he_to_dry_bridge(he_crops, training=(self.split == "train"))
         h_a_to_b = sample_projective_homography_3x3(bsz, csz, csz, device=device)
         warped_a, valid_b = warp_tensor_homography_3x3(dry_view_a, h_a_to_b)
-        # Simulate second overlapping FOV capture under shifted corner vignetting + exposure drift.
-        # Fill out-of-bounds pixels with neutral brightfield gray glass instead of unwarped view A
-        # to avoid sharp artificial tissue seams at the warp boundary.
+        # Simulate second overlapping FOV capture under shifted corner vignetting + exposure drift,
+        # plus tissue-masked 1-3px bandpass dry Mie grit during training so HaarDeGritStem
+        # directly learns HH grit invariance under 3x3 MultiViewOverlapEquivarianceLoss.
         gain_jitter = 0.88 + 0.20 * torch.rand((bsz, 1, 1, 1), device=device)
         border_glass = (0.70 * gain_jitter).clamp(0.0, 1.0).expand_as(dry_view_a)
+        dry_b_clean = (warped_a * gain_jitter).clamp(0.0, 1.0)
+        if self.split == "train":
+            xi = torch.randn((bsz, 1, csz, csz), device=device, dtype=torch.float32)
+            xi_lp = F.avg_pool2d(F.pad(xi, (2, 2, 2, 2), mode="reflect"), kernel_size=5, stride=1)
+            xi_bp = xi - xi_lp
+            xi_std = xi_bp.flatten(1).std(dim=1).view(bsz, 1, 1, 1).clamp_min(1e-4)
+            xi_bp = xi_bp / xi_std
+            tis_b = (0.78 - dry_b_clean.mean(dim=1, keepdim=True)).clamp(0.0, 0.40) / 0.40
+            grit_amp = 0.03 + 0.04 * torch.rand((bsz, 1, 1, 1), device=device)
+            dry_b_clean = (dry_b_clean + grit_amp * tis_b * xi_bp).clamp(0.0, 1.0)
         dry_view_b = torch.where(
             valid_b > 0.5,
-            (warped_a * gain_jitter).clamp(0.0, 1.0),
+            dry_b_clean,
             border_glass,
         )
 
@@ -496,13 +507,27 @@ class TrackCTrainer:
             teacher_dims=self.teachers.teacher_dims,
             nested_dims=DEFAULT_NESTED_DIMS,
             queue_size=min(cfg.queue_size, 128) if cfg.smoke_test else cfg.queue_size,
+            w_haar_hh=cfg.w_haar_hh,
         ).to(self.device)
 
-        trainable_params = list(self.student.parameters()) + list(self.mil_head.parameters())
+        # Optimizer parameter-group hygiene: exclude 1D biases and norm scales (including
+        # `stem.freq_gate.1.bias`) from AdamW weight decay so Haar LL/HH prior biases never decay to 0.
+        decay_params: List[torch.nn.Parameter] = []
+        no_decay_params: List[torch.nn.Parameter] = []
+        for mod in (self.student, self.mil_head):
+            for name, p in mod.named_parameters():
+                if not p.requires_grad:
+                    continue
+                if p.ndim <= 1 or name.endswith(".bias") or "norm" in name.lower():
+                    no_decay_params.append(p)
+                else:
+                    decay_params.append(p)
         self.optimizer = torch.optim.AdamW(
-            trainable_params,
+            [
+                {"params": decay_params, "weight_decay": cfg.weight_decay},
+                {"params": no_decay_params, "weight_decay": 0.0},
+            ],
             lr=cfg.lr,
-            weight_decay=cfg.weight_decay,
         )
         self.step_count = 0
 

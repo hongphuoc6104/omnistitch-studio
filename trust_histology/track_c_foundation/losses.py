@@ -10,6 +10,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .models import HaarDeGritStem
+
 
 def warp_tensor_homography_3x3(
     feat: torch.Tensor,
@@ -455,6 +457,10 @@ class TrackCLossSuite(nn.Module):
         w_overlap: float = 0.60,
         w_serial_uot: float = 0.35,
         w_intra_nce: float = 0.25,
+        w_haar_hh: float = 0.20,
+        haar_rho_max: float = 0.35,
+        haar_gamma_ll: float = 0.60,
+        haar_hh_l2_weight: float = 0.15,
     ) -> None:
         super().__init__()
         self.mrl_kd = MatryoshkaMultiTeacherLoss(
@@ -468,6 +474,10 @@ class TrackCLossSuite(nn.Module):
         self.w_overlap = float(w_overlap)
         self.w_serial_uot = float(w_serial_uot)
         self.w_intra_nce = float(w_intra_nce)
+        self.w_haar_hh = float(w_haar_hh)
+        self.haar_rho_max = float(haar_rho_max)
+        self.haar_gamma_ll = float(haar_gamma_ll)
+        self.haar_hh_l2_weight = float(haar_hh_l2_weight)
 
     def forward(
         self,
@@ -520,11 +530,42 @@ class TrackCLossSuite(nn.Module):
                 serial_student_out["z_shared"]  # type: ignore[arg-type]
             )
 
+        haar_loss = kd_loss.new_tensor(0.0)
+        haar_metrics: Dict[str, float] = {}
+        if self.w_haar_hh > 0.0:
+            gates = []
+            for view_out in (out_view_a, out_view_b, serial_student_out):
+                if isinstance(view_out, Mapping) and isinstance(view_out.get("freq_gate"), torch.Tensor):
+                    gates.append(view_out["freq_gate"])
+            if gates:
+                h_losses = []
+                h_ll_vals, h_hh_vals = [], []
+                for g in gates:
+                    hl, hm = HaarDeGritStem.compute_hh_attenuation_loss(
+                        g,
+                        rho_max=self.haar_rho_max,
+                        gamma_ll=self.haar_gamma_ll,
+                        hh_l2_weight=self.haar_hh_l2_weight,
+                    )
+                    h_losses.append(hl)
+                    h_ll_vals.append(hm["haar_ll_gate"])
+                    h_hh_vals.append(hm["haar_hh_gate"])
+                haar_loss = torch.stack(h_losses, dim=0).mean()
+                ll_avg = float(sum(h_ll_vals) / len(h_ll_vals))
+                hh_avg = float(sum(h_hh_vals) / len(h_hh_vals))
+                haar_metrics = {
+                    "loss_haar_hh": float(haar_loss.detach().item()),
+                    "haar_ll_gate": ll_avg,
+                    "haar_hh_gate": hh_avg,
+                    "haar_hh_to_ll_ratio": hh_avg / max(ll_avg, 1e-6),
+                }
+
         total = (
             kd_loss
             + self.w_overlap * (ov_loss + 0.5 * self.overlap_equiv.var_cov_weight * serial_reg)
             + self.w_intra_nce * nce_loss
             + self.w_serial_uot * uot_loss
+            + self.w_haar_hh * haar_loss
         )
         metrics: Dict[str, float] = {
             "loss_total": float(total.detach().item()),
@@ -533,6 +574,7 @@ class TrackCLossSuite(nn.Module):
         }
         metrics.update(kd_metrics)
         metrics.update(ov_metrics)
+        metrics.update(haar_metrics)
         if serial_student_out is not None:
             metrics["loss_var_cov_serial"] = float(serial_reg.detach().item())
         return total, metrics

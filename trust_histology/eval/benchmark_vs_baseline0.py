@@ -91,6 +91,7 @@ from unpaired_virtual_he.models.resnet_generator import ResnetGenerator
 
 _TRACK_A_STEP_RE = re.compile(r"safe_weights_step_(\d+)\.pt$")
 _TRACK_B_STEP_RE = re.compile(r"track_b_step_(\d+)\.pt$")
+_VAL_PANEL_STEP_RE = re.compile(r"step_(\d+)\.png$")
 
 
 # =============================================================================
@@ -107,8 +108,8 @@ class BenchmarkConfig:
     tho_images: Tuple[str, ...] = ()
     he_ref_image: Optional[str] = None
     output_json: Optional[str] = None
-    n_stain_pairs: int = 2
-    n_repr_pairs: int = 3
+    n_stain_pairs: int = 4
+    n_repr_pairs: int = 4
     crop_size: int = 256
     max_he_ref_crops: int = 8
     track_a_k: int = 2
@@ -167,11 +168,27 @@ def _pick_best_track_b_ckpt(track_b_dir: Path) -> Optional[Path]:
     return s1 if s1.is_file() else None
 
 
+def _pick_latest_track_a_val_panel(track_a_dir: Path) -> Optional[Path]:
+    """Select the highest-step lossless 10X validation panel (`val_panels/step_*.png`)."""
+    vp_dir = track_a_dir / "val_panels"
+    if not vp_dir.is_dir():
+        return None
+    panels: List[Tuple[int, Path]] = []
+    for p in vp_dir.glob("step_*.png"):
+        m = _VAL_PANEL_STEP_RE.match(p.name)
+        if m:
+            panels.append((int(m.group(1)), p))
+    if not panels:
+        return None
+    panels.sort(key=lambda item: item[0], reverse=True)
+    return panels[0][1]
+
+
 def discover_default_eval_assets(
     weights_root: Optional[Union[str, Path]] = None,
     eval_image_dir: Optional[Union[str, Path]] = None,
 ) -> Dict[str, Any]:
-    """Discover local checkpoints & evaluation PNGs without hardcoding user paths."""
+    """Discover local checkpoints & TRUE native 10X evaluation assets (never preferring 4X proxies)."""
     w_root = Path(weights_root) if weights_root is not None else _default_weights_archive_root()
 
     b0_dir = w_root / "paper_nckh_unpaired_he" / "10x"
@@ -183,23 +200,78 @@ def discover_default_eval_assets(
             break
 
     lvtn_root = w_root / "lvtn_trust_calibrated_2026"
-    ta_ckpt = _pick_best_track_a_ckpt(lvtn_root / "track_a_stochastic_bridge_10x")
+    ta_dir = lvtn_root / "track_a_stochastic_bridge_10x"
+    ta_ckpt = _pick_best_track_a_ckpt(ta_dir)
     tb_ckpt = _pick_best_track_b_ckpt(lvtn_root / "track_b_sim2real_panoptic_10x")
     tc_cand = lvtn_root / "track_c_foundation_conformal_10x" / "checkpoint_latest.pt"
     tc_ckpt = tc_cand if tc_cand.is_file() else None
 
     tho_paths: List[Path] = []
     he_ref_path: Optional[Path] = None
+    input_resolution_status = "none_discovered"
+    val_panel_path = _pick_latest_track_a_val_panel(ta_dir)
+
     if eval_image_dir is not None:
         img_root = Path(eval_image_dir)
         if img_root.is_dir():
-            tho_paths = sorted(img_root.glob("sr_honest_*_1to1_tho.png"))
+            # Priority 1: True native 10X unstained crops (explicitly excluding 4X-upscaled sr_honest_*)
+            native_cands = [
+                p
+                for p in sorted(img_root.glob("*10x*tho*.png"))
+                + sorted(img_root.glob("*10X*tho*.tif"))
+                + sorted(img_root.glob("*10X*tho*.tiff"))
+                + sorted(img_root.glob("native_10x_*.png"))
+                if not p.name.startswith("sr_honest_")
+            ]
+            # Deduplicate preserving order
+            seen_p: set[Path] = set()
+            native_dedup: List[Path] = []
+            for p in native_cands:
+                rp = p.resolve()
+                if rp not in seen_p:
+                    seen_p.add(rp)
+                    native_dedup.append(p)
+            if native_dedup:
+                tho_paths = native_dedup
+                input_resolution_status = "native_10x_verified"
+            else:
+                # Priority 2: Lossless Col-0 native 10X validation panel in eval_image_dir or weights_root
+                dir_panel = _pick_latest_track_a_val_panel(img_root)
+                live_panel = img_root / "live_track_a_latest.png"
+                if dir_panel is not None:
+                    tho_paths = [dir_panel]
+                    input_resolution_status = "native_10x_verified"
+                elif live_panel.is_file():
+                    tho_paths = [live_panel]
+                    input_resolution_status = "native_10x_verified"
+                elif val_panel_path is not None:
+                    tho_paths = [val_panel_path]
+                    input_resolution_status = "native_10x_verified"
+                else:
+                    # Priority 3 (last resort): legacy 4X-upscaled proxy, explicitly flagged
+                    legacy_4x = sorted(img_root.glob("sr_honest_*_1to1_tho.png"))
+                    if legacy_4x:
+                        tho_paths = legacy_4x
+                        input_resolution_status = "fallback_upscaled_4x_proxy"
             he_cands = sorted(img_root.glob("sr_honest_cmcc_eval_10x_ref_16crops.png"))
             he_ref_path = he_cands[0] if he_cands else None
     else:
         brain_root = Path.home() / ".gemini" / "antigravity" / "brain"
+        # Priority 1/2: Lossless native 10X validation tiles from Track A val_panels/step_*.png
+        if val_panel_path is not None:
+            tho_paths = [val_panel_path]
+            input_resolution_status = "native_10x_verified"
+        elif brain_root.is_dir():
+            live_panels = sorted(brain_root.glob("*/live_track_a_latest.png"))
+            if live_panels:
+                tho_paths = [live_panels[-1]]
+                input_resolution_status = "native_10x_verified"
+            else:
+                legacy_4x = sorted(brain_root.glob("*/sr_honest_*_1to1_tho.png"))
+                if legacy_4x:
+                    tho_paths = legacy_4x
+                    input_resolution_status = "fallback_upscaled_4x_proxy"
         if brain_root.is_dir():
-            tho_paths = sorted(brain_root.glob("*/sr_honest_*_1to1_tho.png"))
             he_cands = sorted(brain_root.glob("*/sr_honest_cmcc_eval_10x_ref_16crops.png"))
             he_ref_path = he_cands[0] if he_cands else None
 
@@ -210,6 +282,7 @@ def discover_default_eval_assets(
         "track_b_ckpt": str(tb_ckpt) if tb_ckpt is not None else None,
         "track_c_ckpt": str(tc_ckpt) if tc_ckpt is not None else None,
         "tho_images": tuple(str(p) for p in tho_paths),
+        "input_resolution_status": input_resolution_status,
         "he_ref_image": str(he_ref_path) if he_ref_path is not None else None,
         "output_json": str(default_out) if lvtn_root.is_dir() else None,
     }
@@ -529,6 +602,61 @@ def _synthesize_realistic_canvas(
     return np.clip(np.rint(img * 255.0), 0, 255).astype(np.uint8)
 
 
+def extract_native_10x_val_panel_crops(
+    panel_u8: np.ndarray,
+    *,
+    tile_size: int = 256,
+) -> List[np.ndarray]:
+    """Extract lossless native 1:1 `10X` unstained tiles from Column 0 of a Track A val panel.
+
+    Track A validation panels stack 4 rows x 6 columns of `256x256` tiles (`1024x1536`), where
+    Column 0 (`[r*256:(r+1)*256, 0:256]`) holds the exact untouched native `10X` unstained crops.
+    """
+    ts = int(tile_size)
+    if panel_u8.ndim != 3 or panel_u8.shape[2] != 3:
+        raise ValueError(f"Expected HxWx3 RGB panel, got shape {panel_u8.shape}")
+    h, w = int(panel_u8.shape[0]), int(panel_u8.shape[1])
+    if h < ts or w < ts:
+        raise ValueError(f"Panel shape {(h, w)} smaller than tile_size={ts}")
+    n_rows = h // ts
+    return [
+        np.ascontiguousarray(panel_u8[r * ts : (r + 1) * ts, 0:ts])
+        for r in range(n_rows)
+    ]
+
+
+def _is_track_a_val_panel(path: Path, img: np.ndarray, tile_size: int = 256) -> bool:
+    h, w = int(img.shape[0]), int(img.shape[1])
+    ts = int(tile_size)
+    layout_ok = (h >= ts) and (h % ts == 0) and (w == 6 * ts)
+    name_ok = (
+        path.parent.name == "val_panels"
+        or path.name.startswith("step_")
+        or "live_track_a" in path.name
+        or "val_panel" in path.name
+    )
+    return bool(layout_ok and name_ok)
+
+
+def _load_unstained_10x_canvases(
+    tho_paths: Sequence[str],
+    *,
+    tile_size: int = 256,
+) -> List[Tuple[str, np.ndarray]]:
+    """Load native 10X unstained images, unpacking Col-0 tiles when a Track A val panel is given."""
+    canvases: List[Tuple[str, np.ndarray]] = []
+    for raw_p in tho_paths:
+        p = Path(raw_p)
+        img = _read_rgb_u8(p)
+        if _is_track_a_val_panel(p, img, tile_size=tile_size):
+            tiles = extract_native_10x_val_panel_crops(img, tile_size=tile_size)
+            for r_idx, tile in enumerate(tiles):
+                canvases.append((f"{p.name}#col0_row{r_idx}", tile))
+        else:
+            canvases.append((p.name, img))
+    return canvases
+
+
 def extract_real_he_reference_crops(
     he_grid_u8: np.ndarray,
     *,
@@ -638,13 +766,23 @@ def build_overlap_benchmark_pairs(
     ]
 
     origins_by_canvas: List[List[Tuple[int, int]]] = []
+    exact_size_canvas: List[bool] = []
     for ci, (src_tag, canvas) in enumerate(tho_canvases):
         ch, cw = int(canvas.shape[0]), int(canvas.shape[1])
-        if ch < cs + 16 or cw < cs + 16:
+        if ch < cs or cw < cs:
             raise ValueError(f"Canvas {src_tag} shape {(ch, cw)} too small for crop_size={cs}")
-        origins_by_canvas.append(
-            _select_diverse_canvas_origins(canvas, crop_size=cs, n_select=max(1, per_canv[ci]))
-        )
+        if ch < cs + 16 or cw < cs + 16:
+            # Exact-size lossless native 10X tile (e.g. 256x256 from Col 0 of val_panels):
+            # View A uses the untouched full native tile at (0, 0) with zero resizing.
+            y_mid = max(0, (ch - cs) // 2)
+            x_mid = max(0, (cw - cs) // 2)
+            origins_by_canvas.append([(y_mid, x_mid)])
+            exact_size_canvas.append(True)
+        else:
+            origins_by_canvas.append(
+                _select_diverse_canvas_origins(canvas, crop_size=cs, n_select=max(1, per_canv[ci]))
+            )
+            exact_size_canvas.append(False)
 
     pairs: List[Dict[str, Any]] = []
     for idx in range(int(n_pairs)):
@@ -652,22 +790,28 @@ def build_overlap_benchmark_pairs(
         local_idx = idx // n_canv
         src_tag, canvas = tho_canvases[ci]
         y0, x0 = origins_by_canvas[ci][local_idx % len(origins_by_canvas[ci])]
+        is_exact = exact_size_canvas[ci]
 
         # Unwarped 1:1 native View A
         crop_a = np.ascontiguousarray(canvas[y0 : y0 + cs, x0 : x0 + cs])
 
         # Exact 3x3 projective transform H_{A -> B} around crop center
         cx_mid, cy_mid = 0.5 * float(cs), 0.5 * float(cs)
-        theta_deg = float(rng.uniform(-2.8, 2.8))
+        theta_deg = float(rng.uniform(-2.4, 2.4) if is_exact else rng.uniform(-2.8, 2.8))
         if abs(theta_deg) < 0.8:
             theta_deg = 1.6 if (idx % 2 == 0) else -1.6
         rad = math.radians(theta_deg)
-        tx = float(rng.uniform(-16.0, 16.0))
+        shift_lim = 12.0 if is_exact else 16.0
+        tx = float(rng.uniform(-shift_lim, shift_lim))
         if abs(tx) < 5.0:
-            tx = 11.0 if (idx % 2 == 0) else -11.0
-        ty = float(rng.uniform(-16.0, 16.0))
+            tx = 9.0 if is_exact else (11.0 if (idx % 2 == 0) else -11.0)
+            if is_exact and idx % 2 != 0:
+                tx = -tx
+        ty = float(rng.uniform(-shift_lim, shift_lim))
         if abs(ty) < 5.0:
-            ty = -9.0 if (idx % 2 == 0) else 9.0
+            ty = -8.0 if is_exact else (-9.0 if (idx % 2 == 0) else 9.0)
+            if is_exact and idx % 2 != 0:
+                ty = -ty
         px_tilt = float(rng.uniform(-2.5e-5, 2.5e-5))
         py_tilt = float(rng.uniform(-2.5e-5, 2.5e-5))
 
@@ -748,19 +892,21 @@ def build_bigr_glass_ratio_pair(
     if fs <= cs + 16:
         raise ValueError(f"frame_size ({fs}) must exceed core_size ({cs}) by > 16 px")
 
-    _, canvas = tho_canvases[0]
-    h, w = int(canvas.shape[0]), int(canvas.shape[1])
-    best_patch = canvas[:cs, :cs]
+    best_patch = tho_canvases[0][1][:cs, :cs]
     best_tissue = -1.0
     step = max(32, cs // 2)
-    for y in range(0, max(1, h - cs + 1), step):
-        for x in range(0, max(1, w - cs + 1), step):
-            cand = canvas[y : y + cs, x : x + cs]
-            lum = 0.299 * cand[..., 0] + 0.587 * cand[..., 1] + 0.114 * cand[..., 2]
-            score = float(np.mean(lum < 155.0))
-            if score > best_tissue:
-                best_tissue = score
-                best_patch = np.ascontiguousarray(cand)
+    for _, canvas in tho_canvases:
+        h, w = int(canvas.shape[0]), int(canvas.shape[1])
+        if h < cs or w < cs:
+            continue
+        for y in range(0, max(1, h - cs + 1), step):
+            for x in range(0, max(1, w - cs + 1), step):
+                cand = canvas[y : y + cs, x : x + cs]
+                lum = 0.299 * cand[..., 0] + 0.587 * cand[..., 1] + 0.114 * cand[..., 2]
+                score = float(np.mean(lum < 155.0))
+                if score > best_tissue:
+                    best_tissue = score
+                    best_patch = np.ascontiguousarray(cand)
 
     pad_t = (fs - cs) // 2
     pad_b = fs - cs - pad_t
@@ -962,6 +1108,236 @@ def compute_rankme(embeddings: np.ndarray, *, eps: float = 1e-12) -> float:
     return float(math.exp(entropy))
 
 
+def compute_unbiased_rbf_mmd2(
+    emb_x: np.ndarray,
+    emb_y: np.ndarray,
+    *,
+    gammas: Sequence[float] = (0.5, 1.0, 2.0, 4.0),
+) -> float:
+    """Small-sample unbiased multi-bandwidth RBF ``MMD^2`` U-statistic (Jayasumana et al., CVPR 2024).
+
+    Operates on L2-normalized open-PFM embeddings (keeping ``Phikon-v2`` strictly sealed per
+    ``LAW-04``), avoiding covariance rank collapse of FID when ``n << D``.
+    """
+    x = np.asarray(emb_x, dtype=np.float64)
+    y = np.asarray(emb_y, dtype=np.float64)
+    if x.ndim != 2 or y.ndim != 2 or x.shape[1] != y.shape[1]:
+        raise ValueError(f"Expected 2D matching-dim matrices, got {x.shape} and {y.shape}")
+    n, m = int(x.shape[0]), int(y.shape[0])
+    if n < 2 or m < 2:
+        raise ValueError(f"Unbiased MMD^2 requires n>=2 and m>=2, got n={n}, m={m}")
+    if not (bool(np.isfinite(x).all()) and bool(np.isfinite(y).all())):
+        raise ValueError("MMD^2 inputs must contain only finite values")
+
+    xn = x / np.maximum(np.linalg.norm(x, axis=-1, keepdims=True), 1e-12)
+    yn = y / np.maximum(np.linalg.norm(y, axis=-1, keepdims=True), 1e-12)
+    d_xx = np.maximum(2.0 - 2.0 * (xn @ xn.T), 0.0)
+    d_yy = np.maximum(2.0 - 2.0 * (yn @ yn.T), 0.0)
+    d_xy = np.maximum(2.0 - 2.0 * (xn @ yn.T), 0.0)
+
+    k_xx = np.zeros_like(d_xx)
+    k_yy = np.zeros_like(d_yy)
+    k_xy = np.zeros_like(d_xy)
+    gs = [float(g) for g in gammas]
+    for g in gs:
+        k_xx += np.exp(-g * d_xx)
+        k_yy += np.exp(-g * d_yy)
+        k_xy += np.exp(-g * d_xy)
+    inv_g = 1.0 / float(max(1, len(gs)))
+    k_xx *= inv_g
+    k_yy *= inv_g
+    k_xy *= inv_g
+
+    np.fill_diagonal(k_xx, 0.0)
+    np.fill_diagonal(k_yy, 0.0)
+    term_xx = float(np.sum(k_xx)) / float(n * (n - 1))
+    term_yy = float(np.sum(k_yy)) / float(m * (m - 1))
+    term_xy = float(np.sum(k_xy)) / float(n * m)
+    return float(term_xx + term_yy - 2.0 * term_xy)
+
+
+def compute_multiscale_he_patch_swd(
+    pred_ch: np.ndarray,
+    pred_ce: np.ndarray,
+    pred_input_mt: np.ndarray,
+    ref_ch: np.ndarray,
+    ref_ce: np.ndarray,
+    ref_mt: np.ndarray,
+    *,
+    scales: Sequence[int] = (1, 2, 4),
+    patch_size: int = 7,
+    stride: int = 2,
+    n_projections: int = 64,
+    n_quantiles: int = 64,
+    max_patches: int = 1024,
+    seed: int = 2026,
+) -> Dict[str, Any]:
+    """Non-circular Multiscale 2D Joint ``(C_H, C_E)`` Patch-Sliced Wasserstein Distance.
+
+    Implements Wave-4 §4.3 (`MS-SWD`, He et al. ECCV 2024; `CSW`, Nguyen & Ho ICLR 2023):
+      - Strictly filters predicted patches by the **input unstained tissue mask** ``pred_input_mt``
+        (never by predicted output OD, preventing worm-ridge generators from hiding white gaps).
+      - Computes both raw joint ``(C_H, C_E)`` multiscale Patch-SWD (``wb_patch_swd_2d``, sensitive
+        to chromatic balance + spatial structure) and per-patch zero-mean texture Patch-SWD
+        (``wb_patch_swd_2d_texture``, isolating pure 2D spatial morphology & worm-ridge artifacts).
+    """
+    p_sz = max(3, int(patch_size))
+    st = max(1, int(stride))
+    qs = np.linspace(0.02, 0.98, max(4, int(n_quantiles)))
+    rng = np.random.default_rng(int(seed))
+
+    def _extract_scale_patches(
+        ch_arr: np.ndarray, ce_arr: np.ndarray, m_arr: np.ndarray, scale: int, center: bool
+    ) -> Optional[np.ndarray]:
+        x_t = torch.from_numpy(np.stack([ch_arr, ce_arr], axis=1).astype(np.float32))
+        m_t = torch.from_numpy(m_arr[:, None, :, :].astype(np.float32))
+        if scale > 1:
+            if x_t.shape[-2] // scale < p_sz or x_t.shape[-1] // scale < p_sz:
+                return None
+            x_t = F.avg_pool2d(x_t, kernel_size=scale, stride=scale)
+            m_t = F.avg_pool2d(m_t, kernel_size=scale, stride=scale)
+        elif x_t.shape[-2] < p_sz or x_t.shape[-1] < p_sz:
+            return None
+
+        unfolded = F.unfold(x_t, kernel_size=p_sz, stride=st).permute(0, 2, 1)  # (N, L, 2*p*p)
+        unfolded = unfolded.reshape(-1, 2, p_sz * p_sz)
+        if center:
+            unfolded = unfolded - unfolded.mean(dim=-1, keepdim=True)
+        pts_all = unfolded.reshape(-1, 2 * p_sz * p_sz).numpy()
+        m_cov = F.unfold(m_t, kernel_size=p_sz, stride=st).mean(dim=1).reshape(-1).numpy()
+
+        sel = m_cov > 0.65
+        if int(sel.sum()) < 8:
+            sel = m_cov > 0.25
+        pts = pts_all[sel] if int(sel.sum()) >= 8 else pts_all
+        if pts.shape[0] > int(max_patches):
+            idxs = np.linspace(0, pts.shape[0] - 1, int(max_patches)).round().astype(int)
+            pts = pts[idxs]
+        return pts.astype(np.float64)
+
+    raw_by_scale: Dict[str, float] = {}
+    tex_by_scale: Dict[str, float] = {}
+    dim = 2 * p_sz * p_sz
+    for s in scales:
+        s_int = int(s)
+        dirs = rng.normal(0.0, 1.0, size=(dim, max(8, int(n_projections))))
+        dirs /= np.maximum(np.linalg.norm(dirs, axis=0, keepdims=True), 1e-12)
+
+        pp_raw = _extract_scale_patches(pred_ch, pred_ce, pred_input_mt, s_int, center=False)
+        pr_raw = _extract_scale_patches(ref_ch, ref_ce, ref_mt, s_int, center=False)
+        if pp_raw is None or pr_raw is None:
+            continue
+        qp_r = np.quantile(pp_raw @ dirs, qs, axis=0)
+        qr_r = np.quantile(pr_raw @ dirs, qs, axis=0)
+        raw_by_scale[f"s{s_int}"] = float(np.mean(np.abs(qp_r - qr_r)))
+
+        pp_tex = _extract_scale_patches(pred_ch, pred_ce, pred_input_mt, s_int, center=True)
+        pr_tex = _extract_scale_patches(ref_ch, ref_ce, ref_mt, s_int, center=True)
+        if pp_tex is not None and pr_tex is not None:
+            qp_t = np.quantile(pp_tex @ dirs, qs, axis=0)
+            qr_t = np.quantile(pr_tex @ dirs, qs, axis=0)
+            tex_by_scale[f"s{s_int}"] = float(np.mean(np.abs(qp_t - qr_t)))
+
+    if not raw_by_scale:
+        raise ValueError("Input crops too small to extract any multiscale Patch-SWD patches")
+    return {
+        "wb_patch_swd_2d": float(np.mean(list(raw_by_scale.values()))),
+        "wb_patch_swd_2d_texture": float(np.mean(list(tex_by_scale.values()))) if tex_by_scale else 0.0,
+        "wb_patch_swd_scales": {k: round(v, 5) for k, v in raw_by_scale.items()},
+        "wb_patch_swd_texture_scales": {k: round(v, 5) for k, v in tex_by_scale.items()},
+    }
+
+
+def compute_worm_ridge_and_chromatic_metrics(
+    ch_batch: np.ndarray,
+    ce_batch: np.ndarray,
+    input_mt_batch: np.ndarray,
+    *,
+    sigmas: Sequence[float] = (1.5, 2.5, 3.5),
+    beta: float = 0.50,
+    c_thresh: float = 0.12,
+    close_kernel_px: int = 21,
+) -> Dict[str, float]:
+    """Non-circular Frangi Hessian Worm-Ridge Index, DoG Bandpass Ratio & Eosin Stroma Balance.
+
+    Implements Wave-4 §4.4 strictly on native 1:1 white-balanced Beer-Lambert ``(C_H, C_E)``
+    inside the closed input tissue envelope ``MorphClose_{21x21}(M_tis > 0.5)`` so artificial
+    DoG worm-ridges, white worm-trenches, and monochromatic purple washes are caught quantitatively.
+    """
+    n_imgs = int(ch_batch.shape[0])
+    k_sz = max(3, int(close_kernel_px) | 1)
+    close_elem = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_sz, k_sz))
+    two_beta2 = 2.0 * float(beta) * float(beta)
+    two_c2 = 2.0 * float(c_thresh) * float(c_thresh)
+
+    wri_vals: List[float] = []
+    ber_vals: List[float] = []
+    eos_vals: List[float] = []
+    gap_vals: List[float] = []
+
+    for i in range(n_imgs):
+        ch = np.asarray(ch_batch[i], dtype=np.float32)
+        ce = np.asarray(ce_batch[i], dtype=np.float32)
+        mt_u8 = (np.asarray(input_mt_batch[i]) > 0.5).astype(np.uint8)
+        env = cv2.morphologyEx(mt_u8, cv2.MORPH_CLOSE, close_elem) > 0
+        if int(env.sum()) < 32:
+            env = np.ones_like(mt_u8, dtype=bool)
+
+        # 1. Multiscale 2D Frangi Hessian Worm-Ridge Index (dark purple C_H ridges -> l2 < 0)
+        # Uses exact central-difference np.gradient (avoiding Sobel 8x scale inflation that saturates S_sigma).
+        max_v = np.zeros_like(ch, dtype=np.float32)
+        for sig in sigmas:
+            sf = float(sig)
+            sm = cv2.GaussianBlur(ch, (0, 0), sigmaX=sf, borderType=cv2.BORDER_REFLECT_101)
+            gy, gx = np.gradient(sm)
+            hyy, hyx = np.gradient(gy)
+            hxy, hxx = np.gradient(gx)
+            s2 = sf * sf
+            hxx = (hxx * s2).astype(np.float32)
+            hyy = (hyy * s2).astype(np.float32)
+            hxy = (0.5 * (hxy + hyx) * s2).astype(np.float32)
+
+            tr = hxx + hyy
+            disc = np.sqrt(np.maximum((hxx - hyy) ** 2 + 4.0 * hxy * hxy, 0.0))
+            la = 0.5 * (tr + disc)
+            lb = 0.5 * (tr - disc)
+            swap = np.abs(la) > np.abs(lb)
+            l1 = np.where(swap, lb, la)
+            l2 = np.where(swap, la, lb)
+
+            rb = np.abs(l1) / (np.abs(l2) + 1e-6)
+            s_sq = l1 * l1 + l2 * l2
+            v_sig = (
+                (l2 < 0.0).astype(np.float32)
+                * np.exp(-(rb * rb) / two_beta2)
+                * (1.0 - np.exp(-s_sq / two_c2))
+            )
+            max_v = np.maximum(max_v, v_sig)
+        wri_vals.append(float(np.mean(max_v[env])))
+
+        # 2. DoG Bandpass Energy Ratio on total stain OD D = C_H + C_E
+        od_tot = ch + ce
+        g_lo = cv2.GaussianBlur(od_tot, (0, 0), sigmaX=1.4, borderType=cv2.BORDER_REFLECT_101)
+        g_hi = cv2.GaussianBlur(od_tot, (0, 0), sigmaX=3.4, borderType=cv2.BORDER_REFLECT_101)
+        dog_bp = g_lo - g_hi
+        ber = float(np.var(dog_bp[env])) / (float(np.var(od_tot[env])) + 1e-6)
+        ber_vals.append(ber)
+
+        # 3. Eosinophilic Rose-Stroma Fraction & Intratissue White-Trench Gap Fraction
+        ch_e = ch[env]
+        ce_e = ce[env]
+        od_e = od_tot[env]
+        eos_vals.append(float(np.mean((ce_e > 0.18) & (ce_e > 1.25 * ch_e))))
+        gap_vals.append(float(np.mean(od_e < 0.06)))
+
+    return {
+        "frangi_worm_ridge_index": float(np.mean(wri_vals)),
+        "dog_bandpass_ratio": float(np.mean(ber_vals)),
+        "eosin_stroma_fraction": float(np.mean(eos_vals)),
+        "intratissue_white_gap_fraction": float(np.mean(gap_vals)),
+    }
+
+
 def _unmix_batch_rgb01(rgb01: torch.Tensor) -> Tuple[np.ndarray, np.ndarray]:
     """External non-circular Beer-Lambert (C_H, C_E) unmixing on [0, 1] RGB tensors."""
     with torch.inference_mode():
@@ -1005,6 +1381,7 @@ def _run_stainer_batch(
             "rgb01": rgb01,
             "rgb_u8": _tensor01_to_u8_list(rgb01),
             "unc_map": unc,
+            "uncertainty_target": "none_deterministic",
             "panoptic_np_prob": None,
             "encoder_feat_s4": feats[-1].detach().float().cpu(),
         }
@@ -1019,6 +1396,7 @@ def _run_stainer_batch(
                 "rgb01": rgb01,
                 "rgb_u8": _tensor01_to_u8_list(rgb01),
                 "unc_map": unc,
+                "uncertainty_target": "od_epistemic_std",
                 "panoptic_np_prob": None,
             }
         res = model.sample_posterior_detailed(  # type: ignore[operator]
@@ -1037,6 +1415,7 @@ def _run_stainer_batch(
             "rgb01": rgb01,
             "rgb_u8": _tensor01_to_u8_list(rgb01),
             "unc_map": unc_t.cpu().numpy().astype(np.float32),
+            "uncertainty_target": "od_epistemic_std",
             "mc_var_mean": mc_var_mean,
             "base_var_mean": base_var_mean,
             "panoptic_np_prob": None,
@@ -1052,6 +1431,8 @@ def _run_stainer_batch(
             "rgb01": rgb01,
             "rgb_u8": _tensor01_to_u8_list(rgb01),
             "unc_map": unc,
+            "uncertainty_target": "stain_aleatoric_std",
+            "vacuity_map": vac,
             "vacuity_mean": float(np.mean(vac)),
             "vacuity_std": float(np.std(vac)),
             "panoptic_np_prob": np_prob,
@@ -1078,11 +1459,15 @@ def evaluate_axis1_optical_stain_fidelity(
         he_wb_t, he_mt, _ = white_balance_he_and_chromatic_mask(he_t01)
     he_wb_u8 = _tensor01_to_u8_list(he_wb_t)
     ref_ch, ref_ce = _unmix_batch_rgb01(he_t01)
+    ref_wb_ch, ref_wb_ce = _unmix_batch_rgb01(he_wb_t)
     ref_sel = he_mt[:, 0].numpy() > 0.5
     if int(ref_sel.sum()) < 32:
         ref_sel = (ref_ch + ref_ce) > 0.05
     ref_ch_vals = ref_ch[ref_sel]
     ref_ce_vals = ref_ce[ref_sel]
+    ref_morph = compute_worm_ridge_and_chromatic_metrics(
+        ref_wb_ch, ref_wb_ce, ref_sel
+    )
 
     ref_lapvars_raw: List[float] = []
     ref_lapvars_wb: List[float] = []
@@ -1135,10 +1520,24 @@ def evaluate_axis1_optical_stain_fidelity(
             glass_od_leak = 0.0
             glass_chroma_err = 0.0
 
-        # Native 1:1 sharpness strictly on unwarped View A outputs (zero downsampling!)
+        # Native 1:1 sharpness & white-balanced visual realism strictly on unwarped View A outputs
         with torch.inference_mode():
             pred_wb_a_t, _, _ = white_balance_he_and_chromatic_mask(rgb01[:n_a])
         pred_wb_a_u8 = _tensor01_to_u8_list(pred_wb_a_t)
+        pred_wb_ch_a, pred_wb_ce_a = _unmix_batch_rgb01(pred_wb_a_t)
+        swd_res = compute_multiscale_he_patch_swd(
+            pred_wb_ch_a,
+            pred_wb_ce_a,
+            mt_all[:n_a],
+            ref_wb_ch,
+            ref_wb_ce,
+            ref_sel,
+        )
+        morph_res = compute_worm_ridge_and_chromatic_metrics(
+            pred_wb_ch_a,
+            pred_wb_ce_a,
+            mt_all[:n_a],
+        )
         pred_laps_raw = [
             compute_native_laplacian_variance(rgb_u8_list[i], tissue_mask=mt_all[i])
             for i in range(n_a)
@@ -1169,10 +1568,27 @@ def evaluate_axis1_optical_stain_fidelity(
             )
         )
 
+        ref_wri = max(float(ref_morph["frangi_worm_ridge_index"]), 1e-6)
+        ref_ber = max(float(ref_morph["dog_bandpass_ratio"]), 1e-6)
         per_model[model_key] = {
             "w1_ch_32q": round(w1_ch, 5),
             "w1_ce_32q": round(w1_ce, 5),
             "w1_he_mean": round(w1_mean, 5),
+            "wb_patch_swd_2d": round(float(swd_res["wb_patch_swd_2d"]), 5),
+            "wb_patch_swd_2d_texture": round(float(swd_res["wb_patch_swd_2d_texture"]), 5),
+            "wb_patch_swd_scales": swd_res["wb_patch_swd_scales"],
+            "frangi_worm_ridge_index": round(float(morph_res["frangi_worm_ridge_index"]), 5),
+            "worm_ridge_ratio_vs_real_he": round(
+                float(morph_res["frangi_worm_ridge_index"]) / ref_wri, 4
+            ),
+            "dog_bandpass_ratio": round(float(morph_res["dog_bandpass_ratio"]), 5),
+            "dog_bandpass_ratio_vs_real_he": round(
+                float(morph_res["dog_bandpass_ratio"]) / ref_ber, 4
+            ),
+            "eosin_stroma_fraction": round(float(morph_res["eosin_stroma_fraction"]), 5),
+            "intratissue_white_gap_fraction": round(
+                float(morph_res["intratissue_white_gap_fraction"]), 5
+            ),
             "tissue_ch_mean": round(float(np.mean(ch_all[tis_sel])), 5),
             "tissue_ce_mean": round(float(np.mean(ce_all[tis_sel])), 5),
             "clean_glass_od_leak": round(glass_od_leak, 6),
@@ -1193,6 +1609,12 @@ def evaluate_axis1_optical_stain_fidelity(
             "n_eval_open_glass_px": n_glass_px,
             "ref_ch_mean": round(float(np.mean(ref_ch_vals)), 5),
             "ref_ce_mean": round(float(np.mean(ref_ce_vals)), 5),
+            "ref_frangi_worm_ridge_index": round(float(ref_morph["frangi_worm_ridge_index"]), 5),
+            "ref_dog_bandpass_ratio": round(float(ref_morph["dog_bandpass_ratio"]), 5),
+            "ref_eosin_stroma_fraction": round(float(ref_morph["eosin_stroma_fraction"]), 5),
+            "ref_intratissue_white_gap_fraction": round(
+                float(ref_morph["intratissue_white_gap_fraction"]), 5
+            ),
             "ref_native_1to1_lapvar_raw": round(ref_lap_raw_mean, 2),
             "ref_native_1to1_lapvar_wb": round(ref_lap_wb_mean, 2),
             "unstained_native_1to1_lapvar": round(in_lap_mean, 2),
@@ -1222,9 +1644,14 @@ def evaluate_axis2_overlap_selective_risk(
     """Evaluate Axis 2 via strict cv2.warpPerspective 3x3 overlap equivariance & AURC."""
     n_pairs = len(overlap_pairs)
     in_a_t = _u8_batch_to_tensor01([p["crop_a_u8"] for p in overlap_pairs], device=torch.device("cpu"))
+    in_b_t = _u8_batch_to_tensor01([p["crop_b_u8"] for p in overlap_pairs], device=torch.device("cpu"))
     with torch.inference_mode():
-        _, mt_a_t = compute_adaptive_tissue_glass_masks(in_a_t)
+        mg_a_t, mt_a_t = compute_adaptive_tissue_glass_masks(in_a_t)
+        mg_b_t, mt_b_t = compute_adaptive_tissue_glass_masks(in_b_t)
+    mg_a_all = mg_a_t[:, 0].numpy() > 0.5
     mt_a_all = mt_a_t[:, 0].numpy() > 0.5
+    mg_b_all = mg_b_t[:, 0].numpy() > 0.5
+    mt_b_all = mt_b_t[:, 0].numpy() > 0.5
 
     bs = max(4, int(block_size))
     erode_k = np.ones((5, 5), dtype=np.uint8)
@@ -1319,6 +1746,7 @@ def evaluate_axis2_overlap_selective_risk(
         entry: Dict[str, Any] = {
             "n_pairs": n_pairs,
             "n_eval_blocks": len(block_errors),
+            "uncertainty_target": str(pred_a.get("uncertainty_target", "unknown")),
             "overlap_od_mae": round(float(np.mean(od_maes)), 5),
             "overlap_ch_mae": round(float(np.mean(ch_maes)), 5),
             "overlap_ce_mae": round(float(np.mean(ce_maes)), 5),
@@ -1348,6 +1776,39 @@ def evaluate_axis2_overlap_selective_risk(
             entry["ct_vacuity_std"] = round(
                 0.5 * (float(pred_a["vacuity_std"]) + float(pred_b["vacuity_std"])), 5
             )
+        if "vacuity_map" in pred_a and "vacuity_map" in pred_b:
+            vac_ab = np.concatenate(
+                [
+                    np.asarray(pred_a["vacuity_map"], dtype=np.float32),
+                    np.asarray(pred_b["vacuity_map"], dtype=np.float32),
+                ],
+                axis=0,
+            )
+            mg_ab = np.concatenate([mg_a_all, mg_b_all], axis=0)
+            mt_ab = np.concatenate([mt_a_all, mt_b_all], axis=0)
+            ch_b_all, _ = _unmix_batch_rgb01(pred_b["rgb01"])
+            ch_ab = np.concatenate([ch_a_all, ch_b_all], axis=0)
+            np_a = pred_a.get("panoptic_np_prob")
+            np_b = pred_b.get("panoptic_np_prob")
+            if np_a is not None and np_b is not None:
+                np_ab = np.concatenate(
+                    [np.asarray(np_a, dtype=np.float32), np.asarray(np_b, dtype=np.float32)],
+                    axis=0,
+                )
+                fg_nuc = mt_ab & ((np_ab > 0.35) | (ch_ab > 0.30))
+            else:
+                fg_nuc = mt_ab & (ch_ab > 0.30)
+            if int(fg_nuc.sum()) < 16:
+                fg_nuc = mt_ab
+            bg_mask = mg_ab if int(mg_ab.sum()) >= 16 else (~mt_ab)
+            vac_bg = float(np.mean(vac_ab[bg_mask])) if bool(np.any(bg_mask)) else float(np.mean(vac_ab))
+            vac_fg = float(np.mean(vac_ab[fg_nuc])) if bool(np.any(fg_nuc)) else float(np.mean(vac_ab))
+            vac_tis = float(np.mean(vac_ab[mt_ab])) if bool(np.any(mt_ab)) else float(np.mean(vac_ab))
+            entry["vacuity_glass_mean"] = round(vac_bg, 5)
+            entry["vacuity_nuclear_fg_mean"] = round(vac_fg, 5)
+            entry["vacuity_tissue_mean"] = round(vac_tis, 5)
+            entry["vacuity_bg_vs_fg_gap"] = round(vac_bg - vac_fg, 5)
+            entry["vacuity_glass_vs_tissue_gap"] = round(vac_bg - vac_tis, 5)
         per_model[model_key] = entry
 
     return {"block_size_px": bs, "models": per_model}
@@ -1855,6 +2316,10 @@ def _build_head_to_head_summary(
         "axis1_optical_stain": {
             "clean_glass_od_leak_winner": min(a1.keys(), key=lambda k: a1[k]["clean_glass_od_leak"]),
             "w1_he_mean_winner": min(a1.keys(), key=lambda k: a1[k]["w1_he_mean"]),
+            "wb_patch_swd_2d_winner": min(a1.keys(), key=lambda k: a1[k]["wb_patch_swd_2d"]),
+            "frangi_worm_ridge_winner": min(
+                a1.keys(), key=lambda k: a1[k]["frangi_worm_ridge_index"]
+            ),
             "bigr_invariance_winner": max(a1.keys(), key=lambda k: a1[k]["bigr_hue_invariance"]),
             "track_a_vs_baseline0_w1_delta": round(ta_w1 - b0_w1, 5),
             "track_b_vs_baseline0_w1_delta": round(tb_w1 - b0_w1, 5),
@@ -1863,6 +2328,8 @@ def _build_head_to_head_summary(
             "baseline0_risk_curve_is_flat": bool(a2["baseline0"]["uncertainty_is_constant"]),
             "track_a_selective_risk_drop_60pct": a2["track_a"]["relative_risk_reduction_at_60_pct"],
             "track_b_selective_risk_drop_60pct": a2["track_b"]["relative_risk_reduction_at_60_pct"],
+            "track_b_uncertainty_target": a2["track_b"].get("uncertainty_target"),
+            "track_b_vacuity_bg_vs_fg_gap": a2["track_b"].get("vacuity_bg_vs_fg_gap"),
             "track_a_beats_baseline0_aurc": bool(ta_aurc < b0_aurc),
             "track_b_beats_baseline0_aurc": bool(tb_aurc < b0_aurc),
             "var_error_spearman_winner": max(a2.keys(), key=lambda k: a2[k]["var_error_spearman"]),
@@ -1912,6 +2379,15 @@ def run_head_to_head_benchmark(config: Optional[BenchmarkConfig] = None) -> Dict
     tho_paths = tuple(cfg.tho_images) if cfg.tho_images else tuple(discovered.get("tho_images", ()))
     he_ref_path = cfg.he_ref_image or discovered.get("he_ref_image")
     use_synthetic = bool(cfg.synthetic) or (not tho_paths) or (he_ref_path is None)
+    input_res_status = (
+        "synthetic_deterministic"
+        if use_synthetic
+        else (
+            "native_10x_verified"
+            if cfg.tho_images
+            else str(discovered.get("input_resolution_status", "native_10x_verified"))
+        )
+    )
 
     # 1. Load or synthesize native 1:1 images
     rng = np.random.default_rng(int(cfg.seed))
@@ -1926,7 +2402,7 @@ def run_head_to_head_benchmark(config: Optional[BenchmarkConfig] = None) -> Dict
         ]
         data_source = "synthetic_deterministic"
     else:
-        tho_canvases = [(Path(p).name, _read_rgb_u8(p)) for p in tho_paths]
+        tho_canvases = _load_unstained_10x_canvases(tho_paths, tile_size=int(cfg.crop_size))
         he_grid = _read_rgb_u8(he_ref_path)  # type: ignore[arg-type]
         all_he_crops = extract_real_he_reference_crops(
             he_grid, crop_size=cfg.crop_size, grid_rc=(4, 4)
@@ -1937,7 +2413,11 @@ def run_head_to_head_benchmark(config: Optional[BenchmarkConfig] = None) -> Dict
             he_ref_crops = [all_he_crops[i] for i in idxs]
         else:
             he_ref_crops = all_he_crops
-        data_source = "real_10x_native_1to1_crops"
+        data_source = (
+            "real_10x_native_1to1_crops"
+            if input_res_status == "native_10x_verified"
+            else "fallback_upscaled_4x_proxy"
+        )
 
     n_repr = max(1, int(cfg.n_repr_pairs))
     n_stain = max(1, min(int(cfg.n_stain_pairs), n_repr))
@@ -2148,6 +2628,7 @@ def run_head_to_head_benchmark(config: Optional[BenchmarkConfig] = None) -> Dict
             "n_unstained_crops_stain_axes": 2 * n_stain,
             "n_unstained_crops_repr_axis": 2 * n_repr,
             "n_real_he_ref_crops": len(he_ref_crops),
+            "input_resolution_status": input_res_status,
             "unstained_sources": [tag for tag, _ in tho_canvases],
             "he_ref_source": Path(he_ref_path).name
             if (he_ref_path and not use_synthetic)
@@ -2223,6 +2704,18 @@ def format_head_to_head_table(results: Mapping[str, Any]) -> str:
         f"{a1['baseline0']['w1_ch_32q']:.4f} / {a1['baseline0']['w1_ce_32q']:.4f} / {a1['baseline0']['w1_he_mean']:.4f} | "
         f"{a1['track_a']['w1_ch_32q']:.4f} / {a1['track_a']['w1_ce_32q']:.4f} / {a1['track_a']['w1_he_mean']:.4f} | "
         f"{a1['track_b']['w1_ch_32q']:.4f} / {a1['track_b']['w1_ce_32q']:.4f} / {a1['track_b']['w1_he_mean']:.4f} |",
+        f"| A1: WB 2D (C_H, C_E) Patch-SWD (Tex) ↓ | "
+        f"{a1['baseline0']['wb_patch_swd_2d']:.4f} ({a1['baseline0']['wb_patch_swd_2d_texture']:.4f}) | "
+        f"{a1['track_a']['wb_patch_swd_2d']:.4f} ({a1['track_a']['wb_patch_swd_2d_texture']:.4f}) | "
+        f"{a1['track_b']['wb_patch_swd_2d']:.4f} ({a1['track_b']['wb_patch_swd_2d_texture']:.4f}) |",
+        f"| A1: Frangi Worm-Ridge Index (vs Real) ↓ | "
+        f"{a1['baseline0']['frangi_worm_ridge_index']:.4f} ({a1['baseline0']['worm_ridge_ratio_vs_real_he']:.2f}x) | "
+        f"{a1['track_a']['frangi_worm_ridge_index']:.4f} ({a1['track_a']['worm_ridge_ratio_vs_real_he']:.2f}x) | "
+        f"{a1['track_b']['frangi_worm_ridge_index']:.4f} ({a1['track_b']['worm_ridge_ratio_vs_real_he']:.2f}x) |",
+        f"| A1: DoG Bandpass / Eosin Stroma / WhiteGap | "
+        f"{a1['baseline0']['dog_bandpass_ratio']:.4f} / {a1['baseline0']['eosin_stroma_fraction']:.3f} / {a1['baseline0']['intratissue_white_gap_fraction']:.3f} | "
+        f"{a1['track_a']['dog_bandpass_ratio']:.4f} / {a1['track_a']['eosin_stroma_fraction']:.3f} / {a1['track_a']['intratissue_white_gap_fraction']:.3f} | "
+        f"{a1['track_b']['dog_bandpass_ratio']:.4f} / {a1['track_b']['eosin_stroma_fraction']:.3f} / {a1['track_b']['intratissue_white_gap_fraction']:.3f} |",
         f"| A1: Clean-Glass OD Leak ↓ | {a1['baseline0']['clean_glass_od_leak']:.5f} | "
         f"{a1['track_a']['clean_glass_od_leak']:.5f} | {a1['track_b']['clean_glass_od_leak']:.5f} |",
         f"| A1: BIGR Hue Invariance ↑ | {a1['baseline0']['bigr_hue_invariance']:.4f} | "
@@ -2233,6 +2726,9 @@ def format_head_to_head_table(results: Mapping[str, Any]) -> str:
         f"{a2['track_a']['overlap_od_mae']:.4f} | {a2['track_b']['overlap_od_mae']:.4f} |",
         f"| A2: Var-Error Spearman ↑ | {a2['baseline0']['var_error_spearman']:.4f} | "
         f"{a2['track_a']['var_error_spearman']:.4f} | {a2['track_b']['var_error_spearman']:.4f} |",
+        f"| A2: Vacuity BG-vs-FG Gap ↑ | n/a | n/a | "
+        f"{a2['track_b'].get('vacuity_bg_vs_fg_gap', 0.0):+.4f} "
+        f"(glass={a2['track_b'].get('vacuity_glass_mean', 0.0):.3f}, fg={a2['track_b'].get('vacuity_nuclear_fg_mean', 0.0):.3f}) |",
         f"| A2: AURC ↓ (Risk 100/80/60%) | "
         f"{a2['baseline0']['aurc']:.4f} ({a2['baseline0']['risk_at_cov_100']:.3f}/{a2['baseline0']['risk_at_cov_80']:.3f}/{a2['baseline0']['risk_at_cov_60']:.3f}) | "
         f"{a2['track_a']['aurc']:.4f} ({a2['track_a']['risk_at_cov_100']:.3f}/{a2['track_a']['risk_at_cov_80']:.3f}/{a2['track_a']['risk_at_cov_60']:.3f}) | "
@@ -2288,8 +2784,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--tho-images", nargs="*", default=None, help="Real unstained brightfield PNGs")
     ap.add_argument("--he-ref-image", default=None, help="Real 10X H&E 4x4 reference grid PNG")
     ap.add_argument("--out", default=None, help="Output JSON path (defaults to weights_archive midrun JSON)")
-    ap.add_argument("--n-stain-pairs", type=int, default=2, help="Overlap pairs for pixel stainers (default: 2)")
-    ap.add_argument("--n-repr-pairs", type=int, default=3, help="Overlap pairs for Axis 4 (default: 3)")
+    ap.add_argument("--n-stain-pairs", type=int, default=4, help="Overlap pairs for pixel stainers (default: 4)")
+    ap.add_argument("--n-repr-pairs", type=int, default=4, help="Overlap pairs for Axis 4 (default: 4)")
     ap.add_argument("--crop-size", type=int, default=256, help="Native 1:1 crop size (default: 256)")
     ap.add_argument("--track-a-k", type=int, default=2, help="Track A posterior MC samples K (default: 2)")
     ap.add_argument("--track-a-nfe", type=int, default=1, help="Track A Shortcut NFE steps (default: 1)")

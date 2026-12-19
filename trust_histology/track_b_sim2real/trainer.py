@@ -30,7 +30,7 @@ import random
 import re
 import threading
 import time
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
 import cv2
@@ -46,25 +46,33 @@ from .losses import (
     HeteroscedasticBeerLambertODLoss,
     HoVerNeXtInstanceLoss,
     MATCHTopoConsistencyLoss,
+    MultiScale2DChromaticPatchSWDLoss,
     MultiViewOverlapEquivarianceLoss,
+    PanopticTwoToneChromaticCouplingLoss,
+    RealDomainNuclearSelfTrainingLoss,
     TissueStratifiedPatchSWDLoss,
     compute_2d_fft_log_psd_loss,
     compute_four_way_panoptic_audit,
+    compute_stage1_contrast_loss,
     stage1_critic_hinge_loss,
     stage1_gen_hinge_loss,
 )
 from .models import BioSim2RealPanopticNet, CompactHEPanopticTeacher, warp_feature_homography_3x3
 from .optics_sim2real import (
     CTUMP_OPTICS_PROFILES,
+    CTUMP_WHITE_BALANCED_I0,
     MKTV8ForwardPhysics,
     PRDegradNetV2,
     SpectralHaarPatchCritic,
     SyntheticNegativeControlSynthesizer,
+    align_sim2real_contrast_hp_torch,
     beer_lambert_render_torch,
     beer_lambert_unmix_torch,
+    compute_local_clean_glass_mask,
     compute_native_laplacian_var,
     estimate_adaptive_tissue_mask,
     run_steganography_audit,
+    white_balance_he_torch,
 )
 
 
@@ -645,10 +653,11 @@ def generate_procedural_gi_sample(
                 c_e[ring] = np.maximum(c_e[ring], 0.92)
             next_oid += 1
 
-    # Render physical H&E RGB via CTUMP Beer-Lambert basis.
+    # Render physical H&E RGB via CTUMP Beer-Lambert basis at standardized white-balanced illumination.
     ch_t = torch.from_numpy(c_h).unsqueeze(0).unsqueeze(0)
     ce_t = torch.from_numpy(c_e).unsqueeze(0).unsqueeze(0)
-    he_rgb, _ = beer_lambert_render_torch(ch_t, ce_t, magnification=magnification)
+    i0_wb = torch.tensor(CTUMP_WHITE_BALANCED_I0, dtype=torch.float32).view(1, 3, 1, 1)
+    he_rgb, _ = beer_lambert_render_torch(ch_t, ce_t, magnification=magnification, i0=i0_wb)
     he_np = he_rgb.squeeze(0).numpy()  # (3, H, W)
 
     np_mask = (inst_map > 0).astype(np.float32)[None, ...]
@@ -965,6 +974,347 @@ class RealCTUMPDiskSampler:
         return t_t.to(device=device, dtype=torch.float32), h_t.to(device=device, dtype=torch.float32)
 
 
+def _validate_homography_3x3_np(raw: object) -> Optional[np.ndarray]:
+    """Validate and normalize a strict homogeneous 3x3 matrix (rejects 2x3 or singular matrices)."""
+    if raw is None:
+        return None
+    try:
+        arr = np.asarray(raw, dtype=np.float64)
+    except (TypeError, ValueError):
+        return None
+    if arr.shape != (3, 3) or not bool(np.isfinite(arr).all()):
+        return None
+    if abs(float(arr[2, 2])) <= 1e-12:
+        return None
+    normed = arr / float(arr[2, 2])
+    if abs(float(np.linalg.det(normed))) <= 1e-12:
+        return None
+    return normed
+
+
+def _resolve_contained_image_path(root: Path, rel_or_abs: str) -> Optional[Path]:
+    """Resolve an image path strictly within `root` (AGENTS.md §4 path containment)."""
+    if not rel_or_abs:
+        return None
+    cand = Path(rel_or_abs)
+    if not cand.is_absolute():
+        cand = root / cand
+    try:
+        resolved = cand.resolve(strict=True)
+        root_res = root.resolve(strict=True)
+    except OSError:
+        return None
+    if not resolved.is_relative_to(root_res):
+        return None
+    if not resolved.is_file() or resolved.suffix.lower() not in PUBLIC_GI_IMAGE_EXTS:
+        return None
+    return resolved
+
+
+class RealOverlapPairSampler:
+    """Loads real intra-slide 3x3 overlap edges from `overlap_manifest_path` with graceful fallback.
+
+    Supports both:
+    - Direct `OverlapGraph` JSON manifests (`edges: [{src_frame_a, src_frame_b, H_b_to_a, ...}]`
+      or `{view_a, view_b, H_a_to_b, ...}`), and
+    - Grouped spanning-tree `ctup_overlap_manifest_v1.0` (`groups -> components -> frames + chain_edges`),
+      estimating strict 3x3 ORB+RANSAC homographies on demand and caching them in RAM.
+
+    Extracts native 1:1 uninterpolated `(crop_a, crop_b)` pairs with exact composed crop-to-crop
+    3x3 projective homography `H_crop_a_to_b = T(-cx0_b, -cy0_b) @ H_full_a_to_b @ T(+cx0_a, +cy0_a)`.
+    """
+
+    def __init__(
+        self,
+        overlap_manifest_path: Optional[str],
+        data_root: Optional[str],
+        tho_paths: Sequence[Path],
+        cache: _BoundedUInt8FrameCache,
+        magnification: str = "10X",
+        patch_size: int = 256,
+        split: str = "train",
+        seed: int = 2026,
+    ) -> None:
+        self.magnification = magnification.upper().strip()
+        self.patch_size = int(patch_size)
+        self.split = str(split).strip().lower()
+        self.rng = np.random.default_rng(seed + 137)
+        self._cache = cache
+        self.manifest_edge_count = 0
+        self.edges: List[Dict[str, object]] = []
+        self._h_cache: Dict[Tuple[str, str], Optional[np.ndarray]] = {}
+        self._h_lock = threading.Lock()
+
+        if overlap_manifest_path is None:
+            return
+        mp = Path(overlap_manifest_path)
+        if not mp.is_file():
+            return
+
+        odata = json.loads(mp.read_text(encoding="utf-8"))
+        split_sum = odata.get("split_summary", {})
+        if isinstance(split_sum, dict):
+            sp_entry = split_sum.get(self.split, {})
+            if isinstance(sp_entry, dict):
+                self.manifest_edge_count = int(sp_entry.get("spanning_edges", 0))
+            elif isinstance(sp_entry, int):
+                self.manifest_edge_count = int(sp_entry)
+
+        root_dir = Path(data_root) if data_root is not None and Path(data_root).is_dir() else mp.parent
+        self._index_manifest(odata, root_dir, tho_paths)
+        if self.manifest_edge_count == 0 and self.edges:
+            self.manifest_edge_count = len(self.edges)
+
+    def _index_manifest(self, odata: Dict[str, object], root_dir: Path, tho_paths: Sequence[Path]) -> None:
+        # 1. Direct edge list format (`OverlapGraph` JSON or direct `view_a`/`view_b` list).
+        raw_edges = odata.get("edges") if isinstance(odata, dict) else None
+        if isinstance(raw_edges, list):
+            for rec in raw_edges:
+                if not isinstance(rec, dict):
+                    continue
+                rec_sp = str(rec.get("split", self.split)).strip().lower()
+                if rec_sp and rec_sp != self.split:
+                    continue
+                rec_mag = str(rec.get("magnification", self.magnification)).upper().strip()
+                if rec_mag and rec_mag != self.magnification:
+                    continue
+                rec_dom = str(rec.get("stain_domain", rec.get("stain", "unstained"))).lower().strip()
+                if rec_dom in ("he", "h&e", "stained"):
+                    continue
+                raw_a = str(rec.get("src_frame_a") or rec.get("view_a") or "")
+                raw_b = str(rec.get("src_frame_b") or rec.get("view_b") or "")
+                pa = _resolve_contained_image_path(root_dir, raw_a)
+                pb = _resolve_contained_image_path(root_dir, raw_b)
+                if pa is None or pb is None:
+                    continue
+                H_a2b: Optional[np.ndarray] = None
+                if rec.get("H_a_to_b") is not None:
+                    H_a2b = _validate_homography_3x3_np(rec.get("H_a_to_b"))
+                elif rec.get("H_b_to_a") is not None:
+                    H_b2a = _validate_homography_3x3_np(rec.get("H_b_to_a"))
+                    if H_b2a is not None:
+                        H_a2b = _validate_homography_3x3_np(np.linalg.inv(H_b2a))
+                self.edges.append({"path_a": pa, "path_b": pb, "H_a_to_b": H_a2b})
+            return
+
+        # 2. Grouped spanning-tree format (`ctup_overlap_manifest_v1.0`).
+        groups = odata.get("groups") if isinstance(odata, dict) else None
+        if not isinstance(groups, list):
+            return
+
+        by_hash_file: Dict[Tuple[str, str], Path] = {}
+        by_file_only: Dict[str, Path] = {}
+        root_res = root_dir.resolve()
+        for p in tho_paths:
+            try:
+                pr = p.resolve()
+                if not pr.is_relative_to(root_res):
+                    continue
+            except OSError:
+                continue
+            fname = pr.name.lower()
+            by_file_only.setdefault(fname, pr)
+            for part in pr.parts:
+                tok = part.strip()
+                if not tok:
+                    continue
+                by_hash_file.setdefault((tok.lower(), fname), pr)
+                h12 = hashlib.sha256(tok.encode("utf-8")).hexdigest()[:12]
+                by_hash_file.setdefault((h12, fname), pr)
+                head = tok.split("_")[0].split(" ")[0].strip()
+                if head:
+                    h_head = hashlib.sha256(head.encode("utf-8")).hexdigest()[:12]
+                    by_hash_file.setdefault((h_head, fname), pr)
+
+        for grp in groups:
+            if not isinstance(grp, dict):
+                continue
+            sp = str(grp.get("split", "")).strip().lower()
+            if sp and sp != self.split:
+                continue
+            mag = str(grp.get("magnification", self.magnification)).upper().strip()
+            if mag != self.magnification:
+                continue
+            stain = str(grp.get("stain", "")).upper().strip()
+            if stain and stain not in ("THO", "UNSTAINED"):
+                continue
+            pat_h = str(grp.get("patient_hash") or "").strip().lower()
+            for comp in grp.get("components", []):
+                if not isinstance(comp, dict):
+                    continue
+                sid_map: Dict[str, Path] = {}
+                for fr in comp.get("frames", []):
+                    if not isinstance(fr, dict):
+                        continue
+                    sid = str(fr.get("source_id", ""))
+                    fname = str(fr.get("file", "")).strip()
+                    if not sid or not fname:
+                        continue
+                    resolved = (
+                        by_hash_file.get((pat_h, fname.lower()))
+                        or _resolve_contained_image_path(root_dir, fname)
+                        or by_file_only.get(fname.lower())
+                    )
+                    if resolved is not None and resolved.is_file():
+                        sid_map[sid] = resolved
+                for pair in comp.get("chain_edges", []):
+                    H_a2b = None
+                    if isinstance(pair, dict):
+                        pa = sid_map.get(str(pair.get("src_a", "")))
+                        pb = sid_map.get(str(pair.get("src_b", "")))
+                        H_b2a = _validate_homography_3x3_np(pair.get("H_b_to_a"))
+                        if H_b2a is not None:
+                            H_a2b = _validate_homography_3x3_np(np.linalg.inv(H_b2a))
+                    elif isinstance(pair, (list, tuple)) and len(pair) == 2:
+                        pa = sid_map.get(str(pair[0]))
+                        pb = sid_map.get(str(pair[1]))
+                    else:
+                        continue
+                    if pa is not None and pb is not None:
+                        self.edges.append({"path_a": pa, "path_b": pb, "H_a_to_b": H_a2b})
+
+    @property
+    def has_real_edges(self) -> bool:
+        return len(self.edges) > 0
+
+    def _estimate_or_get_H_a_to_b(
+        self,
+        edge: Dict[str, object],
+        img_a: np.ndarray,
+        img_b: np.ndarray,
+    ) -> Optional[np.ndarray]:
+        pre = edge.get("H_a_to_b")
+        if isinstance(pre, np.ndarray):
+            return pre
+        key = (str(edge["path_a"]), str(edge["path_b"]))
+        with self._h_lock:
+            if key in self._h_cache:
+                return self._h_cache[key]
+
+        # Estimate strict 3x3 H_a_to_b via ORB + RANSAC (never 2x3 affine!).
+        gray_a = cv2.cvtColor(img_a, cv2.COLOR_RGB2GRAY)
+        gray_b = cv2.cvtColor(img_b, cv2.COLOR_RGB2GRAY)
+        orb = cv2.ORB_create(nfeatures=1000)
+        kp_a, des_a = orb.detectAndCompute(gray_a, None)
+        kp_b, des_b = orb.detectAndCompute(gray_b, None)
+        H_valid: Optional[np.ndarray] = None
+        if des_a is not None and des_b is not None and len(kp_a) >= 8 and len(kp_b) >= 8:
+            matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
+            matches = sorted(matcher.match(des_a, des_b), key=lambda m: m.distance)[:250]
+            if len(matches) >= 8:
+                pts_a = np.float32([kp_a[m.queryIdx].pt for m in matches]).reshape(-1, 1, 2)
+                pts_b = np.float32([kp_b[m.trainIdx].pt for m in matches]).reshape(-1, 1, 2)
+                H_est, mask = cv2.findHomography(pts_a, pts_b, method=cv2.RANSAC, ransacReprojThreshold=3.0)
+                if H_est is not None and mask is not None and int(mask.sum()) >= 8:
+                    H_valid = _validate_homography_3x3_np(H_est)
+        with self._h_lock:
+            self._h_cache[key] = H_valid
+        return H_valid
+
+    def sample_one_pair(self) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+        """Sample one native 1:1 uninterpolated overlap crop pair `(crop_a_chw, crop_b_chw, H_crop_a_to_b)`."""
+        if not self.edges:
+            return None
+        ps = self.patch_size
+        for _ in range(6):
+            edge = self.edges[int(self.rng.integers(0, len(self.edges)))]
+            pa = edge["path_a"]
+            pb = edge["path_b"]
+            assert isinstance(pa, Path) and isinstance(pb, Path)
+            img_a = self._cache.get_rgb_u8(pa)
+            img_b = self._cache.get_rgb_u8(pb)
+            ha, wa = img_a.shape[:2]
+            hb, wb = img_b.shape[:2]
+            if ha < ps or wa < ps or hb < ps or wb < ps:
+                continue
+            H_a2b = self._estimate_or_get_H_a_to_b(edge, img_a, img_b)
+            if H_a2b is None:
+                continue
+
+            # Sample candidate crop_a origins and project center into img_b via strict 3x3 H_a_to_b.
+            for _ in range(12):
+                x0_a = int(self.rng.integers(0, wa - ps + 1))
+                y0_a = int(self.rng.integers(0, ha - ps + 1))
+                ca = np.array([x0_a + 0.5 * ps, y0_a + 0.5 * ps, 1.0], dtype=np.float64)
+                cb = H_a2b @ ca
+                if abs(float(cb[2])) <= 1e-8:
+                    continue
+                bx_c = float(cb[0] / cb[2])
+                by_c = float(cb[1] / cb[2])
+                x0_b = int(round(bx_c - 0.5 * ps))
+                y0_b = int(round(by_c - 0.5 * ps))
+                x0_b = max(0, min(wb - ps, x0_b))
+                y0_b = max(0, min(hb - ps, y0_b))
+
+                # Compose exact 3x3 crop-to-crop homography: A-crop -> A-full -> B-full -> B-crop.
+                T_a = np.array([[1.0, 0.0, float(x0_a)], [0.0, 1.0, float(y0_a)], [0.0, 0.0, 1.0]], dtype=np.float64)
+                T_b_inv = np.array([[1.0, 0.0, -float(x0_b)], [0.0, 1.0, -float(y0_b)], [0.0, 0.0, 1.0]], dtype=np.float64)
+                H_crop = _validate_homography_3x3_np(T_b_inv @ H_a2b @ T_a)
+                if H_crop is None:
+                    continue
+
+                # Check at least 40% of A-crop corners/grid project inside B-crop bounds.
+                pts = np.array(
+                    [
+                        [0.2 * ps, 0.2 * ps, 1.0],
+                        [0.8 * ps, 0.2 * ps, 1.0],
+                        [0.5 * ps, 0.5 * ps, 1.0],
+                        [0.2 * ps, 0.8 * ps, 1.0],
+                        [0.8 * ps, 0.8 * ps, 1.0],
+                    ],
+                    dtype=np.float64,
+                )
+                proj = (H_crop @ pts.T).T
+                valid_w = proj[:, 2] > 1e-6
+                if not bool(valid_w.all()):
+                    continue
+                px = proj[:, 0] / proj[:, 2]
+                py = proj[:, 1] / proj[:, 2]
+                in_frac = float(np.mean((px >= 0.0) & (px < ps) & (py >= 0.0) & (py < ps)))
+                if in_frac < 0.60:
+                    continue
+
+                crop_a = np.transpose(img_a[y0_a : y0_a + ps, x0_a : x0_a + ps].astype(np.float32) * (1.0 / 255.0), (2, 0, 1))
+                crop_b = np.transpose(img_b[y0_b : y0_b + ps, x0_b : x0_b + ps].astype(np.float32) * (1.0 / 255.0), (2, 0, 1))
+                return (
+                    np.ascontiguousarray(np.clip(crop_a, 0.0, 1.0)),
+                    np.ascontiguousarray(np.clip(crop_b, 0.0, 1.0)),
+                    H_crop.astype(np.float32),
+                )
+        return None
+
+    def sample_batch(
+        self,
+        batch_size: int,
+        fallback_tho: torch.Tensor,
+        rng: np.random.Generator,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        """Sample a batch of real 3x3 overlap pairs, gracefully falling back per-item if unavailable."""
+        device = fallback_tho.device
+        if not self.has_real_edges:
+            va, vb, H = _sample_projective_pair_3x3(fallback_tho, rng)
+            return va, vb, H, 0
+
+        a_list: List[torch.Tensor] = []
+        b_list: List[torch.Tensor] = []
+        h_list: List[torch.Tensor] = []
+        real_hits = 0
+        for i in range(batch_size):
+            pair = self.sample_one_pair()
+            if pair is not None:
+                ca, cb, Hc = pair
+                a_list.append(torch.from_numpy(ca).unsqueeze(0).to(device=device, dtype=torch.float32))
+                b_list.append(torch.from_numpy(cb).unsqueeze(0).to(device=device, dtype=torch.float32))
+                h_list.append(torch.from_numpy(Hc).unsqueeze(0).to(device=device, dtype=torch.float32))
+                real_hits += 1
+            else:
+                fa, fb, fH = _sample_projective_pair_3x3(fallback_tho[i : i + 1], rng)
+                a_list.append(fa)
+                b_list.append(fb)
+                h_list.append(fH)
+        return torch.cat(a_list, dim=0), torch.cat(b_list, dim=0), torch.cat(h_list, dim=0), real_hits
+
+
 @dataclass
 class TrackBConfig:
     """Configuration for Track B (`BioSim2Real-PanopticNet`) training."""
@@ -993,6 +1343,39 @@ class TrackBConfig:
     overlap_manifest_path: Optional[str] = None
     resume: Optional[str] = None
     out_dir: str = "./track_b_runs"
+
+    @classmethod
+    def from_yaml(cls, yaml_path: str) -> "TrackBConfig":
+        """Load `TrackBConfig` fields cleanly from `configs/track_b_sim2real_panoptic.yaml`."""
+        import yaml  # type: ignore
+
+        raw = yaml.safe_load(Path(yaml_path).read_text(encoding="utf-8")) or {}
+        data_cfg = raw.get("data", {}) or {}
+        model_cfg = raw.get("model", {}) or {}
+        train_cfg = raw.get("training", {}) or {}
+        return cls(
+            magnification=str(data_cfg.get("target_magnification", "10X")),
+            patch_size=int(data_cfg.get("crop_size", 256)),
+            batch_size=int(train_cfg.get("batch_size", 8)),
+            stage1_batch_size=(
+                int(train_cfg["stage1_batch_size"])
+                if train_cfg.get("stage1_batch_size") is not None
+                else None
+            ),
+            base_ch=int(model_cfg.get("base_ch", 32)),
+            degrad_hidden=int(model_cfg.get("degrad_hidden", 48)),
+            degrad_blocks=int(model_cfg.get("degrad_blocks", 4)),
+            stage1_iters=int(train_cfg.get("stage1_iters", 2000)),
+            stage2_iters=int(train_cfg.get("stage2_iters", train_cfg.get("max_steps", 10000))),
+            lr_stage1=float(train_cfg.get("lr_stage1", 2e-4)),
+            lr_stage2=float(train_cfg.get("lr_stage2", train_cfg.get("lr", 1e-4))),
+            log_every=int(train_cfg.get("log_every", 25)),
+            save_every=int(train_cfg.get("save_every", 500)),
+            neg_control_prob=float(data_cfg.get("neg_control_prob", 0.15)),
+            real_gi_ratio=float(data_cfg.get("real_gi_ratio", 0.75)),
+            target_mpp=float(data_cfg.get("target_mpp", 0.65)),
+            seed=int(raw.get("seed", 2026)),
+        )
 
 
 class TrackBTrainer:
@@ -1037,6 +1420,11 @@ class TrackBTrainer:
 
         # Loss suites.
         self.swd_loss = TissueStratifiedPatchSWDLoss(patch_size=5, num_projections=32, num_samples=192)
+        self.ms_2d_swd_loss = MultiScale2DChromaticPatchSWDLoss(
+            patch_sizes=(3, 7, 15), num_projections=48, num_samples=192, grad_weight=1.5, marginal_weight=0.5
+        )
+        self.two_tone_loss = PanopticTwoToneChromaticCouplingLoss()
+        self.real_np_self_loss = RealDomainNuclearSelfTrainingLoss(temperature=0.50, min_nuclear_frac=0.11)
         self.od_loss = HeteroscedasticBeerLambertODLoss(magnification=cfg.magnification)
         self.inst_loss = HoVerNeXtInstanceLoss(phantom_weight=3.0)
         self.edl_loss = EvidentialDirichletLoss(num_classes=6, kl_weight=0.15, uncertain_weight=1.5)
@@ -1062,10 +1450,19 @@ class TrackBTrainer:
         )
         self._real_gi_samples_served = 0
         self._proc_gi_samples_served = 0
-        self.overlap_edge_count = 0
-        if cfg.overlap_manifest_path is not None and Path(cfg.overlap_manifest_path).exists():
-            odata = json.loads(Path(cfg.overlap_manifest_path).read_text(encoding="utf-8"))
-            self.overlap_edge_count = int(odata.get("split_summary", {}).get("train", {}).get("spanning_edges", 0))
+        self.overlap_sampler = RealOverlapPairSampler(
+            overlap_manifest_path=cfg.overlap_manifest_path,
+            data_root=cfg.data_root,
+            tho_paths=self.real_sampler.tho_paths,
+            cache=self.real_sampler._cache,
+            magnification=cfg.magnification,
+            patch_size=cfg.patch_size,
+            split="train",
+            seed=cfg.seed,
+        )
+        self.overlap_edge_count = int(self.overlap_sampler.manifest_edge_count)
+        self.overlap_resolved_count = len(self.overlap_sampler.edges)
+        self._real_overlap_pairs_served = 0
 
         # Optimizers.
         self.opt_deg = torch.optim.AdamW(self.degrad_net.parameters(), lr=cfg.lr_stage1, betas=(0.5, 0.999), weight_decay=1e-4)
@@ -1198,7 +1595,8 @@ class TrackBTrainer:
         self.degrad_net.train()
         self.stage1_critic.train()
         real_tho, real_he = self._sample_real_ctump_batch(self.effective_stage1_batch_size)
-        m_real_tho = estimate_adaptive_tissue_mask(real_tho)
+        m_real_gl, _ = compute_local_clean_glass_mask(real_tho)
+        m_real_tho = (1.0 - m_real_gl).clamp(0.0, 1.0)
 
         with torch.no_grad():
             phys = self.physics_sim(real_he, randomize_optics=True, apply_differential_otf=True)
@@ -1211,14 +1609,15 @@ class TrackBTrainer:
         loss_d.backward()
         self.opt_crit.step()
 
-        # 2. Update PR-DegradNet v2 (anti-stego 1D bottleneck -> match FFT Log-PSD + SWD + Critic).
+        # 2. Update PR-DegradNet v2 (anti-stego 1D bottleneck -> match FFT Log-PSD + SWD + Contrast/HP + Critic).
         self.opt_deg.zero_grad(set_to_none=True)
         with self._amp_ctx():
             synth_tho = self.degrad_net(phys["tho_phys_01"], phys["tissue_mask"])
             l_gan = stage1_gen_hinge_loss(self.stage1_critic(synth_tho))
             l_fft = compute_2d_fft_log_psd_loss(synth_tho, real_tho)
             l_swd = self.swd_loss(synth_tho, real_tho, phys["tissue_mask"], m_real_tho)
-            loss_g = 0.25 * l_gan + 2.0 * l_fft + 2.0 * l_swd
+            l_contrast = compute_stage1_contrast_loss(synth_tho, real_tho, phys["tissue_mask"], m_real_tho)
+            loss_g = 0.25 * l_gan + 2.0 * l_fft + 2.0 * l_swd + 0.65 * l_contrast
         loss_g.backward()
         self.opt_deg.step()
 
@@ -1227,6 +1626,7 @@ class TrackBTrainer:
             "s1_loss_g": float(loss_g.item()),
             "s1_fft": float(l_fft.item()),
             "s1_swd": float(l_swd.item()),
+            "s1_contrast": float(l_contrast.item()),
         }
 
     def train_stage2_step(self, step: int, total_steps: int) -> Dict[str, float]:
@@ -1279,21 +1679,36 @@ class TrackBTrainer:
                     if mode in ("ghost_crypt", "anucleate_rbc"):
                         hv_gt[bi : bi + 1] = hv_gt[bi : bi + 1] * (1.0 - nc["ghost_mask"])
 
+        # Sample real CTUMP unstained + real H&E + physical 3x3 overlap pair BEFORE finalizing x_sim_tho
+        # so we can align stain-blind 1D tissue contrast & HF scattering amplitude to real dry CTUMP frames.
+        real_tho, real_he = self._sample_real_ctump_batch(self.cfg.batch_size)
+        real_tho_a, real_tho_b, H_a_to_b, n_real_ov = self.overlap_sampler.sample_batch(
+            self.cfg.batch_size, real_tho, self.rng
+        )
+        self._real_overlap_pairs_served += n_real_ov
+
         # Synthesize 0.00-px CTUMP-calibrated unstained input through frozen PR-DegradNet v2.
         with torch.no_grad():
             phys = self.physics_sim(he_gt, tis_gt, randomize_optics=True, apply_differential_otf=True)
             x_sim_tho = self.degrad_net(phys["tho_phys_01"], phys["tissue_mask"])
-            # Bug B3 fix: inject physical unstained erythrocyte hemoglobin Q-band green absorption
-            # (HC-04: R > G) strictly on anucleate_rbc masks AFTER stain-blind PRDegradNetV2 so
-            # BioSim2RealPanopticNet learns the true physical RBC cue without weakening Stage-1 DPI!
+            # Wave-4 Sim2Real contrast & HF scatter alignment strictly on 1D luminance before RBC heme cue.
+            x_sim_tho = align_sim2real_contrast_hp_torch(x_sim_tho, real_tho_a, phys["tissue_mask"])
+            # Wave-4 HC-04 fix: physical oxyhemoglobin Q-band green dip (`[1.03, 0.74, 0.96]`,
+            # G drops sharply below BOTH R and B -> Mie-orthogonal `d_heme_perp > 0.08`) strictly on
+            # anucleate_rbc masks AFTER stain-blind PRDegradNetV2 so real Mie dispersion never triggers it!
             if float(rbc_mask.sum().item()) > 0.5:
-                heme_scale = torch.tensor([1.02, 0.82, 0.90], device=x_sim_tho.device, dtype=x_sim_tho.dtype).view(1, 3, 1, 1)
+                heme_scale = torch.tensor([1.03, 0.74, 0.96], device=x_sim_tho.device, dtype=x_sim_tho.dtype).view(1, 3, 1, 1)
                 x_sim_tho = torch.where(rbc_mask > 0.5, (x_sim_tho * heme_scale).clamp(0.0, 1.0), x_sim_tho)
-            # Bug B2 fix: match render i0 to he_gt white-balance (GlaS/CRC bright white ~0.95 vs
-            # CTUMP 0.73) so closed-loop he_teacher sees identical illumination on real & virt H&E!
+            # Standardize white-balanced H&E reference illumination for both synthetic and real CTUMP batches.
             he_gt_q95 = torch.quantile(he_gt.float().flatten(2), 0.95, dim=2).view(bsz, 3, 1, 1)
-            he_gt_i0 = he_gt_q95.clamp(0.70, 0.99)
+            he_gt_i0 = he_gt_q95.clamp(0.75, 0.99)
             c_h_gt, c_e_gt, _ = beer_lambert_unmix_torch(he_gt, magnification=self.cfg.magnification, i0=he_gt_i0)
+
+            real_he_wb, m_real_he = white_balance_he_torch(real_he, target_i0=CTUMP_WHITE_BALANCED_I0)
+            i0_wb = torch.tensor(CTUMP_WHITE_BALANCED_I0, device=real_he.device, dtype=torch.float32).view(1, 3, 1, 1)
+            real_ch, real_ce, _ = beer_lambert_unmix_torch(
+                real_he_wb, magnification=self.cfg.magnification, i0=i0_wb
+            )
 
         # 2. Update CompactHEPanopticTeacher on ground-truth Real H&E (so teacher guides virtual H&E).
         self.opt_teach.zero_grad(set_to_none=True)
@@ -1306,12 +1721,7 @@ class TrackBTrainer:
         loss_teacher.backward()
         self.opt_teach.step()
 
-        # 3. Sample real CTUMP unstained + real H&E + physical 3x3 overlap pair.
-        real_tho, real_he = self._sample_real_ctump_batch(self.cfg.batch_size)
-        real_tho_a, real_tho_b, H_a_to_b = _sample_projective_pair_3x3(real_tho, self.rng)
-        m_real_he = estimate_adaptive_tissue_mask(real_he)
-
-        # 4. Update BioSim2RealPanopticNet via memory-efficient sequential micro-backward passes
+        # 3. Update BioSim2RealPanopticNet via memory-efficient sequential micro-backward passes
         #    (100% mathematically identical gradients while keeping <= 2 PanopticNet graphs live!).
         self.opt_pan.zero_grad(set_to_none=True)
         anneal = min(1.0, float(step + 1) / max(float(total_steps) * 0.35, 1.0))
@@ -1376,7 +1786,8 @@ class TrackBTrainer:
         loss_sim.backward()
         del out_sim, t_virt, l_od, l_inst, l_edl, l_gland, l_closed_loop, loss_sim
 
-        # Micro-Pass 2: Real CTUMP Domain Adaptation (MATCH + 3x3 MVO-Equiv + Real H&E SWD).
+        # Micro-Pass 2: Real CTUMP Domain Adaptation (MATCH + 3x3 MVO-Equiv + Anti-Collapse NP Self-Training
+        # + Multiscale 2D (C_H, C_E) Patch-SWD + Panoptic 2-Tone Chromatic Coupling + Sharpness + Real Loop).
         # Backprop MATCH first (retain_graph=True on out_real_a1, then immediately drop out_real_a2)
         # before building out_real_b so peak live PanopticNet graphs stay <= 2 (halving peak VRAM!).
         with self._amp_ctx():
@@ -1392,38 +1803,95 @@ class TrackBTrainer:
         with self._amp_ctx():
             out_real_b = self.panoptic_net(real_tho_b)
             l_mvo = self.mvo_loss(out_real_a1, out_real_b, H_a_to_b)
-            m_real_tho_a = estimate_adaptive_tissue_mask(real_tho_a).detach()
-            m_real_glass_a = (1.0 - m_real_tho_a).clamp(0.0, 1.0)
-            # Bug B2/B1 fix on real CTUMP: zero-OD clean-glass lock + high vacuity on real open glass
+            m_real_glass_a = out_real_a1["glass_mask"]
+            m_real_tis_a = (1.0 - m_real_glass_a).clamp(0.0, 1.0)
+            d_heme_a = out_real_a1["delta_heme_perp"]
+
+            # Confidence-gated sharpened 3x3 multi-view NP self-training + MATCH anti-collapse anchor
+            l_np_self = self.real_np_self_loss(
+                out_real_a1, out_real_b, H_a_to_b, real_tho_a, m_real_tis_a, delta_heme_perp_a=d_heme_a
+            )
+            # Multiscale 2D (C_H, C_E, 1.5*||nabla C_H||, 1.5*||nabla C_E||) Patch-SWD + 2D marginals
+            l_ms_swd = self.ms_2d_swd_loss(
+                out_real_a1["stain_mu_ch"],
+                out_real_a1["stain_mu_ce"],
+                real_ch,
+                real_ce,
+                pred_mask=m_real_tis_a,
+                target_mask=m_real_he,
+            )
+            # Panoptic-coupled 2-tone H&E separation + boundary-gated native 1:1 sharpness transport
+            l_2tone = self.two_tone_loss(
+                out_real_a1["stain_mu_ch"],
+                out_real_a1["stain_mu_ce"],
+                out_real_a1["virt_he_01"],
+                out_real_a1["inst_np_logit"],
+                out_real_a1["inst_bnd_logit"],
+                out_real_a1["gland_logits"],
+                real_tho_a,
+                real_ch,
+                real_ce,
+                real_he_wb,
+                tissue_mask=m_real_tis_a,
+                target_tissue_mask=m_real_he,
+                delta_heme_perp=d_heme_a,
+            )
+            # Frozen H&E teacher round-trip morphometric consistency on white-balanced real virt_he_01
+            t_real_virt = self.he_teacher(out_real_a1["virt_he_01"])
+            m_self_a = l_np_self["m_self"]
+            y_tilde_a = l_np_self["y_tilde"]
+            l_real_loop_np = (
+                F.binary_cross_entropy_with_logits(
+                    t_real_virt["inst_np_logit"].float(), y_tilde_a, reduction="none"
+                )
+                * m_self_a
+            ).sum() / (m_self_a.sum() + 1.0)
+            l_real_loop_gl = F.binary_cross_entropy_with_logits(
+                t_real_virt["gland_logits"].float(),
+                torch.sigmoid(out_real_a1["gland_logits"].float().detach()),
+            )
+            l_real_loop = l_real_loop_np + 0.5 * l_real_loop_gl
+
+            # Clean-glass zero-OD + high-vacuity lock on real CTUMP open glass
             g_den = m_real_glass_a.sum().clamp(min=1.0)
             l_real_glass = (
                 (out_real_a1["stain_mu_ch"].float().pow(2) + out_real_a1["stain_mu_ce"].float().pow(2))
                 * m_real_glass_a
             ).sum() / g_den
             l_real_glass_vac = ((1.0 - out_real_a1["ct_vacuity"].float()).pow(2) * m_real_glass_a).sum() / g_den
-            m_real_virt = estimate_adaptive_tissue_mask(out_real_a1["virt_he_01"].detach())
-            l_real_swd = self.swd_loss(out_real_a1["virt_he_01"], real_he, m_real_virt, m_real_he)
+
             loss_real_tail = (
                 0.50 * l_mvo["mvo_total"]
-                + 0.60 * l_real_swd
+                + 0.45 * l_np_self["total"]
+                + 0.85 * l_ms_swd["swd_total"]
+                + 0.65 * l_2tone["two_tone_total"]
+                + 0.35 * l_2tone["sharp_od"]
+                + 0.25 * l_real_loop
                 + 2.0 * l_real_glass
                 + 0.35 * l_real_glass_vac
             )
         s2_mvo = float(l_mvo["mvo_total"].detach().item())
         s2_delta_overlap = float(l_mvo["delta_overlap_mean"].detach().item())
-        s2_real_swd = float(l_real_swd.detach().item())
+        s2_real_swd = float(l_ms_swd["swd_total"].detach().item())
+        s2_two_tone = float(l_2tone["two_tone_total"].detach().item())
+        s2_sharp_od = float(l_2tone["sharp_od"].detach().item())
+        s2_np_self = float(l_np_self["total"].detach().item())
+        s2_real_loop = float(l_real_loop.detach().item())
         loss_real_tail_val = float(loss_real_tail.detach().item())
         loss_real_tail.backward()
         del (
             out_real_a1,
             out_real_b,
+            t_real_virt,
             l_mvo,
-            m_real_tho_a,
+            l_np_self,
+            l_ms_swd,
+            l_2tone,
+            l_real_loop,
             m_real_glass_a,
+            m_real_tis_a,
             l_real_glass,
             l_real_glass_vac,
-            m_real_virt,
-            l_real_swd,
             loss_real_tail,
         )
 
@@ -1445,6 +1913,11 @@ class TrackBTrainer:
             "s2_mvo": s2_mvo,
             "s2_delta_overlap": s2_delta_overlap,
             "s2_real_swd": s2_real_swd,
+            "s2_two_tone": s2_two_tone,
+            "s2_sharp_od": s2_sharp_od,
+            "s2_np_self": s2_np_self,
+            "s2_real_loop": s2_real_loop,
+            "s2_real_overlap_hits": float(n_real_ov),
             "s2_mean_vacuity": s2_mean_vacuity,
             "s2_real_gi_frac": round(self._real_gi_samples_served / float(total_gi), 4),
         }
@@ -1602,6 +2075,8 @@ class TrackBTrainer:
             "stage1_batch_size": self.effective_stage1_batch_size,
             "stage2_batch_size": self.cfg.batch_size,
             "overlap_edges_indexed": self.overlap_edge_count,
+            "overlap_edges_resolved": self.overlap_resolved_count,
+            "real_overlap_pairs_served": self._real_overlap_pairs_served,
             "stage1_final": last_s1,
             "stage2_final": last_s2,
             "validation_snapshot": val_snap,
@@ -1614,6 +2089,7 @@ class TrackBTrainer:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Track B (`BioSim2Real-PanopticNet`) Trainer CLI")
+    p.add_argument("--config", type=str, default=None, help="Optional YAML config file (configs/track_b_sim2real_panoptic.yaml)")
     p.add_argument("--data-root", type=str, default=None, help="Root folder of patient-disjoint CTUMP images")
     p.add_argument(
         "--public-gi-root",
@@ -1675,26 +2151,40 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, object]:
             seed=args.seed,
         )
     else:
-        cfg = TrackBConfig(
-            magnification=args.mag,
-            patch_size=args.patch_size,
-            batch_size=args.batch_size,
-            stage1_batch_size=args.stage1_batch_size,
-            base_ch=args.base_ch,
-            degrad_hidden=args.degrad_hidden,
-            stage1_iters=args.stage1_iters,
-            stage2_iters=args.iters,
-            log_every=args.log_every,
-            save_every=args.save_every,
-            real_gi_ratio=args.real_gi_ratio,
-            data_root=args.data_root,
-            public_gi_root=args.public_gi_root,
-            manifest_path=args.manifest,
-            overlap_manifest_path=args.overlap_manifest,
-            resume=args.resume,
-            out_dir=args.out_dir,
-            seed=args.seed,
-        )
+        if args.config is not None and Path(args.config).is_file():
+            cfg = TrackBConfig.from_yaml(args.config)
+            cfg.out_dir = args.out_dir
+            if args.data_root is not None:
+                cfg.data_root = args.data_root
+            if args.public_gi_root is not None:
+                cfg.public_gi_root = args.public_gi_root
+            if args.manifest is not None:
+                cfg.manifest_path = args.manifest
+            if args.overlap_manifest is not None:
+                cfg.overlap_manifest_path = args.overlap_manifest
+            if args.resume is not None:
+                cfg.resume = args.resume
+        else:
+            cfg = TrackBConfig(
+                magnification=args.mag,
+                patch_size=args.patch_size,
+                batch_size=args.batch_size,
+                stage1_batch_size=args.stage1_batch_size,
+                base_ch=args.base_ch,
+                degrad_hidden=args.degrad_hidden,
+                stage1_iters=args.stage1_iters,
+                stage2_iters=args.iters,
+                log_every=args.log_every,
+                save_every=args.save_every,
+                real_gi_ratio=args.real_gi_ratio,
+                data_root=args.data_root,
+                public_gi_root=args.public_gi_root,
+                manifest_path=args.manifest,
+                overlap_manifest_path=args.overlap_manifest,
+                resume=args.resume,
+                out_dir=args.out_dir,
+                seed=args.seed,
+            )
     trainer = TrackBTrainer(cfg)
     return trainer.fit()
 

@@ -66,7 +66,9 @@ if __package__ in (None, ""):
         STRAY_LIGHT_OD_CEILING,
         ExponentialMovingAverage,
         OverlapStochasticBridgeNet,
+        _gaussian_blur_2d,
         apply_nuclear_cytoplasmic_steric_exclusion,
+        compute_2d_hessian_eigenvalues,
         deconvolve_ctump_od,
         extract_physical_gland_conditioning,
         normalize_mag,
@@ -84,7 +86,9 @@ else:
         STRAY_LIGHT_OD_CEILING,
         ExponentialMovingAverage,
         OverlapStochasticBridgeNet,
+        _gaussian_blur_2d,
         apply_nuclear_cytoplasmic_steric_exclusion,
+        compute_2d_hessian_eigenvalues,
         deconvolve_ctump_od,
         extract_physical_gland_conditioning,
         normalize_mag,
@@ -103,9 +107,13 @@ __all__ = [
     "contained_path",
     "load_cohort_split_hashes",
     "load_overlap_manifest",
+    "load_track_a_yaml_config",
     "build_safe_checkpoint",
     "load_safe_weights",
+    "build_arg_parser",
     "parse_args",
+    "run_training",
+    "run_smoke_test",
     "main",
 ]
 
@@ -114,6 +122,7 @@ __all__ = [
 class TrackATrainConfig:
     """Pure-primitive configuration for Track A Stochastic Bridge training."""
 
+    config: str = ""
     data_root: str = ""
     cohort_manifest: str = ""
     overlap_manifest: str = ""
@@ -132,6 +141,19 @@ class TrackATrainConfig:
     bridge_sigma: float = 0.06
     ot_eps: float = 0.04
     ot_tau: float = 0.30
+    w_vel: float = 0.85
+    w_shortcut: float = 0.60
+    w_od_dist: float = 3.00
+    w_morph: float = 0.75
+    w_heme: float = 1.50
+    w_macro: float = 1.00
+    w_glass_stray: float = 2.00
+    w_mvo: float = 0.85
+    mvo_cal_weight: float = 0.40
+    mvo_mc_cal_weight: float = 0.65
+    mvo_mc_floor_weight: float = 0.40
+    mvo_base_dom_weight: float = 0.50
+    heme_aug_prob: float = 0.25
     lr: float = 1.5e-4
     weight_decay: float = 1e-2
     grad_clip: float = 1.0
@@ -147,6 +169,175 @@ class TrackATrainConfig:
     device: str = "auto"
     resume: str = ""
     smoke_test: bool = False
+
+
+def _fallback_parse_yaml_scalar(raw: str) -> Any:
+    val = raw.strip()
+    if val in ("null", "None", "~", ""):
+        return None
+    if val.lower() == "true":
+        return True
+    if val.lower() == "false":
+        return False
+    if (val.startswith('"') and val.endswith('"')) or (val.startswith("'") and val.endswith("'")):
+        return val[1:-1]
+    if val.startswith("[") and val.endswith("]"):
+        inner = val[1:-1].strip()
+        return [] if not inner else [_fallback_parse_yaml_scalar(tok) for tok in inner.split(",")]
+    try:
+        return int(val)
+    except ValueError:
+        pass
+    try:
+        return float(val)
+    except ValueError:
+        return val
+
+
+def load_track_a_yaml_config(config_path: Union[str, Path]) -> Dict[str, Any]:
+    """Load `configs/track_a_stochastic_bridge.yaml` safely and map nested keys to `TrackATrainConfig`."""
+    p = Path(config_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Track A YAML config not found: {p}")
+    text = p.read_text(encoding="utf-8")
+    raw: Dict[str, Any]
+    try:
+        import yaml  # type: ignore
+
+        loaded = yaml.safe_load(text)
+        raw = dict(loaded) if isinstance(loaded, dict) else {}
+    except ImportError:
+        raw = {}
+        stack: List[Tuple[int, Dict[str, Any]]] = [(-1, raw)]
+        for raw_line in text.splitlines():
+            line = raw_line.split("#", 1)[0].rstrip()
+            if not line.strip() or ":" not in line:
+                continue
+            indent = len(line) - len(line.lstrip(" "))
+            key, _, rest = line.strip().partition(":")
+            while len(stack) > 1 and indent <= stack[-1][0]:
+                stack.pop()
+            parent = stack[-1][1]
+            if rest.strip() == "":
+                child: Dict[str, Any] = {}
+                parent[key.strip()] = child
+                stack.append((indent, child))
+            else:
+                parent[key.strip()] = _fallback_parse_yaml_scalar(rest)
+
+    return _yaml_dict_to_config_overrides(raw)
+
+
+def _yaml_dict_to_config_overrides(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """Flatten nested Track A YAML config dict into `TrackATrainConfig` field overrides."""
+    out: Dict[str, Any] = {}
+    if "seed" in raw and raw["seed"] is not None:
+        out["seed"] = int(raw["seed"])
+
+    data_sec = raw.get("data", {}) if isinstance(raw.get("data"), dict) else {}
+    if "crop_size" in data_sec:
+        out["patch_size"] = int(data_sec["crop_size"])
+    if "magnifications" in data_sec and isinstance(data_sec["magnifications"], (list, tuple)) and data_sec["magnifications"]:
+        out["mag"] = normalize_mag(str(data_sec["magnifications"][0]))
+    if "mag" in data_sec:
+        out["mag"] = normalize_mag(str(data_sec["mag"]))
+
+    model_sec = raw.get("model", {}) if isinstance(raw.get("model"), dict) else {}
+    if "base_channels" in model_sec:
+        out["base_ch"] = int(model_sec["base_channels"])
+    if "base_ch" in model_sec:
+        out["base_ch"] = int(model_sec["base_ch"])
+    if "latent_channels" in model_sec:
+        out["latent_ch"] = int(model_sec["latent_channels"])
+    if "latent_ch" in model_sec:
+        out["latent_ch"] = int(model_sec["latent_ch"])
+    if "inference_nfe" in model_sec:
+        out["nfe"] = int(model_sec["inference_nfe"])
+    if "posterior_samples_k" in model_sec:
+        out["num_posterior_samples"] = int(model_sec["posterior_samples_k"])
+    if "bridge_sigma" in model_sec:
+        out["bridge_sigma"] = float(model_sec["bridge_sigma"])
+
+    loss_sec = raw.get("loss", {}) if isinstance(raw.get("loss"), dict) else {}
+    loss_key_map = {
+        "uot_sinkhorn_eps": "ot_eps",
+        "uot_sinkhorn_tau": "ot_tau",
+        "w_vel": "w_vel",
+        "lambda_cfm": "w_vel",
+        "w_shortcut": "w_shortcut",
+        "lambda_shortcut": "w_shortcut",
+        "w_od_dist": "w_od_dist",
+        "w_morph": "w_morph",
+        "w_heme": "w_heme",
+        "w_macro": "w_macro",
+        "w_glass_stray": "w_glass_stray",
+        "lambda_clean_glass_od": "w_glass_stray",
+        "w_mvo": "w_mvo",
+        "lambda_overlap_equivariance": "w_mvo",
+        "mvo_cal_weight": "mvo_cal_weight",
+        "lambda_variance_calibration": "mvo_cal_weight",
+        "mvo_mc_cal_weight": "mvo_mc_cal_weight",
+        "mvo_mc_floor_weight": "mvo_mc_floor_weight",
+        "mvo_base_dom_weight": "mvo_base_dom_weight",
+        "heme_aug_prob": "heme_aug_prob",
+    }
+    # Apply legacy `lambda_*` keys first, then explicit Wave-4 `w_*` / `mvo_*` keys so explicit keys win
+    for src_k in (
+        "lambda_cfm",
+        "lambda_shortcut",
+        "lambda_clean_glass_od",
+        "lambda_overlap_equivariance",
+        "lambda_variance_calibration",
+        "uot_sinkhorn_eps",
+        "uot_sinkhorn_tau",
+        "w_vel",
+        "w_shortcut",
+        "w_od_dist",
+        "w_morph",
+        "w_heme",
+        "w_macro",
+        "w_glass_stray",
+        "w_mvo",
+        "mvo_cal_weight",
+        "mvo_mc_cal_weight",
+        "mvo_mc_floor_weight",
+        "mvo_base_dom_weight",
+        "heme_aug_prob",
+    ):
+        if src_k in loss_sec and loss_sec[src_k] is not None:
+            out[loss_key_map[src_k]] = float(loss_sec[src_k])
+
+    train_sec = raw.get("training", {}) if isinstance(raw.get("training"), dict) else {}
+    if "max_steps" in train_sec:
+        out["iters"] = int(train_sec["max_steps"])
+    if "iters" in train_sec:
+        out["iters"] = int(train_sec["iters"])
+    if "batch_size" in train_sec:
+        out["batch_size"] = int(train_sec["batch_size"])
+    if "grad_accum" in train_sec:
+        out["grad_accum"] = int(train_sec["grad_accum"])
+    if "lr" in train_sec:
+        out["lr"] = float(train_sec["lr"])
+    if "weight_decay" in train_sec:
+        out["weight_decay"] = float(train_sec["weight_decay"])
+    if "grad_clip" in train_sec:
+        out["grad_clip"] = float(train_sec["grad_clip"])
+    if "ema_decay" in train_sec:
+        out["ema_decay"] = float(train_sec["ema_decay"])
+    if "save_every" in train_sec:
+        out["save_every"] = int(train_sec["save_every"])
+    if "val_every" in train_sec:
+        out["val_every"] = int(train_sec["val_every"])
+    if "log_every" in train_sec:
+        out["log_every"] = int(train_sec["log_every"])
+    if "mvo_train_samples" in train_sec:
+        out["mvo_train_samples"] = int(train_sec["mvo_train_samples"])
+    if "mvo_every" in train_sec:
+        out["mvo_every"] = int(train_sec["mvo_every"])
+    if "amp_dtype" in train_sec and train_sec["amp_dtype"] is not None:
+        amp_raw = str(train_sec["amp_dtype"]).strip().lower()
+        out["amp_dtype"] = "bf16" if amp_raw in ("bf16", "bfloat16") else ("fp32" if amp_raw == "fp32" else "auto")
+    return out
 
 
 def contained_path(root: Union[str, Path], candidate: Union[str, Path]) -> Path:
@@ -881,28 +1072,42 @@ def _sample_physical_overlap_crop_pair(
         return None
 
     H_inv = np.linalg.inv(H_full)
-    xb0 = rng.randint(x_min, x_max)
-    yb0 = rng.randint(y_min, y_max)
-    cb = np.array([xb0 + 0.5 * ps, yb0 + 0.5 * ps, 1.0], dtype=np.float64)
-    ca = H_inv @ cb
-    if abs(ca[2]) < 1e-6:
-        return None
-    xa_c = ca[0] / ca[2]
-    ya_c = ca[1] / ca[2]
-    xa0 = int(round(xa_c - 0.5 * ps))
-    ya0 = int(round(ya_c - 0.5 * ps))
-    xa0 = max(0, min(wa - ps, xa0))
-    ya0 = max(0, min(ha - ps, ya0))
+    # Try up to 4 candidate overlap positions to prefer tissue-rich regions over blank glass
+    best_pair: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None
+    best_score = -1e9
+    stride_s = 4 if ps >= 128 else 1
+    for _ in range(4):
+        xb0 = rng.randint(x_min, x_max)
+        yb0 = rng.randint(y_min, y_max)
+        cb = np.array([xb0 + 0.5 * ps, yb0 + 0.5 * ps, 1.0], dtype=np.float64)
+        ca = H_inv @ cb
+        if abs(ca[2]) < 1e-6:
+            continue
+        xa_c = ca[0] / ca[2]
+        ya_c = ca[1] / ca[2]
+        xa0 = int(round(xa_c - 0.5 * ps))
+        ya0 = int(round(ya_c - 0.5 * ps))
+        xa0 = max(0, min(wa - ps, xa0))
+        ya0 = max(0, min(ha - ps, ya0))
 
-    crop_a = np.ascontiguousarray(img_a[ya0 : ya0 + ps, xa0 : xa0 + ps].copy())
-    crop_b = np.ascontiguousarray(img_b[yb0 : yb0 + ps, xb0 : xb0 + ps].copy())
-
-    T_a = np.array([[1.0, 0.0, float(xa0)], [0.0, 1.0, float(ya0)], [0.0, 0.0, 1.0]], dtype=np.float64)
-    T_b_inv = np.array([[1.0, 0.0, float(-xb0)], [0.0, 1.0, float(-yb0)], [0.0, 0.0, 1.0]], dtype=np.float64)
-    H_patch = T_b_inv @ H_full @ T_a
-    if abs(float(H_patch[2, 2])) > 1e-8:
-        H_patch /= H_patch[2, 2]
-    return crop_a, crop_b, H_patch.astype(np.float32)
+        crop_b = img_b[yb0 : yb0 + ps, xb0 : xb0 + ps]
+        gray_b = crop_b[::stride_s, ::stride_s].mean(axis=2)
+        g_mean = float(gray_b.mean())
+        g_std = float(gray_b.std())
+        score = g_std * 1.2 + max(0.0, 20.0 - abs(g_mean - 135.0) * 0.25) - (
+            25.0 if (g_std < 6.0 and g_mean > 175.0) else 0.0
+        )
+        if score > best_score:
+            best_score = score
+            crop_a = np.ascontiguousarray(img_a[ya0 : ya0 + ps, xa0 : xa0 + ps].copy())
+            crop_b_c = np.ascontiguousarray(crop_b.copy())
+            T_a = np.array([[1.0, 0.0, float(xa0)], [0.0, 1.0, float(ya0)], [0.0, 0.0, 1.0]], dtype=np.float64)
+            T_b_inv = np.array([[1.0, 0.0, float(-xb0)], [0.0, 1.0, float(-yb0)], [0.0, 0.0, 1.0]], dtype=np.float64)
+            H_patch = T_b_inv @ H_full @ T_a
+            if abs(float(H_patch[2, 2])) > 1e-8:
+                H_patch /= H_patch[2, 2]
+            best_pair = (crop_a, crop_b_c, H_patch.astype(np.float32))
+    return best_pair
 
 
 def _discover_unpaired_slides(
@@ -1042,10 +1247,13 @@ class TrackABridgeDataset(Dataset):
         ov_sample: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None
         is_real = 0.0
         if self.overlap_edges:
-            edge = self.overlap_edges[rng.randrange(len(self.overlap_edges))]
-            ov_sample = _sample_physical_overlap_crop_pair(edge, self.patch_size, rng)
-            if ov_sample is not None:
-                is_real = 1.0
+            n_tries = min(3, len(self.overlap_edges))
+            for _ in range(n_tries):
+                edge = self.overlap_edges[rng.randrange(len(self.overlap_edges))]
+                ov_sample = _sample_physical_overlap_crop_pair(edge, self.patch_size, rng)
+                if ov_sample is not None:
+                    is_real = 1.0
+                    break
         if ov_sample is None:
             ov_sample = _make_synthetic_vignette_overlap(tho_u8, rng)
 
@@ -1113,17 +1321,21 @@ def build_safe_checkpoint(
     metrics: Dict[str, Any],
     optimizer: Optional[torch.optim.Optimizer] = None,
     include_optimizer: bool = False,
+    best_val_score: Optional[float] = None,
 ) -> Dict[str, Any]:
     """Construct a `torch.load(..., weights_only=True)`-safe checkpoint dict."""
     payload: Dict[str, Any] = {
         "schema": "track_a_bridge_safe_ckpt_v1",
         "step": int(step),
+        "ema_num_updates": int(getattr(ema, "num_updates", step)),
         "model_config": _to_safe_primitives(model.get_model_config()),
         "train_config": _to_safe_primitives(asdict(cfg)),
         "metrics": _to_safe_primitives(metrics),
         "safe_state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
         "ema_safe_state_dict": ema.safe_state_dict(),
     }
+    if best_val_score is not None and math.isfinite(float(best_val_score)):
+        payload["best_val_score"] = float(best_val_score)
     if include_optimizer and optimizer is not None:
         payload["optimizer_state_dict"] = _to_safe_primitives(optimizer.state_dict())
     return payload
@@ -1265,6 +1477,14 @@ class TrackATrainer:
             ot_eps=self.cfg.ot_eps,
             ot_tau=self.cfg.ot_tau,
             num_swd_projections=16 if self.cfg.smoke_test else 32,
+            w_vel=self.cfg.w_vel,
+            w_shortcut=self.cfg.w_shortcut,
+            w_mvo=self.cfg.w_mvo,
+            w_od_dist=self.cfg.w_od_dist,
+            w_morph=self.cfg.w_morph,
+            w_heme=self.cfg.w_heme,
+            w_macro=self.cfg.w_macro,
+            w_glass_stray=self.cfg.w_glass_stray,
         ).to(self.device)
 
         self.optimizer = torch.optim.AdamW(
@@ -1303,11 +1523,12 @@ class TrackATrainer:
             tho_paths, he_paths = _discover_unpaired_slides(
                 self.cfg.data_root, mag=self.cfg.mag, excluded_hashes=excluded
             )
-            # Also discover held-out val THO slides & val overlap edges (zero train leakage!)
+            # Also discover held-out val THO/H&E slides & val overlap edges (zero train leakage!)
             val_overlap_edges: List[Dict[str, Any]] = []
+            val_he_pool: List[Path] = []
             if splits["val"]:
                 val_excl = splits["train"] | splits["test"]
-                val_tho_pool, _ = _discover_unpaired_slides(
+                val_tho_pool, val_he_pool = _discover_unpaired_slides(
                     self.cfg.data_root, mag=self.cfg.mag, excluded_hashes=val_excl
                 )
                 val_overlap_edges = load_overlap_manifest(
@@ -1327,7 +1548,7 @@ class TrackATrainer:
                 tho_paths=tho_paths,
             )
             overlap_edges_for_val = val_overlap_edges if val_overlap_edges else overlap_edges
-            he_paths_for_val = he_paths
+            he_paths_for_val = val_he_pool if val_he_pool else he_paths
             if overlap_edges:
                 self.overlap_source = f"physical_manifest({len(overlap_edges)}_edges)"
             else:
@@ -1422,12 +1643,62 @@ class TrackATrainer:
             return
         ckpt = torch.load(str(ckpt_p), map_location=self.device, weights_only=True)
         self.model.load_state_dict(ckpt["safe_state_dict"], strict=True)
+        self.step = int(ckpt.get("step", 0))
         if "ema_safe_state_dict" in ckpt:
-            self.ema.load_safe_state_dict(ckpt["ema_safe_state_dict"])
+            ema_updates = int(ckpt.get("ema_num_updates", self.step))
+            self.ema.load_safe_state_dict(ckpt["ema_safe_state_dict"], num_updates=ema_updates)
             self.ema.ema_model.to(self.device)
         if "optimizer_state_dict" in ckpt:
             self.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
-        self.step = int(ckpt.get("step", 0))
+        if "best_val_score" in ckpt:
+            bvs = float(ckpt["best_val_score"])
+            if math.isfinite(bvs):
+                self.best_val_score = bvs
+
+    @staticmethod
+    @torch.no_grad()
+    def _inject_synthetic_heme_discs(
+        x_m11: torch.Tensor,
+        prob: float = 0.25,
+    ) -> torch.Tensor:
+        """Inject 1-2 realistic biconcave amber-red RBC discs into a fraction of training crops.
+
+        Provides continuous active `L_heme` gradients for `v_theta` even on hemorrhage-free slides
+        so anucleate erythrocytes natively suppress `C_H -> 0` and route to eosinophilic `C_E`.
+        """
+        if prob <= 0.0 or x_m11.ndim != 4:
+            return x_m11
+        bsz, _, h, w = x_m11.shape
+        if min(h, w) < 32:
+            return x_m11
+        if float(torch.rand(1).item()) > float(prob):
+            return x_m11
+
+        x_aug = x_m11.clone()
+        x01 = (x_aug * 0.5 + 0.5).clamp(0.0, 1.0)
+        dev = x01.device
+        yy = torch.arange(h, device=dev, dtype=torch.float32).view(h, 1)
+        xx = torch.arange(w, device=dev, dtype=torch.float32).view(1, w)
+        rim_rgb = torch.tensor([0.65, 0.41, 0.34], device=dev, dtype=torch.float32).view(3, 1, 1)
+        ctr_rgb = torch.tensor([0.71, 0.52, 0.45], device=dev, dtype=torch.float32).view(3, 1, 1)
+
+        n_aug = max(1, bsz // 4)
+        margin = max(8, min(16, min(h, w) // 5))
+        for bi in range(n_aug):
+            n_discs = 1 if min(h, w) <= 64 else 2
+            for _ in range(n_discs):
+                cy = float(torch.empty(1).uniform_(margin, max(margin + 1, h - margin)).item())
+                cx = float(torch.empty(1).uniform_(margin, max(margin + 1, w - margin)).item())
+                rad = float(torch.empty(1).uniform_(4.5 if min(h, w) <= 64 else 5.2, 6.8).item())
+                dist = torch.sqrt((yy - cy).pow(2) + (xx - cx).pow(2) + 1e-8)
+                t_rim = (dist / max(rad, 1e-4)).clamp(0.0, 1.0)
+                alpha = torch.sigmoid((rad - dist) * 2.5).unsqueeze(0)
+                profile = (1.0 - t_rim) * 0.55 + 0.45
+                col = rim_rgb * (1.0 - 0.35 * (1.0 - t_rim).unsqueeze(0)) + (
+                    ctr_rgb - rim_rgb
+                ) * (1.0 - profile).unsqueeze(0)
+                x01[bi] = x01[bi] * (1.0 - alpha) + col * alpha
+        return (x01 * 2.0 - 1.0).clamp(-1.0, 1.0)
 
     def _lr_scale(self, step: int) -> float:
         warmup = min(100, max(1, self.cfg.iters // 10))
@@ -1446,6 +1717,8 @@ class TrackATrainer:
         bsz, _, h, w = x_m11.shape
 
         with torch.no_grad():
+            if self.model.training and self.cfg.heme_aug_prob > 0.0:
+                x_m11 = self._inject_synthetic_heme_discs(x_m11, prob=self.cfg.heme_aug_prob)
             cond = extract_physical_gland_conditioning(x_m11, mag=self.cfg.mag)
             y_01 = (y_m11 * 0.5 + 0.5).clamp(0.0, 1.0)
             ch_gt, ce_gt = deconvolve_ctump_od(y_01, mag=self.cfg.mag)
@@ -1474,19 +1747,19 @@ class TrackATrainer:
                 c1_coupled = c1_gt
                 ot_weights = torch.ones((bsz,), device=self.device, dtype=torch.float32)
 
-            # Build spatially-aligned 1D-OT joint (C_H, C_E) bridge endpoint from coupled real H&E
-            # so pixelwise CFM regression never cancels tissue structure into flat lavender blur!
-            c1_aligned = build_ot_aligned_od_target(cond, c1_coupled)
-
             tau_gate = cond["tau_gate"]
             c0_dry = cond["c0_dry"] * tau_gate
-            # Logit-normal flow time t in [1e-3, 1 - 1e-3]
+            # Logit-normal flow time t in [1e-3, 1 - 1e-3] and latent draw z BEFORE target coupling
             t = torch.sigmoid(torch.randn((bsz,), device=self.device, dtype=torch.float32) * 0.8).clamp(1e-3, 1.0 - 1e-3)
             d_base = torch.full((bsz,), 1.0 / float(max(1, self.cfg.nfe)), device=self.device, dtype=torch.float32)
             z_lat = self.model.sample_latent(bsz, (h, w), device=self.device)
 
+            # Build worm-free, bi-compartment, latent-coupled stochastic bridge endpoint c1_stoch(x, z)
+            # guaranteeing non-zero d v_target / d z while preserving rose-pink stroma & goblet vacuoles!
+            c1_aligned = build_ot_aligned_od_target(cond, c1_coupled, z_latent=z_lat)
+
         with torch.amp.autocast(device_type=self.device.type, dtype=self.amp_dtype, enabled=self.amp_enabled):
-            sigma_lat, _ = self.model.predict_uncertainty_scales(cond)
+            sigma_lat, base_var_od = self.model.predict_uncertainty_scales(cond)
             c_t, v_target = self.model.sample_bridge_state(
                 c0_dry, c1_aligned, t, tau_gate=tau_gate, sigma_lat=sigma_lat
             )
@@ -1526,26 +1799,41 @@ class TrackATrainer:
                 * tau_gate[:n_sc].float()
             )
 
-        # True t=0->1 rollout branches (zero c_t leakage!) for direct 2D real-H&E SWD + sharpness supervision
+        # True t=0->1 rollout branches (zero c_t leakage!) for 4-scale 2D real-H&E SWD + morphology supervision
         n_roll = max(1, min(8, bsz // 4)) if bsz >= 4 else 1
         n_nfe1 = max(1, min(4, bsz // 8)) if bsz >= 8 else 1
         cond_roll = {k: v[:n_roll] for k, v in cond.items()}
         cond_nfe1 = {k: v[:n_nfe1] for k, v in cond.items()}
         with torch.amp.autocast(device_type=self.device.type, dtype=self.amp_dtype, enabled=self.amp_enabled):
             c1_roll_x, _, _ = self.model.integrate_concentration(
-                cond_roll, nfe=self.cfg.nfe, z_latent=z_lat[:n_roll], sigma_lat=sigma_lat[:n_roll], deterministic=False
+                cond_roll,
+                nfe=self.cfg.nfe,
+                z_latent=z_lat[:n_roll],
+                sigma_lat=sigma_lat[:n_roll],
+                base_var_od=base_var_od[:n_roll],
+                deterministic=False,
             )
             c1_nfe1_x, _, _ = self.model.integrate_concentration(
-                cond_nfe1, nfe=1, z_latent=z_lat[:n_nfe1], sigma_lat=sigma_lat[:n_nfe1], deterministic=False
+                cond_nfe1,
+                nfe=1,
+                z_latent=z_lat[:n_nfe1],
+                sigma_lat=sigma_lat[:n_nfe1],
+                base_var_od=base_var_od[:n_nfe1],
+                deterministic=False,
             )
 
-        # Multi-View Physical Overlap Equivariance & Posterior Contraction Loss (L_mvo) at EXACT inference NFE!
+        # Multi-View Physical Overlap Equivariance & Decoupled Posterior Calibration (L_mvo) at EXACT inference NFE!
         mvo_loss: Optional[torch.Tensor] = None
         mvo_metrics: Optional[Dict[str, float]] = None
         c1_rollout_all = c1_roll_x
         mt_rollout_all = cond_roll["m_tissue"]
         ml_rollout_all = cond_roll["m_lumen_clean"]
+        tau_rollout_all = cond_roll["tau_gate"]
         c0_rollout_all = c0_dry[:n_roll]
+        s_nuc_rollout_all = cond_roll["s_nuc"]
+        d_dry_rollout_all = cond_roll["d_dry"]
+        m_rbc_rollout_all = cond_roll["m_rbc"]
+        dh_rollout_all = cond_roll["delta_heme"]
         if run_mvo:
             n_mvo = max(1, min(6, bsz // 4)) if bsz >= 4 else 1
             ov_a = batch["overlap_a"][:n_mvo].to(self.device, dtype=torch.float32)
@@ -1566,13 +1854,18 @@ class TrackATrainer:
                 var_b=post_b["od_epistemic_variance_map"],
                 tau_b=post_b["tau_gate"],
                 H_a_to_b=H_ab,
-                cal_weight=0.35,
+                cal_weight=self.cfg.mvo_cal_weight,
                 mc_var_a=post_a["mc_var_od"],
                 mc_var_b=post_b["mc_var_od"],
                 base_var_a=post_a["base_var_od"],
                 base_var_b=post_b["base_var_od"],
+                mc_cal_weight=self.cfg.mvo_mc_cal_weight,
+                base_dominance_weight=self.cfg.mvo_base_dom_weight,
+                mc_floor_weight=self.cfg.mvo_mc_floor_weight,
+                num_mc_samples=self.cfg.mvo_train_samples,
+                border_margin_px=4.0 if h >= 128 else 1.0,
             )
-            # Couple MVO posterior means directly into 2D real-H&E distribution/sharpness supervision
+            # Couple MVO posterior means directly into 2D real-H&E distribution/morphology supervision
             # so L_mvo can NEVER collapse post_a/post_b toward zero or constant color!
             c1_rollout_all = torch.cat([c1_roll_x, post_a["mean_conc"], post_b["mean_conc"]], dim=0)
             mt_rollout_all = torch.cat([cond_roll["m_tissue"], post_a["m_tissue"], post_b["m_tissue"]], dim=0)
@@ -1582,6 +1875,9 @@ class TrackATrainer:
             ml_rollout_all = torch.cat(
                 [cond_roll["m_lumen_clean"], cond_ova["m_lumen_clean"], cond_ovb["m_lumen_clean"]], dim=0
             )
+            tau_rollout_all = torch.cat(
+                [cond_roll["tau_gate"], post_a["tau_gate"].detach(), post_b["tau_gate"].detach()], dim=0
+            )
             c0_rollout_all = torch.cat(
                 [
                     c0_dry[:n_roll],
@@ -1590,8 +1886,12 @@ class TrackATrainer:
                 ],
                 dim=0,
             )
+            s_nuc_rollout_all = torch.cat([cond_roll["s_nuc"], cond_ova["s_nuc"], cond_ovb["s_nuc"]], dim=0)
+            d_dry_rollout_all = torch.cat([cond_roll["d_dry"], cond_ova["d_dry"], cond_ovb["d_dry"]], dim=0)
+            m_rbc_rollout_all = torch.cat([cond_roll["m_rbc"], cond_ova["m_rbc"], cond_ovb["m_rbc"]], dim=0)
+            dh_rollout_all = torch.cat([cond_roll["delta_heme"], cond_ova["delta_heme"], cond_ovb["delta_heme"]], dim=0)
 
-        # Strict FP32 Beer-Lambert reconstruction & unified Track A loss
+        # Strict FP32 Beer-Lambert reconstruction & unified Wave-4 Track A loss
         with torch.amp.autocast(device_type=self.device.type, enabled=False):
             t_view = t.float().view(bsz, 1, 1, 1)
             v_gated = v_pred.float() * tau_gate.float()
@@ -1630,6 +1930,13 @@ class TrackATrainer:
                 c1_nfe1=c1_nfe1_x,
                 m_tissue_nfe1=cond_nfe1["m_tissue"],
                 m_lumen_nfe1=cond_nfe1["m_lumen_clean"],
+                m_rbc=cond["m_rbc"].float(),
+                delta_heme=cond["delta_heme"].float(),
+                tau_rollout=tau_rollout_all,
+                s_nuc_rollout=s_nuc_rollout_all,
+                d_dry_rollout=d_dry_rollout_all,
+                m_rbc_rollout=m_rbc_rollout_all,
+                delta_heme_rollout=dh_rollout_all,
             )
             metrics["ot_weight_min"] = round(float(ot_weights.min().item()), 4)
             metrics["ot_weight_mean"] = round(float(ot_weights.mean().item()), 4)
@@ -1678,16 +1985,42 @@ class TrackATrainer:
         mc_var_t = post["samples_conc"].var(dim=1, unbiased=True).clamp(min=0.0)
         val_mc_var = float(((mc_var_t.mean(dim=1, keepdim=True) * mt).sum() / mt_sum).item())
         val_base_var = float(((post["base_var_od"].mean(dim=1, keepdim=True) * mt).sum() / mt_sum).item())
+        val_base_to_mc_ratio = round(val_base_var / max(val_mc_var, 1e-8), 3)
         glass_od_leak = float((((mean_c[:, 0:1] + mean_c[:, 1:2]) * mg).sum() / mg.sum().clamp(min=1.0)).item())
+
+        # Morphological & H&E compartment realism telemetry (pink stroma balance & Hessian WRI)
+        tau_v = post["tau_gate"].float()
+        tis_sel = tau_v > 0.35
+        if int(tis_sel.sum().item()) >= 16:
+            ch_t_v = mean_c[:, 0:1][tis_sel]
+            ce_t_v = mean_c[:, 1:2][tis_sel]
+            val_pink_stroma_frac = float(((ce_t_v > ch_t_v) & (ce_t_v > 0.08)).float().mean().item())
+            val_nuc_frac = float(((ch_t_v > 0.30) & (ch_t_v > 0.5 * ce_t_v)).float().mean().item())
+        else:
+            val_pink_stroma_frac = 0.0
+            val_nuc_frac = 0.0
+        vmax_wri = torch.zeros_like(mean_c[:, 0:1])
+        for sig_w in (1.5, 2.5, 3.5):
+            u_w = _gaussian_blur_2d(mean_c[:, 0:1], sigma=sig_w)
+            l1_w, l2_w, _, _ = compute_2d_hessian_eigenvalues(u_w, sigma=sig_w)
+            swap = l1_w.abs() > l2_w.abs()
+            a1 = torch.where(swap, l2_w, l1_w)
+            a2 = torch.where(swap, l1_w, l2_w)
+            rb = a1.abs() / (a2.abs() + 1e-6)
+            s2 = a1 * a1 + a2 * a2
+            v_w = (a2 < 0.0).float() * torch.exp(-(rb * rb) / 0.5) * (1.0 - torch.exp(-s2 / (2.0 * 0.12 * 0.12)))
+            vmax_wri = torch.maximum(vmax_wri, v_w)
+        val_wri = float(((vmax_wri * mt).sum() / mt_sum).item())
+        val_lumen_clean_frac = float((post["m_lumen_clean"].float() > 0.35).float().mean().item())
 
         od_rgb = eval_model.bl_head.conc_to_rgb_od(mean_c[:, 0:1], mean_c[:, 1:2], m_glass=mg, apply_ceiling=True)
         ceil_t = torch.tensor(STRAY_LIGHT_OD_CEILING, device=od_rgb.device, dtype=torch.float32).view(1, 3, 1, 1)
         max_ceil_excess = float(F.relu(od_rgb - ceil_t).max().item())
 
         # Cross-view overlap equivariance & uncertainty calibration rank correlation
-        mu_a_w, valid_w = warp_perspective_3x3_torch(post_a["mean_conc"], H_ab, border_margin_px=1.0)
-        var_a_w, _ = warp_perspective_3x3_torch(post_a["od_epistemic_variance_map"], H_ab, border_margin_px=1.0)
-        tau_a_w, _ = warp_perspective_3x3_torch(post_a["tau_gate"], H_ab, border_margin_px=1.0)
+        mu_a_w, valid_w = warp_perspective_3x3_torch(post_a["mean_conc"], H_ab, border_margin_px=2.0)
+        var_a_w, _ = warp_perspective_3x3_torch(post_a["od_epistemic_variance_map"], H_ab, border_margin_px=2.0)
+        tau_a_w, _ = warp_perspective_3x3_torch(post_a["tau_gate"], H_ab, border_margin_px=2.0)
         m_ov = (valid_w * tau_a_w * post_b["tau_gate"]).clamp(0.0, 1.0)
 
         err_map = (mu_a_w - post_b["mean_conc"]).abs().mean(dim=1, keepdim=True)
@@ -1709,10 +2042,15 @@ class TrackATrainer:
             "mean_od_epistemic_var": round(float(post["od_epistemic_variance_map"].mean().item()), 6),
             "val_mc_var_mean": round(val_mc_var, 6),
             "val_base_var_mean": round(val_base_var, 6),
+            "val_base_to_mc_ratio": val_base_to_mc_ratio,
             "val_ch_mean": round(val_ch_mean, 5),
             "val_ce_mean": round(val_ce_mean, 5),
             "val_nfe1_ch_mean": round(val_nfe1_ch_mean, 5),
             "val_nfe1_ce_mean": round(val_nfe1_ce_mean, 5),
+            "val_pink_stroma_frac": round(val_pink_stroma_frac, 5),
+            "val_nuc_frac": round(val_nuc_frac, 5),
+            "val_worm_ridge_index": round(val_wri, 5),
+            "val_lumen_clean_frac": round(val_lumen_clean_frac, 5),
             "glass_od_leak": round(glass_od_leak, 6),
             "stray_light_max_excess": round(max_ceil_excess, 6),
             "overlap_od_mae": round(ov_mae, 5),
@@ -1744,6 +2082,11 @@ class TrackATrainer:
         *,
         save_best_only: bool = False,
     ) -> None:
+        score = self._compute_best_checkpoint_score(metrics, val_summary)
+        is_best = score <= self.best_val_score
+        if is_best:
+            self.best_val_score = score
+
         weights_ckpt = build_safe_checkpoint(
             self.model,
             self.ema,
@@ -1751,6 +2094,7 @@ class TrackATrainer:
             cfg=self.cfg,
             metrics=val_summary if val_summary is not None else metrics,
             include_optimizer=False,
+            best_val_score=self.best_val_score,
         )
         if not save_best_only:
             full_ckpt = build_safe_checkpoint(
@@ -1761,13 +2105,12 @@ class TrackATrainer:
                 metrics=metrics,
                 optimizer=self.optimizer,
                 include_optimizer=True,
+                best_val_score=self.best_val_score,
             )
             _atomic_torch_save(full_ckpt, self.ckpt_dir / "last.pt")
             _atomic_torch_save(weights_ckpt, self.ckpt_dir / f"safe_weights_step_{step:06d}.pt")
 
-        score = self._compute_best_checkpoint_score(metrics, val_summary)
-        if score <= self.best_val_score:
-            self.best_val_score = score
+        if is_best:
             _atomic_torch_save(weights_ckpt, self.ckpt_dir / "best_safe_weights.pt")
 
     def train(self) -> Dict[str, Any]:
@@ -1856,85 +2199,187 @@ class TrackATrainer:
         }
 
 
-def parse_args(argv: Optional[Sequence[str]] = None) -> TrackATrainConfig:
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Build Track A CLI argument parser (discoverable by `train_tournament.py`)."""
     parser = argparse.ArgumentParser(description="Track A Overlap-Equivariant Stochastic Flow Bridge Trainer")
-    parser.add_argument("--data-root", type=str, default="", help="Root directory containing 10X/4X slides")
+    parser.add_argument("--config", type=str, default="", help="Optional path to configs/track_a_stochastic_bridge.yaml")
+    parser.add_argument("--data-root", type=str, default=None, help="Root directory containing 10X/4X slides")
     parser.add_argument(
         "--cohort-manifest",
         "--manifest",
         "--patient-manifest",
         dest="cohort_manifest",
         type=str,
-        default="",
+        default=None,
         help="Path to ctup_cohort_manifest.json",
     )
-    parser.add_argument("--overlap-manifest", type=str, default="", help="Path to 3x3 physical overlap edges manifest")
-    parser.add_argument("--out-dir", type=str, default="./track_a_runs", help="Output directory for checkpoints & logs")
-    parser.add_argument("--mag", type=str, default="10X", choices=["4X", "10X"], help="Magnification calibration")
-    parser.add_argument("--iters", type=int, default=10000, help="Total optimizer iterations")
-    parser.add_argument("--batch-size", type=int, default=8, help="Per-step microbatch size")
-    parser.add_argument("--grad-accum", type=int, default=1, help="Gradient accumulation steps")
-    parser.add_argument("--patch-size", type=int, default=256, help="Native 1:1 sensor crop size")
-    parser.add_argument("--base-ch", type=int, default=48, help="Base channel width of OverlapStochasticBridgeNet")
-    parser.add_argument("--latent-ch", type=int, default=4, help="Gaussian latent channel width")
-    parser.add_argument("--nfe", type=int, default=2, help="Shortcut ODE/Bridge NFE steps per sample (1..4)")
-    parser.add_argument("--num-posterior-samples", type=int, default=4, help="Validation posterior draws K (4..8)")
-    parser.add_argument("--mvo-train-samples", type=int, default=2, help="Posterior draws K during L_mvo training")
-    parser.add_argument("--mvo-every", type=int, default=1, help="Apply L_mvo overlap loss every N steps")
-    parser.add_argument("--bridge-sigma", type=float, default=0.06, help="Brownian bridge diffusion scale")
-    parser.add_argument("--ot-eps", type=float, default=0.04, help="Unbalanced Sinkhorn entropy regularization")
-    parser.add_argument("--ot-tau", type=float, default=0.30, help="Unbalanced Sinkhorn marginal relaxation tau")
-    parser.add_argument("--lr", type=float, default=1.5e-4, help="AdamW peak learning rate")
-    parser.add_argument("--weight-decay", type=float, default=1e-2, help="AdamW weight decay")
-    parser.add_argument("--grad-clip", type=float, default=1.0, help="Global gradient norm clip")
-    parser.add_argument("--ema-decay", type=float, default=0.995, help="EMA target decay for Shortcut consistency")
-    parser.add_argument("--save-every", type=int, default=500, help="Save safe checkpoints every N steps")
-    parser.add_argument("--val-every", type=int, default=250, help="Run K-sample validation every N steps")
-    parser.add_argument("--log-every", type=int, default=25, help="Append JSONL metrics every N steps")
-    parser.add_argument("--amp-dtype", type=str, default="auto", choices=["auto", "bf16", "fp32"])
+    parser.add_argument("--overlap-manifest", type=str, default=None, help="Path to 3x3 physical overlap edges manifest")
+    parser.add_argument("--out-dir", type=str, default=None, help="Output directory for checkpoints & logs")
+    parser.add_argument("--mag", type=str, default=None, choices=["4X", "10X"], help="Magnification calibration")
+    parser.add_argument("--iters", type=int, default=None, help="Total optimizer iterations")
+    parser.add_argument("--batch-size", type=int, default=None, help="Per-step microbatch size")
+    parser.add_argument("--grad-accum", type=int, default=None, help="Gradient accumulation steps")
+    parser.add_argument("--patch-size", type=int, default=None, help="Native 1:1 sensor crop size")
+    parser.add_argument("--base-ch", type=int, default=None, help="Base channel width of OverlapStochasticBridgeNet")
+    parser.add_argument("--latent-ch", type=int, default=None, help="Gaussian latent channel width")
+    parser.add_argument("--nfe", type=int, default=None, help="Shortcut ODE/Bridge NFE steps per sample (1..4)")
+    parser.add_argument("--num-posterior-samples", type=int, default=None, help="Validation posterior draws K (4..8)")
+    parser.add_argument("--mvo-train-samples", type=int, default=None, help="Posterior draws K during L_mvo training")
+    parser.add_argument("--mvo-every", type=int, default=None, help="Apply L_mvo overlap loss every N steps")
+    parser.add_argument("--bridge-sigma", type=float, default=None, help="Brownian bridge diffusion scale")
+    parser.add_argument("--ot-eps", type=float, default=None, help="Unbalanced Sinkhorn entropy regularization")
+    parser.add_argument("--ot-tau", type=float, default=None, help="Unbalanced Sinkhorn marginal relaxation tau")
+    parser.add_argument("--w-vel", type=float, default=None, help="Weight on stochastic UOT-CFM velocity loss")
+    parser.add_argument("--w-shortcut", type=float, default=None, help="Weight on Shortcut self-consistency loss")
+    parser.add_argument("--w-od-dist", type=float, default=None, help="Weight on 4-scale 2D Patch-SWD & OD dist loss")
+    parser.add_argument("--w-morph", type=float, default=None, help="Weight on anti-worm Hessian & stromal floor loss")
+    parser.add_argument("--w-heme", type=float, default=None, help="Weight on intrinsic erythrocyte heme exclusion loss")
+    parser.add_argument("--w-macro", type=float, default=None, help="Weight on coarse gland envelope correlation loss")
+    parser.add_argument("--w-glass-stray", type=float, default=None, help="Weight on glass zero-OD & stray-light guard")
+    parser.add_argument("--w-mvo", type=float, default=None, help="Weight on 3x3 multi-view overlap loss")
+    parser.add_argument("--heme-aug-prob", type=float, default=None, help="Probability of synthetic RBC heme disc batch aug")
+    parser.add_argument("--lr", type=float, default=None, help="AdamW peak learning rate")
+    parser.add_argument("--weight-decay", type=float, default=None, help="AdamW weight decay")
+    parser.add_argument("--grad-clip", type=float, default=None, help="Global gradient norm clip")
+    parser.add_argument("--ema-decay", type=float, default=None, help="EMA target decay for Shortcut consistency")
+    parser.add_argument("--save-every", type=int, default=None, help="Save safe checkpoints every N steps")
+    parser.add_argument("--val-every", type=int, default=None, help="Run K-sample validation every N steps")
+    parser.add_argument("--log-every", type=int, default=None, help="Append JSONL metrics every N steps")
+    parser.add_argument("--amp-dtype", type=str, default=None, choices=["auto", "bf16", "fp32"])
     parser.add_argument("--use-checkpoint", action="store_true", help="Enable activation gradient checkpointing")
-    parser.add_argument("--num-workers", type=int, default=0, help="PyTorch DataLoader worker count")
+    parser.add_argument("--num-workers", type=int, default=None, help="PyTorch DataLoader worker count")
     parser.add_argument("--no-precache-ram", action="store_true", help="Disable shared-mmap RAM precaching")
-    parser.add_argument("--seed", type=int, default=2026, help="Deterministic RNG seed")
-    parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
-    parser.add_argument("--resume", type=str, default="", help="Checkpoint path or 'auto' to resume last.pt")
+    parser.add_argument("--seed", type=int, default=None, help="Deterministic RNG seed")
+    parser.add_argument("--device", type=str, default=None, choices=["auto", "cuda", "cpu"])
+    parser.add_argument("--resume", type=str, default=None, help="Checkpoint path or 'auto' to resume last.pt")
     parser.add_argument("--smoke-test", action="store_true", help="Run fast 2-step synthetic CPU smoke test (<3s)")
+    return parser
 
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> TrackATrainConfig:
+    parser = build_arg_parser()
     ns = parser.parse_args(argv)
-    return TrackATrainConfig(
-        data_root=ns.data_root,
-        cohort_manifest=ns.cohort_manifest,
-        overlap_manifest=ns.overlap_manifest,
-        out_dir=ns.out_dir,
-        mag=ns.mag,
-        iters=ns.iters,
-        batch_size=ns.batch_size,
-        grad_accum=ns.grad_accum,
-        patch_size=ns.patch_size,
-        base_ch=ns.base_ch,
-        latent_ch=ns.latent_ch,
-        nfe=ns.nfe,
-        num_posterior_samples=ns.num_posterior_samples,
-        mvo_train_samples=ns.mvo_train_samples,
-        mvo_every=ns.mvo_every,
-        bridge_sigma=ns.bridge_sigma,
-        ot_eps=ns.ot_eps,
-        ot_tau=ns.ot_tau,
-        lr=ns.lr,
-        weight_decay=ns.weight_decay,
-        grad_clip=ns.grad_clip,
-        ema_decay=ns.ema_decay,
-        save_every=ns.save_every,
-        val_every=ns.val_every,
-        log_every=ns.log_every,
-        amp_dtype=ns.amp_dtype,
-        use_checkpoint=ns.use_checkpoint,
-        num_workers=ns.num_workers,
-        precache_ram=not bool(ns.no_precache_ram),
-        seed=ns.seed,
-        device=ns.device,
-        resume=ns.resume,
-        smoke_test=ns.smoke_test,
+
+    cfg_dict: Dict[str, Any] = asdict(TrackATrainConfig())
+    if ns.config:
+        cfg_dict.update(load_track_a_yaml_config(ns.config))
+        cfg_dict["config"] = str(ns.config)
+
+    cli_fields = (
+        "data_root",
+        "cohort_manifest",
+        "overlap_manifest",
+        "out_dir",
+        "mag",
+        "iters",
+        "batch_size",
+        "grad_accum",
+        "patch_size",
+        "base_ch",
+        "latent_ch",
+        "nfe",
+        "num_posterior_samples",
+        "mvo_train_samples",
+        "mvo_every",
+        "bridge_sigma",
+        "ot_eps",
+        "ot_tau",
+        "w_vel",
+        "w_shortcut",
+        "w_od_dist",
+        "w_morph",
+        "w_heme",
+        "w_macro",
+        "w_glass_stray",
+        "w_mvo",
+        "heme_aug_prob",
+        "lr",
+        "weight_decay",
+        "grad_clip",
+        "ema_decay",
+        "save_every",
+        "val_every",
+        "log_every",
+        "amp_dtype",
+        "num_workers",
+        "seed",
+        "device",
+        "resume",
+    )
+    for field_name in cli_fields:
+        val = getattr(ns, field_name)
+        if val is not None:
+            cfg_dict[field_name] = val
+
+    if ns.use_checkpoint:
+        cfg_dict["use_checkpoint"] = True
+    if ns.no_precache_ram:
+        cfg_dict["precache_ram"] = False
+    if ns.smoke_test:
+        cfg_dict["smoke_test"] = True
+    return TrackATrainConfig(**cfg_dict)
+
+
+def run_training(
+    *,
+    config: Optional[Dict[str, Any]] = None,
+    out_dir: str = "./track_a_runs",
+    smoke_test: bool = False,
+    iters: Optional[int] = None,
+    steps: Optional[int] = None,
+    batch_size: Optional[int] = None,
+    data_root: Optional[str] = None,
+    cohort_manifest: Optional[str] = None,
+    overlap_manifest: Optional[str] = None,
+    resume: Optional[str] = None,
+    seed: Optional[int] = None,
+    device: str = "auto",
+) -> Dict[str, Any]:
+    """Programmatic entrypoint invoked by `train_tournament.py` preserving all YAML hyperparameters."""
+    cfg_dict: Dict[str, Any] = asdict(TrackATrainConfig())
+    if isinstance(config, dict) and config:
+        cfg_dict.update(_yaml_dict_to_config_overrides(config))
+    cfg_dict["out_dir"] = str(out_dir)
+    cfg_dict["smoke_test"] = bool(smoke_test)
+    eff_iters = iters if iters is not None else steps
+    if eff_iters is not None:
+        cfg_dict["iters"] = int(eff_iters)
+    if batch_size is not None:
+        cfg_dict["batch_size"] = int(batch_size)
+    if data_root:
+        cfg_dict["data_root"] = str(data_root)
+    if cohort_manifest:
+        cfg_dict["cohort_manifest"] = str(cohort_manifest)
+    if overlap_manifest:
+        cfg_dict["overlap_manifest"] = str(overlap_manifest)
+    if resume:
+        cfg_dict["resume"] = str(resume)
+    if seed is not None:
+        cfg_dict["seed"] = int(seed)
+    if device:
+        cfg_dict["device"] = str(device)
+    trainer = TrackATrainer(TrackATrainConfig(**cfg_dict))
+    return trainer.train()
+
+
+def run_smoke_test(
+    *,
+    config: Optional[Dict[str, Any]] = None,
+    out_dir: str = "./track_a_smoke",
+    steps: int = 2,
+    batch_size: int = 2,
+    seed: int = 2026,
+    device: str = "cpu",
+) -> Dict[str, Any]:
+    """Fast deterministic CPU/GPU smoke-test hook invoked by `train_tournament.py --smoke-test`."""
+    return run_training(
+        config=config,
+        out_dir=out_dir,
+        smoke_test=True,
+        iters=max(1, min(2, int(steps))),
+        batch_size=max(2, min(2, int(batch_size))),
+        seed=int(seed),
+        device=str(device),
     )
 
 

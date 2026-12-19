@@ -579,6 +579,7 @@ class CTUPCohortDataset(Dataset):
         crop_size: int = 256,
         samples_per_patient: int = 4,
         synthetic: bool = False,
+        allow_synthetic_fallback: bool = False,
         seed: int = 2026,
     ) -> None:
         if split not in ("train", "val", "test"):
@@ -590,6 +591,7 @@ class CTUPCohortDataset(Dataset):
         self.domain = domain
         self.crop_size = int(crop_size)
         self.synthetic = bool(synthetic)
+        self.allow_synthetic_fallback = bool(allow_synthetic_fallback)
         self.seed = int(seed)
         self.patients = manifest.patients_for_split(split)
         if not self.patients:
@@ -598,26 +600,58 @@ class CTUPCohortDataset(Dataset):
         self.data_root = Path(data_root).resolve() if data_root is not None else None
         self.items: List[Tuple[str, Optional[Path], int]] = []
 
-        if self.synthetic or self.data_root is None:
+        if self.synthetic:
+            for p_idx, rec in enumerate(self.patients):
+                for k in range(max(1, int(samples_per_patient))):
+                    self.items.append((rec.patient_uid, None, p_idx * 1000 + k))
+        elif self.data_root is None:
+            if not self.allow_synthetic_fallback:
+                raise ValueError(
+                    "data_root must be provided when synthetic=False "
+                    "(pass synthetic=True or allow_synthetic_fallback=True for synthetic crops)"
+                )
+            self.synthetic = True
             for p_idx, rec in enumerate(self.patients):
                 for k in range(max(1, int(samples_per_patient))):
                     self.items.append((rec.patient_uid, None, p_idx * 1000 + k))
         else:
-            for p_idx, rec in enumerate(self.patients):
-                p_dir = self.data_root / split / domain / rec.patient_uid
-                if p_dir.is_dir():
-                    for img_file in sorted(p_dir.iterdir()):
-                        if img_file.is_file() and img_file.suffix.lower() in VALID_IMAGE_EXTS:
-                            safe_p = resolve_contained_path(
-                                self.data_root, img_file, require_image_ext=True
-                            )
-                            self.items.append((rec.patient_uid, safe_p, p_idx))
-            if not self.items:
-                # Fallback to deterministic synthetic samples when directory is empty
-                self.synthetic = True
+            if not self.data_root.is_dir():
+                if self.allow_synthetic_fallback:
+                    self.synthetic = True
+                    for p_idx, rec in enumerate(self.patients):
+                        for k in range(max(1, int(samples_per_patient))):
+                            self.items.append((rec.patient_uid, None, p_idx * 1000 + k))
+                else:
+                    raise FileNotFoundError(
+                        f"Cohort data_root directory does not exist: {str(self.data_root)!r} "
+                        "(pass allow_synthetic_fallback=True or synthetic=True to override)"
+                    )
+            else:
                 for p_idx, rec in enumerate(self.patients):
-                    for k in range(max(1, int(samples_per_patient))):
-                        self.items.append((rec.patient_uid, None, p_idx * 1000 + k))
+                    cand_dirs = [self.data_root / split / domain / rec.patient_uid]
+                    if rec.patient_hash and rec.patient_hash != rec.patient_uid:
+                        cand_dirs.append(self.data_root / split / domain / rec.patient_hash)
+                    for p_dir in cand_dirs:
+                        if p_dir.is_dir():
+                            for img_file in sorted(p_dir.iterdir()):
+                                if img_file.is_file() and img_file.suffix.lower() in VALID_IMAGE_EXTS:
+                                    safe_p = resolve_contained_path(
+                                        self.data_root, img_file, require_image_ext=True
+                                    )
+                                    self.items.append((rec.patient_uid, safe_p, p_idx))
+                            break
+                if not self.items:
+                    if not self.allow_synthetic_fallback:
+                        raise FileNotFoundError(
+                            f"No valid image files found for split={split!r}, domain={domain!r} "
+                            f"under data_root={str(self.data_root)!r} "
+                            "(refusing silent synthetic fallback; pass allow_synthetic_fallback=True "
+                            "or synthetic=True to override)"
+                        )
+                    self.synthetic = True
+                    for p_idx, rec in enumerate(self.patients):
+                        for k in range(max(1, int(samples_per_patient))):
+                            self.items.append((rec.patient_uid, None, p_idx * 1000 + k))
 
     def __len__(self) -> int:
         return len(self.items)

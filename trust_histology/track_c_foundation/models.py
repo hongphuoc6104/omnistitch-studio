@@ -301,6 +301,43 @@ class HaarDeGritStem(nn.Module):
             nn.GELU(),
         )
 
+    @staticmethod
+    def compute_hh_attenuation_loss(
+        gate: torch.Tensor,
+        *,
+        rho_max: float = 0.35,
+        gamma_ll: float = 0.60,
+        hh_l2_weight: float = 0.15,
+    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        """Spectral attenuation penalty suppressing isotropic `HH` dry Mie grit while preserving `LL`.
+
+        Implements Wave-4 §3.3 (`WaveCNet` / Haar spectral margin):
+            `L_Haar-HH(G) = relu(g_HH - rho_max * g_LL)^2 + relu(gamma_ll - g_LL)^2 + hh_l2 * g_HH^2`
+        Operates strictly on the `(B, 4*C, H/2, W/2)` output of `self.freq_gate` with zero
+        additional parameters or buffers, preserving 100% `strict=True` checkpoint compatibility.
+        """
+        if gate.ndim != 4 or gate.shape[1] % 4 != 0:
+            raise ValueError(
+                f"Expected 4D Haar gate tensor (B, 4*C, H, W), got {tuple(gate.shape)}"
+            )
+        gf = gate.float()
+        ll_mean = gf[:, 0::4].mean()
+        hh_mean = gf[:, 3::4].mean()
+
+        ratio_pen = F.relu(hh_mean - float(rho_max) * ll_mean).pow(2)
+        ll_floor_pen = F.relu(float(gamma_ll) - ll_mean).pow(2)
+        hh_l2_pen = float(hh_l2_weight) * hh_mean.pow(2)
+        loss = ratio_pen + ll_floor_pen + hh_l2_pen
+
+        ll_v = float(ll_mean.detach().item())
+        hh_v = float(hh_mean.detach().item())
+        return loss, {
+            "loss_haar_hh": float(loss.detach().item()),
+            "haar_ll_gate": ll_v,
+            "haar_hh_gate": hh_v,
+            "haar_hh_to_ll_ratio": hh_v / max(ll_v, 1e-6),
+        }
+
     def forward(self, u_phys: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         if u_phys.shape[2] % 2 != 0 or u_phys.shape[3] % 2 != 0:
             pad_h = u_phys.shape[2] % 2

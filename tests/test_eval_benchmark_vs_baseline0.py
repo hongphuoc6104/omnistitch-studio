@@ -17,13 +17,17 @@ from trust_histology.eval import (
     build_bigr_glass_ratio_pair,
     build_negative_control_probes,
     build_overlap_benchmark_pairs,
+    compute_multiscale_he_patch_swd,
     compute_rankme,
+    compute_unbiased_rbf_mmd2,
     compute_wasserstein1_quantiles,
+    compute_worm_ridge_and_chromatic_metrics,
     discover_default_eval_assets,
     evaluate_axis1_optical_stain_fidelity,
     evaluate_axis2_overlap_selective_risk,
     evaluate_axis3_negative_controls,
     evaluate_axis4_foundation_representation,
+    extract_native_10x_val_panel_crops,
     extract_real_he_reference_crops,
     format_head_to_head_table,
     run_head_to_head_benchmark,
@@ -299,6 +303,165 @@ class TestEvalBenchmarkVsBaseline0(unittest.TestCase):
             self.assertTrue(str(found["track_b_ckpt"]).endswith("track_b_step_1000.pt"))
             self.assertTrue(str(found["track_c_ckpt"]).endswith("checkpoint_latest.pt"))
             self.assertTrue(str(found["baseline0_ckpt"]).endswith("10x_blended_u18_deployed.safe.pth"))
+
+    def test_08_discover_prefers_native_10x_val_panel_over_4x_proxy_and_unpacks_col0(self) -> None:
+        import cv2
+
+        with tempfile.TemporaryDirectory(prefix="discover_native10x_") as tmp:
+            root = Path(tmp)
+            vp_dir = root / "lvtn_trust_calibrated_2026" / "track_a_stochastic_bridge_10x" / "val_panels"
+            vp_dir.mkdir(parents=True)
+            # Create valid 4x6 256x256 (1024x1536) Track A val panel with distinct Col-0 tiles
+            panel = np.zeros((1024, 1536, 3), dtype=np.uint8)
+            expected_vals = [110, 140, 170, 200]
+            for r, val in enumerate(expected_vals):
+                panel[r * 256 : (r + 1) * 256, 0:256] = val
+            panel_path = vp_dir / "step_005000.png"
+            cv2.imwrite(str(panel_path), cv2.cvtColor(panel, cv2.COLOR_RGB2BGR))
+
+            # Also place a decoy 4X-upscaled sr_honest_*_1to1_tho.png in eval_image_dir
+            img_dir = root / "eval_imgs"
+            img_dir.mkdir()
+            cv2.imwrite(str(img_dir / "sr_honest_decoy_1to1_tho.png"), np.full((64, 64, 3), 180, dtype=np.uint8))
+
+            found = discover_default_eval_assets(weights_root=root, eval_image_dir=img_dir)
+            self.assertEqual(found["input_resolution_status"], "native_10x_verified")
+            self.assertEqual(len(found["tho_images"]), 1)
+            self.assertTrue(str(found["tho_images"][0]).endswith("step_005000.png"))
+            self.assertFalse(any("sr_honest_" in p for p in found["tho_images"]))
+
+            tiles = extract_native_10x_val_panel_crops(panel, tile_size=256)
+            self.assertEqual(len(tiles), 4)
+            for r, val in enumerate(expected_vals):
+                self.assertEqual(tiles[r].shape, (256, 256, 3))
+                self.assertEqual(int(tiles[r].min()), val)
+                self.assertEqual(int(tiles[r].max()), val)
+
+            # Verify build_overlap_benchmark_pairs handles exact 256x256 native tiles seamlessly
+            pairs = build_overlap_benchmark_pairs(
+                [(f"panel#col0_row{r}", tiles[r]) for r in range(4)],
+                n_pairs=4,
+                crop_size=256,
+                seed=2026,
+            )
+            self.assertEqual(len(pairs), 4)
+            for p in pairs:
+                self.assertEqual(p["crop_a_u8"].shape, (256, 256, 3))
+                self.assertEqual(p["crop_b_u8"].shape, (256, 256, 3))
+                self.assertEqual(p["H_a_to_b"].shape, (3, 3))
+
+    def test_09_multiscale_patch_swd_frangi_worm_ridge_and_unbiased_mmd2(self) -> None:
+        h = w = 128
+        yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+        mt = np.ones((2, h, w), dtype=bool)
+
+        # Reference / natural 2-tone H&E: smooth large glands/stroma variation + soft round C_H nuclei
+        gland_field = 0.25 * np.sin(2.0 * np.pi * xx / 96.0) * np.cos(2.0 * np.pi * yy / 96.0)
+        ch_nat = np.clip(0.14 + 0.08 * gland_field, 0.05, 0.30).astype(np.float32)[None, ...].repeat(2, axis=0)
+        ce_nat = np.clip(0.55 + 0.22 * gland_field, 0.25, 0.85).astype(np.float32)[None, ...].repeat(2, axis=0)
+        for b in range(2):
+            for cy in range(20, 110, 28):
+                for cx in range(20, 110, 28):
+                    r2 = (yy - (cy + 3 * b)) ** 2 + (xx - cx) ** 2
+                    nuc = np.exp(-r2 / (2.0 * 4.5 * 4.5)).astype(np.float32)
+                    ch_nat[b] = np.clip(ch_nat[b] + 0.55 * nuc, 0.0, 1.0)
+                    ce_nat[b] = np.clip(ce_nat[b] - 0.15 * nuc, 0.0, 1.0)
+
+        # Worm-ridge artifact (DoG spaghetti): high-contrast elongated parallel dark ridges + white gaps
+        wave = np.sin(2.0 * np.pi * (xx + 0.35 * yy) / 9.0)
+        ch_worm = np.where(wave > 0.25, 0.85, 0.01).astype(np.float32)[None, ...].repeat(2, axis=0)
+        ce_worm = np.where(wave > 0.25, 0.20, 0.01).astype(np.float32)[None, ...].repeat(2, axis=0)
+
+        # Monochromatic purple wash: C_H > C_E everywhere, low Eosin stroma balance
+        ch_wash = np.full((2, h, w), 0.45, dtype=np.float32)
+        ce_wash = np.full((2, h, w), 0.22, dtype=np.float32)
+
+        swd_zero = compute_multiscale_he_patch_swd(ch_nat, ce_nat, mt, ch_nat, ce_nat, mt)
+        swd_worm = compute_multiscale_he_patch_swd(ch_worm, ce_worm, mt, ch_nat, ce_nat, mt)
+        swd_wash = compute_multiscale_he_patch_swd(ch_wash, ce_wash, mt, ch_nat, ce_nat, mt)
+        self.assertAlmostEqual(swd_zero["wb_patch_swd_2d"], 0.0, places=8)
+        self.assertGreater(swd_worm["wb_patch_swd_2d"], 0.10)
+        self.assertGreater(swd_worm["wb_patch_swd_2d_texture"], 0.08)
+        self.assertGreater(swd_wash["wb_patch_swd_2d"], 0.08)
+
+        m_nat = compute_worm_ridge_and_chromatic_metrics(ch_nat, ce_nat, mt)
+        m_worm = compute_worm_ridge_and_chromatic_metrics(ch_worm, ce_worm, mt)
+        m_wash = compute_worm_ridge_and_chromatic_metrics(ch_wash, ce_wash, mt)
+        self.assertGreater(m_worm["frangi_worm_ridge_index"], m_nat["frangi_worm_ridge_index"] * 2.0)
+        self.assertGreater(m_worm["dog_bandpass_ratio"], m_nat["dog_bandpass_ratio"] * 2.0)
+        self.assertGreater(m_worm["intratissue_white_gap_fraction"], 0.30)
+        self.assertGreater(m_nat["eosin_stroma_fraction"], 0.60)
+        self.assertLess(m_wash["eosin_stroma_fraction"], 0.05)
+
+        # Unbiased multi-bandwidth RBF MMD^2 (LAW-04 compliant feature distance)
+        rng = np.random.default_rng(2026)
+        x_a = rng.normal(0.0, 1.0, size=(12, 32))
+        x_b = rng.normal(0.0, 1.0, size=(12, 32))
+        x_shift = rng.normal(2.5, 1.0, size=(12, 32))
+        mmd_same = compute_unbiased_rbf_mmd2(x_a, x_b)
+        mmd_shift = compute_unbiased_rbf_mmd2(x_a, x_shift)
+        self.assertLess(abs(mmd_same), 0.15)
+        self.assertGreater(mmd_shift, 0.30)
+
+    def test_10_axis2_track_b_uses_aleatoric_std_and_reports_vacuity_bg_vs_fg_gap(self) -> None:
+        h = w = 64
+        # Build input crop with left half open brightfield glass and right half dark tissue
+        crop = np.full((h, w, 3), 205, dtype=np.uint8)
+        crop[:, w // 2 :] = 105
+        pair = {
+            "pair_id": "pair_tb",
+            "source_tag": "unit",
+            "origin_xy": (0, 0),
+            "crop_a_u8": crop,
+            "crop_b_u8": crop,
+            "H_a_to_b": np.eye(3, dtype=np.float64),
+            "H_b_to_a": np.eye(3, dtype=np.float64),
+        }
+        pred_a = torch.full((1, 3, h, w), 0.92, dtype=torch.float32)
+        pred_a[:, :, :, w // 2 :] = torch.tensor([0.30, 0.18, 0.50]).view(1, 3, 1, 1)
+        pred_b = pred_a.clone()
+        pred_b[:, :, h // 2 :, w // 2 :] = torch.tensor([0.75, 0.45, 0.65]).view(1, 3, 1, 1)
+
+        # Track B aleatoric std matches OD error (bottom-right high); ct_vacuity is high on glass, low on nuclei
+        astd = np.full((1, h, w), 0.05, dtype=np.float32)
+        astd[:, h // 2 :, w // 2 :] = 0.65
+        vac = np.full((1, h, w), 0.88, dtype=np.float32)
+        vac[:, :, w // 2 :] = 0.55
+        np_prob = np.zeros((1, h, w), dtype=np.float32)
+        np_prob[:, :, w // 2 :] = 0.80
+
+        res = evaluate_axis2_overlap_selective_risk(
+            overlap_pairs=[pair],
+            stainer_preds_a={
+                "track_b": {
+                    "rgb01": pred_a,
+                    "unc_map": astd,
+                    "uncertainty_target": "stain_aleatoric_std",
+                    "vacuity_map": vac,
+                    "vacuity_mean": float(vac.mean()),
+                    "vacuity_std": float(vac.std()),
+                    "panoptic_np_prob": np_prob,
+                }
+            },
+            stainer_preds_b={
+                "track_b": {
+                    "rgb01": pred_b,
+                    "unc_map": astd,
+                    "uncertainty_target": "stain_aleatoric_std",
+                    "vacuity_map": vac,
+                    "vacuity_mean": float(vac.mean()),
+                    "vacuity_std": float(vac.std()),
+                    "panoptic_np_prob": np_prob,
+                }
+            },
+            block_size=16,
+        )
+        tb = res["models"]["track_b"]
+        self.assertEqual(tb["uncertainty_target"], "stain_aleatoric_std")
+        self.assertGreater(tb["var_error_spearman"], 0.60)
+        self.assertGreater(tb["vacuity_bg_vs_fg_gap"], 0.25)
+        self.assertAlmostEqual(tb["vacuity_glass_mean"], 0.88, places=2)
+        self.assertAlmostEqual(tb["vacuity_nuclear_fg_mean"], 0.55, places=2)
 
 
 if __name__ == "__main__":

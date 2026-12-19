@@ -48,6 +48,8 @@ try:
         BlurDownsample2d,
         BlurUpsample2d,
         CalibratedBeerLambertHead,
+        MultiScaleConvolutionalSWDLoss,
+        OptionalOpenPFMSWDLoss,
         OverlapStochasticBridgeNet,
         PixelLayerNorm2d,
         SyntheticHistologySmokeDataset,
@@ -56,7 +58,12 @@ try:
         TrackATrainer,
         UnbalancedSinkhornOTCoupler,
         apply_stray_light_od_ceiling,
+        build_arg_parser,
+        build_ot_aligned_od_target,
+        compute_2d_hessian_eigenvalues,
+        compute_anti_worm_morphology_loss,
         compute_glass_and_stray_light_loss,
+        compute_heme_exclusion_loss,
         compute_multiview_overlap_loss,
         compute_shortcut_self_consistency_loss,
         contained_path,
@@ -65,6 +72,8 @@ try:
         load_overlap_manifest,
         load_safe_weights,
         main as trainer_main,
+        parse_args,
+        run_smoke_test,
         warp_perspective_3x3_torch,
     )
 except ImportError:
@@ -74,6 +83,8 @@ except ImportError:
         BlurDownsample2d,
         BlurUpsample2d,
         CalibratedBeerLambertHead,
+        MultiScaleConvolutionalSWDLoss,
+        OptionalOpenPFMSWDLoss,
         OverlapStochasticBridgeNet,
         PixelLayerNorm2d,
         SyntheticHistologySmokeDataset,
@@ -82,7 +93,12 @@ except ImportError:
         TrackATrainer,
         UnbalancedSinkhornOTCoupler,
         apply_stray_light_od_ceiling,
+        build_arg_parser,
+        build_ot_aligned_od_target,
+        compute_2d_hessian_eigenvalues,
+        compute_anti_worm_morphology_loss,
         compute_glass_and_stray_light_loss,
+        compute_heme_exclusion_loss,
         compute_multiview_overlap_loss,
         compute_shortcut_self_consistency_loss,
         contained_path,
@@ -91,6 +107,8 @@ except ImportError:
         load_overlap_manifest,
         load_safe_weights,
         main as trainer_main,
+        parse_args,
+        run_smoke_test,
         warp_perspective_3x3_torch,
     )
 
@@ -607,6 +625,270 @@ class TestTrackABridge(unittest.TestCase):
             self.assertEqual(int(res["val_summary"]["step"]), 3)
             best_ckpt = torch.load(Path(tmp) / "checkpoints" / "best_safe_weights.pt", map_location="cpu", weights_only=True)
             self.assertIn(int(best_ckpt["step"]), (2, 3))
+
+    def test_wave4_crypt_goblet_vacuole_preservation_and_worm_ridge_suppression(self) -> None:
+        # Synthetic 128x128 circular intestinal crypt with round mucin goblet vacuoles + basal nuclei
+        sz = 128
+        yy, xx = np.mgrid[0:sz, 0:sz].astype(np.float32)
+        cy, cx = 64.0, 64.0
+        rad = np.sqrt((yy - cy) ** 2 + (xx - cx) ** 2)
+
+        # Continuous pale-gray brightfield tissue background (~0.48) inside circular lamina propria (r <= 56)
+        # surrounded by neutral slide glass (~0.75) outside
+        img = np.full((sz, sz, 3), 0.75, dtype=np.float32)
+        tissue_disk = rad <= 56.0
+        img[tissue_disk] = 0.50
+
+        # Central open crypt lumen (r <= 11) + 4 circular goblet mucin vacuoles (r = 6.5) around crypt ring
+        vac_mask = rad <= 11.0
+        goblet_centers = [(64.0, 39.0, 6.5), (64.0, 89.0, 6.5), (39.0, 64.0, 6.5), (89.0, 64.0, 6.5)]
+        for gy, gx, gr in goblet_centers:
+            vac_mask |= ((yy - gy) ** 2 + (xx - gx) ** 2) <= (gr * gr)
+        img[vac_mask] = 0.74
+
+        # 8 compact basal nuclei (r = 3.5) near outer crypt rim
+        nuc_mask = np.zeros((sz, sz), dtype=bool)
+        for k in range(8):
+            ang = k * (2.0 * np.pi / 8.0) + 0.35
+            ny = cy + 44.0 * np.sin(ang)
+            nx = cx + 44.0 * np.cos(ang)
+            d2 = (yy - ny) ** 2 + (xx - nx) ** 2
+            blob = np.exp(-d2 / (2.0 * 3.0 ** 2))
+            img = np.clip(img - 0.22 * blob[..., None], 0.05, 0.98)
+            nuc_mask |= d2 <= 9.0
+
+        x_m11 = torch.from_numpy(img).permute(2, 0, 1).unsqueeze(0) * 2.0 - 1.0
+        cond = extract_physical_gland_conditioning(x_m11, mag="10X")
+
+        # Goblet vacuoles & central lumen must stay cleanly detected and gated to near-zero OD
+        vac_t = torch.from_numpy(vac_mask).unsqueeze(0).unsqueeze(0)
+        stroma_mask = tissue_disk & (~vac_mask) & (~nuc_mask)
+        stroma_t = torch.from_numpy(stroma_mask).unsqueeze(0).unsqueeze(0)
+
+        lumen_on_vac = float(cond["m_lumen_clean"][vac_t].mean().item())
+        self.assertGreater(lumen_on_vac, 0.45)
+
+        # Build realistic coupled real-H&E concentration target (65% rose-pink stroma, 25% dark-plum nuclei)
+        c1_ref = torch.zeros((1, 2, sz, sz), dtype=torch.float32)
+        c1_ref[:, 0:1] = 0.10 * torch.from_numpy(stroma_mask.astype(np.float32)) + 0.65 * torch.from_numpy(
+            nuc_mask.astype(np.float32)
+        )
+        c1_ref[:, 1:2] = 0.42 * torch.from_numpy((stroma_mask | nuc_mask).astype(np.float32))
+        c1_tgt = build_ot_aligned_od_target(cond, c1_ref, z_latent=None)
+
+        # 1. Vacuoles stay clean pale/white (low C_H, C_E) instead of ringed by DoG purple ridges
+        vac_od_mean = float((c1_tgt[:, 0:1][vac_t] + c1_tgt[:, 1:2][vac_t]).mean().item())
+        self.assertLess(vac_od_mean, 0.20)
+        # 2. Continuous stroma preserves smooth rose-pink Eosin balance (never bleached white)
+        stroma_ce = float(c1_tgt[:, 1:2][stroma_t].mean().item())
+        stroma_pink_frac = float((c1_tgt[:, 1:2][stroma_t] > c1_tgt[:, 0:1][stroma_t]).float().mean().item())
+        self.assertGreater(stroma_ce, 0.20)
+        self.assertGreater(stroma_pink_frac, 0.55)
+
+        # 3. Anti-worm morphology loss strictly penalizes 1D Turing sinusoidal worms MORE than compact blobs
+        t_y, t_x = torch.meshgrid(
+            torch.arange(64, dtype=torch.float32), torch.arange(64, dtype=torch.float32), indexing="ij"
+        )
+        worms_ch = (0.45 + 0.35 * torch.sin(2.0 * np.pi * t_x / 14.0)).view(1, 1, 64, 64)
+        blobs_ch = torch.full((1, 1, 64, 64), 0.10, dtype=torch.float32)
+        for by in (16.0, 32.0, 48.0):
+            for bx in (16.0, 32.0, 48.0):
+                blobs_ch = blobs_ch + 0.70 * torch.exp(-((t_y - by) ** 2 + (t_x - bx) ** 2) / (2.0 * 3.0 ** 2)).view(
+                    1, 1, 64, 64
+                )
+        ce_uni = torch.full((1, 1, 64, 64), 0.40, dtype=torch.float32)
+        tau_64 = torch.ones((1, 1, 64, 64), dtype=torch.float32)
+        c_worms = torch.cat([worms_ch, ce_uni], dim=1).requires_grad_(True)
+        c_blobs = torch.cat([blobs_ch, ce_uni], dim=1)
+        l_worms, m_worms = compute_anti_worm_morphology_loss(c_worms, c_blobs, tau_64, mag="10X")
+        l_blobs, m_blobs = compute_anti_worm_morphology_loss(c_blobs, c_blobs, tau_64, mag="10X")
+        self.assertGreater(m_worms["loss_morph_ridge"], m_blobs["loss_morph_ridge"] + 0.05)
+        self.assertGreater(float(l_worms.item()), float(l_blobs.item()))
+        l_worms.backward()
+        self.assertIsNotNone(c_worms.grad)
+        self.assertTrue(bool(torch.isfinite(c_worms.grad).all().item()))
+
+        # 4. 4-scale (4, 8, 16, 32) Patch-SWD activates crypt-scale bank_32_sub4 cleanly
+        ms_swd = MultiScaleConvolutionalSWDLoss(num_projections=16, max_tokens=256)
+        self.assertEqual(ms_swd.scales, (4, 8, 16, 32))
+        self.assertTrue(hasattr(ms_swd, "bank_32_sub4"))
+        c_worms_det = c_worms.detach().clone().requires_grad_(True)
+        l_swd_diff = ms_swd(c_worms_det, c_blobs, m_tissue_pred=tau_64, m_tissue_tgt=tau_64)
+        l_swd_same = ms_swd(c_blobs, c_blobs, m_tissue_pred=tau_64, m_tissue_tgt=tau_64)
+        self.assertGreater(float(l_swd_diff.item()), float(l_swd_same.item()) + 1e-3)
+        l_swd_diff.backward()
+        self.assertIsNotNone(c_worms_det.grad)
+
+    def test_wave4_anucleate_rbc_heme_suppresses_ch_and_routes_to_eosin(self) -> None:
+        sz = 96
+        yy, xx = np.mgrid[0:sz, 0:sz].astype(np.float32)
+        img = np.full((sz, sz, 3), 0.74, dtype=np.float32)
+
+        # Extravasated biconcave anucleate RBC discs (strong green/blue hemoglobin Q-band absorption)
+        rbc_mask = np.zeros((sz, sz), dtype=bool)
+        for cy, cx, r in ((28.0, 30.0, 6.2), (34.0, 56.0, 6.0), (62.0, 34.0, 6.0), (66.0, 62.0, 6.2)):
+            dist = np.sqrt((yy - cy) ** 2 + (xx - cx) ** 2)
+            disc = dist <= r
+            img[disc] = np.array([0.65, 0.41, 0.34], dtype=np.float32)
+            rbc_mask |= disc
+
+        # Control achromatic dark nucleus (equal RGB optical attenuation -> zero delta_heme)
+        nuc_mask = ((yy - 48.0) ** 2 + (xx - 78.0) ** 2) <= 25.0
+        img[nuc_mask] = np.array([0.34, 0.34, 0.34], dtype=np.float32)
+
+        x_m11 = torch.from_numpy(img).permute(2, 0, 1).unsqueeze(0) * 2.0 - 1.0
+        cond = extract_physical_gland_conditioning(x_m11, mag="10X")
+        rbc_t = torch.from_numpy(rbc_mask).unsqueeze(0).unsqueeze(0)
+        nuc_t = torch.from_numpy(nuc_mask).unsqueeze(0).unsqueeze(0)
+
+        self.assertGreater(float(cond["m_rbc"][rbc_t].mean().item()), 0.90)
+        self.assertLess(float(cond["m_rbc"][nuc_t].mean().item()), 0.05)
+
+        # Model posterior inference suppresses C_H -> ~0 on RBCs and routes to eosinophilic C_E
+        model = OverlapStochasticBridgeNet(mag="10X", base_ch=16, latent_ch=4, default_nfe=2).eval()
+        with torch.no_grad():
+            post = model.sample_posterior_detailed(x_m11, num_samples=4, nfe=2, seed=2026)
+        ch_pred = post["mean_conc"][:, 0:1]
+        ce_pred = post["mean_conc"][:, 1:2]
+        self.assertLess(float(ch_pred[rbc_t].mean().item()), 0.05)
+        self.assertGreater(float(ce_pred[rbc_t].mean().item()), 0.35)
+
+        # Differentiable L_heme pushes false-positive purple RBC predictions down in C_H and up in C_E
+        c_false_purple = torch.cat(
+            [torch.full((1, 1, sz, sz), 0.70), torch.full((1, 1, sz, sz), 0.05)], dim=1
+        ).requires_grad_(True)
+        l_heme = compute_heme_exclusion_loss(c_false_purple, cond["delta_heme"], cond["m_rbc"])
+        self.assertGreater(float(l_heme.item()), 0.50)
+        l_heme.backward()
+        self.assertIsNotNone(c_false_purple.grad)
+        self.assertGreater(float(c_false_purple.grad[:, 0:1][rbc_t].mean().item()), 0.0)
+        self.assertLess(float(c_false_purple.grad[:, 1:2][rbc_t].mean().item()), 0.0)
+
+        # LAW-04 guard: OptionalOpenPFMSWDLoss rejects non-allowlisted external evaluation judge
+        dummy_teacher = nn.Linear(3, 3)
+        with self.assertRaises(ValueError):
+            OptionalOpenPFMSWDLoss(teacher=dummy_teacher, teacher_name="sealed_external_judge")
+
+    def test_wave4_mc_var_non_zero_grad_latent_target_and_yaml_ema_resume(self) -> None:
+        torch.manual_seed(2026)
+        model = OverlapStochasticBridgeNet(mag="10X", base_ch=16, latent_ch=4, default_nfe=2).train()
+        batch = _make_tiny_batch(batch_size=2, patch_size=64)
+        cond = extract_physical_gland_conditioning(batch["unstained"], mag="10X")
+        ch_y, ce_y = deconvolve_ctump_od((batch["he"] * 0.5 + 0.5).clamp(0.0, 1.0), mag="10X")
+        c1_y = torch.cat([ch_y, ce_y], dim=1)
+
+        # 1. GENOT-style latent-coupled target varies across z draws on tissue while staying 0 on glass
+        z1 = model.sample_latent(2, (64, 64), device=c1_y.device)
+        z2 = model.sample_latent(2, (64, 64), device=c1_y.device)
+        t1 = build_ot_aligned_od_target(cond, c1_y, z_latent=z1)
+        t2 = build_ot_aligned_od_target(cond, c1_y, z_latent=z2)
+        tis = cond["tau_gate"] > 0.5
+        self.assertGreater(float((t1 - t2).abs().mean(dim=1, keepdim=True)[tis].mean().item()), 0.005)
+        gl = cond["m_glass"] > 0.9
+        if int(gl.sum().item()) >= 16:
+            self.assertLess(float((t1[:, 0:1] + t1[:, 1:2])[gl].max().item()), 1e-4)
+
+        # 2. End-to-end L_mvo backward delivers non-zero finite gradients to z_inj_* and uncertainty_head
+        post_a = model.sample_posterior_detailed(batch["overlap_a"], num_samples=2, nfe=2)
+        post_b = model.sample_posterior_detailed(batch["overlap_b"], num_samples=2, nfe=2)
+        loss_mvo, mvo_m = compute_multiview_overlap_loss(
+            mu_a=post_a["mean_conc"],
+            var_a=post_a["od_epistemic_variance_map"],
+            tau_a=post_a["tau_gate"],
+            mu_b=post_b["mean_conc"],
+            var_b=post_b["od_epistemic_variance_map"],
+            tau_b=post_b["tau_gate"],
+            H_a_to_b=batch["H_a_to_b"],
+            mc_var_a=post_a["mc_var_od"],
+            mc_var_b=post_b["mc_var_od"],
+            base_var_a=post_a["base_var_od"],
+            base_var_b=post_b["base_var_od"],
+            num_mc_samples=2,
+        )
+        loss_mvo.backward()
+        self.assertGreater(mvo_m["loss_mvo_mc_cal"], 0.0)
+        z_inj_grad = float(model.z_inj_1_4.proj[-1].weight.grad.abs().mean().item())
+        unc_grad = float(model.uncertainty_head.out_conv.bias.grad.abs().mean().item())
+        self.assertGreater(z_inj_grad, 0.0)
+        self.assertGreater(unc_grad, 0.0)
+
+        # 3. YAML config wiring + CLI override precedence
+        repo_root = Path(__file__).resolve().parent.parent
+        yaml_p = repo_root / "configs" / "track_a_stochastic_bridge.yaml"
+        self.assertTrue(yaml_p.is_file())
+        self.assertIsNotNone(build_arg_parser())
+        cfg_yaml = parse_args(["--config", str(yaml_p), "--lr", "0.00012"])
+        self.assertEqual(cfg_yaml.base_ch, 48)
+        self.assertAlmostEqual(cfg_yaml.w_vel, 0.85, places=6)
+        self.assertAlmostEqual(cfg_yaml.w_od_dist, 3.00, places=6)
+        self.assertAlmostEqual(cfg_yaml.w_morph, 0.75, places=6)
+        self.assertAlmostEqual(cfg_yaml.w_heme, 1.50, places=6)
+        self.assertAlmostEqual(cfg_yaml.w_mvo, 0.85, places=6)
+        self.assertAlmostEqual(cfg_yaml.lr, 0.00012, places=6)
+
+        # 4. EMA num_updates & best_val_score persist across resume + run_smoke_test hook works
+        with tempfile.TemporaryDirectory() as tmp:
+            res_s = run_smoke_test(out_dir=tmp, steps=2, batch_size=2, seed=2026, device="cpu")
+            self.assertEqual(res_s["steps_completed"], 2)
+            ckpt_last = torch.load(Path(tmp) / "checkpoints" / "last.pt", map_location="cpu", weights_only=True)
+            self.assertEqual(int(ckpt_last["ema_num_updates"]), 2)
+            self.assertIn("val_worm_ridge_index", res_s["val_summary"])
+            self.assertIn("val_base_to_mc_ratio", res_s["val_summary"])
+
+            trainer_res = TrackATrainer(
+                TrackATrainConfig(
+                    out_dir=tmp,
+                    iters=3,
+                    batch_size=2,
+                    patch_size=64,
+                    base_ch=16,
+                    save_every=1,
+                    val_every=1,
+                    resume="auto",
+                    device="cpu",
+                )
+            )
+            self.assertEqual(trainer_res.ema.num_updates, 2)
+            self.assertTrue(np.isfinite(trainer_res.best_val_score))
+
+    def test_wave4_strict_checkpoint_load_step_5000_archive(self) -> None:
+        repo_root = Path(__file__).resolve().parent.parent
+        rel_sub = Path("weights_archive") / "lvtn_trust_calibrated_2026" / "track_a_stochastic_bridge_10x" / "safe_weights_step_005000.pt"
+        candidates = [
+            repo_root / rel_sub,
+            repo_root.parent.parent / rel_sub,
+            Path.home() / "Desktop" / "CTU_P" / rel_sub,
+        ]
+        ckpt_path = next((p for p in candidates if p.is_file()), None)
+        if ckpt_path is None:
+            # CI fallback when mirrored archive binaries are not mounted: verify strict load via temp roundtrip
+            with tempfile.TemporaryDirectory() as tmp:
+                run_smoke_test(out_dir=tmp, steps=1, batch_size=2, seed=2026, device="cpu")
+                model_rt, ckpt_rt = load_safe_weights(
+                    Path(tmp) / "checkpoints" / "best_safe_weights.pt", use_ema=True, map_location="cpu"
+                )
+                self.assertEqual(int(ckpt_rt["step"]), 1)
+                self.assertGreater(sum(p.numel() for p in model_rt.parameters()), 0)
+            return
+
+        model, raw = load_safe_weights(ckpt_path, use_ema=True, map_location="cpu")
+        model.eval()
+        self.assertEqual(int(raw["step"]), 5000)
+        self.assertEqual(len(model.state_dict()), 184)
+
+        # Verify strict-loaded step 5000 checkpoint suppresses anucleate RBC C_H FP via physical heme gate
+        sz = 64
+        yy, xx = np.mgrid[0:sz, 0:sz].astype(np.float32)
+        rbc_img = np.full((sz, sz, 3), 0.74, dtype=np.float32)
+        rbc_mask = ((yy - 32.0) ** 2 + (xx - 32.0) ** 2) <= 36.0
+        rbc_img[rbc_mask] = np.array([0.65, 0.41, 0.34], dtype=np.float32)
+        x_rbc = torch.from_numpy(rbc_img).permute(2, 0, 1).unsqueeze(0) * 2.0 - 1.0
+        with torch.no_grad():
+            post = model.sample_posterior_detailed(x_rbc, num_samples=2, nfe=1, seed=2026)
+        self.assertTrue(bool(torch.isfinite(post["mean_he_rgb"]).all().item()))
+        rbc_t = torch.from_numpy(rbc_mask).unsqueeze(0).unsqueeze(0)
+        self.assertLess(float(post["mean_conc"][:, 0:1][rbc_t].mean().item()), 0.05)
+        self.assertGreater(float(post["mean_conc"][:, 1:2][rbc_t].mean().item()), 0.35)
 
 
 if __name__ == "__main__":

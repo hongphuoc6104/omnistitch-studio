@@ -161,6 +161,87 @@ def _call_with_supported_kwargs(fn: Any, kwargs: Mapping[str, Any]) -> Any:
     return fn(**filtered)
 
 
+def _normalize_teachers_arg(raw: Any) -> Optional[str]:
+    """Normalize teacher list or comma-separated string into a clean CSV string."""
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        toks = [t.strip() for t in raw.split(",") if t.strip()]
+        return ",".join(toks) if toks else None
+    if isinstance(raw, Sequence):
+        toks = [str(t).strip() for t in raw if str(t).strip()]
+        return ",".join(toks) if toks else None
+    return None
+
+
+def _supported_cli_options(trainer_mod: Any, track_key: str) -> set[str]:
+    """Discover supported CLI option flags on a track trainer module without invoking it."""
+    build_parser = getattr(trainer_mod, "build_arg_parser", None)
+    if callable(build_parser):
+        try:
+            parser = build_parser()
+            opts: set[str] = set()
+            for action in getattr(parser, "_actions", ()):
+                for opt in getattr(action, "option_strings", ()):
+                    opts.add(str(opt))
+            if opts:
+                return opts
+        except Exception:
+            pass
+    # Fallback option registry when a track module builds its parser inside parse_args()
+    defaults: Dict[str, set[str]] = {
+        "a": {
+            "--out-dir",
+            "--seed",
+            "--smoke-test",
+            "--iters",
+            "--batch-size",
+            "--data-root",
+            "--patient-manifest",
+            "--cohort-manifest",
+            "--manifest",
+            "--overlap-manifest",
+            "--resume",
+            "--lr",
+            "--save-every",
+            "--val-every",
+            "--patch-size",
+        },
+        "b": {
+            "--out-dir",
+            "--seed",
+            "--smoke-test",
+            "--iters",
+            "--batch-size",
+            "--data-root",
+            "--manifest",
+            "--overlap-manifest",
+            "--resume",
+            "--save-every",
+            "--patch-size",
+        },
+        "c": {
+            "--out-dir",
+            "--seed",
+            "--smoke-test",
+            "--iters",
+            "--batch-size",
+            "--data-root",
+            "--patient-manifest",
+            "--overlap-manifest",
+            "--resume",
+            "--lr",
+            "--save-every",
+            "--val-every",
+            "--conformal-alpha",
+            "--teachers",
+            "--variant",
+            "--crop-size",
+        },
+    }
+    return set(defaults.get(track_key, set()))
+
+
 def dispatch_track(
     track: str,
     *,
@@ -170,7 +251,15 @@ def dispatch_track(
     epochs: Optional[int] = None,
     steps: Optional[int] = None,
     batch_size: Optional[int] = None,
+    lr: Optional[float] = None,
+    val_every: Optional[int] = None,
+    save_every: Optional[int] = None,
+    conformal_alpha: Optional[float] = None,
+    teachers: Optional[Union[str, Sequence[str]]] = None,
+    variant: Optional[str] = None,
+    crop_size: Optional[int] = None,
     data_root: Optional[str] = None,
+    patient_manifest: Optional[str] = None,
     overlap_manifest: Optional[str] = None,
     resume: Optional[str] = None,
     seed: int = 2026,
@@ -191,7 +280,11 @@ def dispatch_track(
     trainer_mod = importlib.import_module(f"{pkg_name}.trainer")
 
     resolved_device = resolve_device(device)
-    train_cfg = dict(config.get("training", {}))
+    train_cfg = dict(config.get("training", {})) if isinstance(config.get("training"), Mapping) else {}
+    model_cfg = dict(config.get("model", {})) if isinstance(config.get("model"), Mapping) else {}
+    eval_cfg = dict(config.get("evaluation", {})) if isinstance(config.get("evaluation"), Mapping) else {}
+    data_cfg = dict(config.get("data", {})) if isinstance(config.get("data"), Mapping) else {}
+
     eff_steps = (
         int(steps)
         if steps is not None
@@ -207,6 +300,63 @@ def dispatch_track(
         if batch_size is not None
         else (2 if smoke_test else int(train_cfg.get("batch_size", 8)))
     )
+    eff_lr: Optional[float] = (
+        float(lr)
+        if lr is not None
+        else (float(train_cfg["lr"]) if train_cfg.get("lr") is not None else None)
+    )
+    eff_val_every: Optional[int] = (
+        int(val_every)
+        if val_every is not None
+        else (int(train_cfg["val_every"]) if train_cfg.get("val_every") is not None else None)
+    )
+    eff_save_every: Optional[int] = (
+        int(save_every)
+        if save_every is not None
+        else (int(train_cfg["save_every"]) if train_cfg.get("save_every") is not None else None)
+    )
+    eff_conformal_alpha: Optional[float] = (
+        float(conformal_alpha)
+        if conformal_alpha is not None
+        else (
+            float(eval_cfg["conformal_alpha"])
+            if eval_cfg.get("conformal_alpha") is not None
+            else None
+        )
+    )
+    raw_teachers = (
+        teachers
+        if teachers is not None
+        else (model_cfg.get("frozen_pfm_teachers") or model_cfg.get("teachers"))
+    )
+    eff_teachers: Optional[str] = _normalize_teachers_arg(raw_teachers)
+    eff_variant: Optional[str] = (
+        str(variant).strip()
+        if variant is not None and str(variant).strip()
+        else (
+            str(model_cfg["variant"]).strip()
+            if (not smoke_test and model_cfg.get("variant") is not None and str(model_cfg["variant"]).strip())
+            else None
+        )
+    )
+    eff_crop_size: Optional[int] = (
+        int(crop_size)
+        if crop_size is not None
+        else (
+            int(data_cfg["crop_size"])
+            if (not smoke_test and data_cfg.get("crop_size") is not None)
+            else None
+        )
+    )
+    eff_patient_manifest: Optional[str] = (
+        str(patient_manifest)
+        if patient_manifest
+        else (
+            str(data_cfg["patient_manifest"])
+            if data_cfg.get("patient_manifest")
+            else None
+        )
+    )
 
     call_kwargs: Dict[str, Any] = {
         "config": config,
@@ -217,7 +367,15 @@ def dispatch_track(
         "iters": eff_steps,
         "max_steps": eff_steps,
         "batch_size": eff_batch,
+        "lr": eff_lr,
+        "val_every": eff_val_every,
+        "save_every": eff_save_every,
+        "conformal_alpha": eff_conformal_alpha,
+        "teachers": eff_teachers,
+        "variant": eff_variant,
+        "crop_size": eff_crop_size,
         "data_root": data_root,
+        "patient_manifest": eff_patient_manifest,
         "overlap_manifest": overlap_manifest,
         "resume": resume,
         "seed": int(seed),
@@ -248,17 +406,49 @@ def dispatch_track(
             raise RuntimeError(
                 f"Track module {pkg_name}.trainer exposes no runnable entrypoint"
             )
+        supported_opts = _supported_cli_options(trainer_mod, t_key)
         cli_argv = ["--out-dir", str(out_dir), "--seed", str(seed)]
         if smoke_test:
             cli_argv.append("--smoke-test")
+            if steps is not None and "--iters" in supported_opts:
+                cli_argv.extend(["--iters", str(eff_steps)])
+            if batch_size is not None and "--batch-size" in supported_opts:
+                cli_argv.extend(["--batch-size", str(eff_batch)])
         else:
-            cli_argv.extend(["--iters", str(eff_steps), "--batch-size", str(eff_batch)])
-        if data_root:
+            if "--iters" in supported_opts:
+                cli_argv.extend(["--iters", str(eff_steps)])
+            if "--batch-size" in supported_opts:
+                cli_argv.extend(["--batch-size", str(eff_batch)])
+        if data_root and "--data-root" in supported_opts:
             cli_argv.extend(["--data-root", str(data_root)])
-        if overlap_manifest:
+        if eff_patient_manifest:
+            if "--patient-manifest" in supported_opts:
+                cli_argv.extend(["--patient-manifest", str(eff_patient_manifest)])
+            elif "--manifest" in supported_opts:
+                cli_argv.extend(["--manifest", str(eff_patient_manifest)])
+            elif "--cohort-manifest" in supported_opts:
+                cli_argv.extend(["--cohort-manifest", str(eff_patient_manifest)])
+        if overlap_manifest and "--overlap-manifest" in supported_opts:
             cli_argv.extend(["--overlap-manifest", str(overlap_manifest)])
-        if resume:
+        if resume and "--resume" in supported_opts:
             cli_argv.extend(["--resume", str(resume)])
+        if eff_lr is not None and "--lr" in supported_opts:
+            cli_argv.extend(["--lr", str(eff_lr)])
+        if eff_val_every is not None and "--val-every" in supported_opts:
+            cli_argv.extend(["--val-every", str(eff_val_every)])
+        if eff_save_every is not None and "--save-every" in supported_opts:
+            cli_argv.extend(["--save-every", str(eff_save_every)])
+        if eff_conformal_alpha is not None and "--conformal-alpha" in supported_opts:
+            cli_argv.extend(["--conformal-alpha", str(eff_conformal_alpha)])
+        if eff_teachers is not None and "--teachers" in supported_opts:
+            cli_argv.extend(["--teachers", str(eff_teachers)])
+        if eff_variant is not None and "--variant" in supported_opts:
+            cli_argv.extend(["--variant", str(eff_variant)])
+        if eff_crop_size is not None:
+            if "--crop-size" in supported_opts:
+                cli_argv.extend(["--crop-size", str(eff_crop_size)])
+            elif "--patch-size" in supported_opts:
+                cli_argv.extend(["--patch-size", str(eff_crop_size)])
         result = cli_fn(cli_argv)
 
     elapsed = round(time.perf_counter() - t0, 4)
@@ -272,6 +462,14 @@ def dispatch_track(
         "steps": eff_steps,
         "epochs": eff_epochs,
         "batch_size": eff_batch,
+        "lr": eff_lr,
+        "val_every": eff_val_every,
+        "save_every": eff_save_every,
+        "conformal_alpha": eff_conformal_alpha,
+        "teachers": eff_teachers,
+        "variant": eff_variant,
+        "crop_size": eff_crop_size,
+        "patient_manifest": eff_patient_manifest,
         "elapsed_sec": elapsed,
         "result": result if isinstance(result, Mapping) else {"status": str(result)},
     }
@@ -306,7 +504,33 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--epochs", type=int, default=None, help="Override training epochs")
     parser.add_argument("--steps", type=int, default=None, help="Override optimization steps")
     parser.add_argument("--batch-size", type=int, default=None, help="Override batch size")
+    parser.add_argument("--lr", type=float, default=None, help="Override learning rate")
+    parser.add_argument("--val-every", type=int, default=None, help="Override periodic validation interval")
+    parser.add_argument("--save-every", type=int, default=None, help="Override checkpoint save interval")
+    parser.add_argument("--conformal-alpha", type=float, default=None, help="Override conformal risk target alpha")
+    parser.add_argument(
+        "--teachers",
+        type=str,
+        default=None,
+        help="Comma-separated frozen PFM teachers (e.g. kaiko_vitb8,ctranspath)",
+    )
+    parser.add_argument(
+        "--variant",
+        type=str,
+        default=None,
+        help="Model capacity variant (e.g. tiny, small, base for Track C)",
+    )
+    parser.add_argument("--crop-size", type=int, default=None, help="Override native crop/patch size")
     parser.add_argument("--data-root", type=str, default=None, help="Path to unpacked cohort root")
+    parser.add_argument(
+        "--patient-manifest",
+        "--manifest",
+        "--cohort-manifest",
+        dest="patient_manifest",
+        type=str,
+        default=None,
+        help="Path to patient-disjoint cohort split manifest JSON",
+    )
     parser.add_argument(
         "--overlap-manifest",
         type=str,
@@ -344,7 +568,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         epochs=args.epochs,
         steps=args.steps,
         batch_size=args.batch_size,
+        lr=args.lr,
+        val_every=args.val_every,
+        save_every=args.save_every,
+        conformal_alpha=args.conformal_alpha,
+        teachers=args.teachers,
+        variant=args.variant,
+        crop_size=args.crop_size,
         data_root=args.data_root,
+        patient_manifest=args.patient_manifest,
         overlap_manifest=args.overlap_manifest,
         resume=args.resume,
         seed=int(args.seed),

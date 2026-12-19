@@ -34,7 +34,11 @@ from .models import (
     RARE_GRANULOCYTE_INDICES,
     warp_feature_homography_3x3,
 )
-from .optics_sim2real import CTUMP_OPTICS_PROFILES, STRAY_LIGHT_OD_CEILING
+from .optics_sim2real import (
+    CTUMP_OPTICS_PROFILES,
+    STRAY_LIGHT_OD_CEILING,
+    apply_gaussian_blur,
+)
 
 
 def compute_2d_fft_log_psd_loss(
@@ -81,6 +85,418 @@ def compute_2d_fft_log_psd_loss(
             valid_a += 1
 
     return rad_loss / max(valid_r, 1) + 0.5 * ang_loss / max(valid_a, 1)
+
+
+def _safe_quantile_1d(vals: torch.Tensor, q: torch.Tensor, max_elems: int = 8192) -> torch.Tensor:
+    """Compute quantiles on a 1D FP32 tensor with deterministic stride subsampling for speed & safety."""
+    flat = vals.float().reshape(-1)
+    n = int(flat.numel())
+    if n == 0:
+        return torch.zeros_like(q)
+    if n > max_elems:
+        step = max(1, n // max_elems)
+        flat = flat[::step][:max_elems]
+    return torch.quantile(flat, q)
+
+
+def _sobel_grad_mag_torch(x: torch.Tensor) -> torch.Tensor:
+    """Compute FP32 Sobel gradient magnitude `||nabla x||_2` for `(B, 1, H, W)` tensor."""
+    xf = x.float()
+    sx = torch.tensor(
+        [[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]],
+        device=xf.device,
+        dtype=torch.float32,
+    ).view(1, 1, 3, 3) / 8.0
+    sy = sx.transpose(-1, -2)
+    xp = F.pad(xf, (1, 1, 1, 1), mode="reflect")
+    gx = F.conv2d(xp, sx)
+    gy = F.conv2d(xp, sy)
+    return torch.sqrt(gx * gx + gy * gy + 1e-8)
+
+
+def _laplacian_ksize3_torch(x: torch.Tensor) -> torch.Tensor:
+    """Exact OpenCV `cv2.Laplacian(..., ksize=3)` stencil `[[2,0,2],[0,-8,0],[2,0,2]]` (Invariant #2)."""
+    xf = x.float()
+    kern = torch.tensor(
+        [[2.0, 0.0, 2.0], [0.0, -8.0, 0.0], [2.0, 0.0, 2.0]],
+        device=xf.device,
+        dtype=torch.float32,
+    ).view(1, 1, 3, 3)
+    return F.conv2d(F.pad(xf, (1, 1, 1, 1), mode="reflect"), kern)
+
+
+def compute_stage1_contrast_loss(
+    synth_01: torch.Tensor,
+    real_01: torch.Tensor,
+    synth_mask: Optional[torch.Tensor] = None,
+    real_mask: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Match Stage-1 multi-scale high-pass scattering std & 32-quantile dry-OD against real CTUMP THO."""
+    s = synth_01.float().clamp(0.0, 1.0)
+    r = real_01.float().clamp(0.0, 1.0)
+    lum_s = 0.299 * s[:, 0:1] + 0.587 * s[:, 1:2] + 0.114 * s[:, 2:3]
+    lum_r = 0.299 * r[:, 0:1] + 0.587 * r[:, 1:2] + 0.114 * r[:, 2:3]
+
+    ms = torch.ones_like(lum_s) if synth_mask is None else synth_mask.float().clamp(0.0, 1.0)
+    mr = torch.ones_like(lum_r) if real_mask is None else real_mask.float().clamp(0.0, 1.0)
+    ms_den = ms.sum().clamp(min=1.0)
+    mr_den = mr.sum().clamp(min=1.0)
+
+    hp_loss = torch.tensor(0.0, device=s.device, dtype=torch.float32)
+    for sigma in (1.2, 3.5):
+        hp_s = lum_s - apply_gaussian_blur(lum_s, sigma)
+        hp_r = lum_r - apply_gaussian_blur(lum_r, sigma)
+        mu_s = (hp_s * ms).sum() / ms_den
+        mu_r = (hp_r * mr).sum() / mr_den
+        std_s = torch.sqrt(((hp_s - mu_s).pow(2) * ms).sum() / ms_den + 1e-6)
+        std_r = torch.sqrt(((hp_r - mu_r).pow(2) * mr).sum() / mr_den + 1e-6)
+        hp_loss = hp_loss + F.l1_loss(std_s, std_r)
+
+    od_s = F.relu(-torch.log10(((lum_s + 0.02) / (0.755 + 0.02)).clamp(min=1e-4)))
+    od_r = F.relu(-torch.log10(((lum_r + 0.02) / (0.755 + 0.02)).clamp(min=1e-4)))
+    sel_s = ms > 0.35
+    sel_r = mr > 0.35
+    vals_s = od_s[sel_s] if int(sel_s.sum().item()) >= 16 else od_s.reshape(-1)
+    vals_r = od_r[sel_r] if int(sel_r.sum().item()) >= 16 else od_r.reshape(-1)
+    qs = torch.linspace(0.02, 0.98, 32, device=s.device, dtype=torch.float32)
+    w1_od = F.l1_loss(_safe_quantile_1d(vals_s, qs), _safe_quantile_1d(vals_r, qs))
+    return hp_loss + w1_od
+
+
+class MultiScale2DChromaticPatchSWDLoss(nn.Module):
+    """Multiscale 2D `(C_H, C_E, 1.5*||nabla C_H||, 1.5*||nabla C_E||)` Patch-SWD + 2D marginals & polarity.
+
+    Replaces weak 1D/RGB SWD on real CTUMP Micro-Pass 2: jointly matches spatial patch structure,
+    edge sharpness, and bimodal `(C_H, C_E, C_H - C_E)` polarity against white-balanced real 10X H&E,
+    directly penalizing monochromatic muddy purple collapse.
+    """
+
+    def __init__(
+        self,
+        patch_sizes: Tuple[int, ...] = (3, 7, 15),
+        num_projections: int = 48,
+        num_samples: int = 192,
+        grad_weight: float = 1.5,
+        marginal_weight: float = 0.5,
+    ) -> None:
+        super().__init__()
+        self.patch_sizes = tuple(int(k) for k in patch_sizes)
+        self.num_projections = int(num_projections)
+        self.num_samples = int(num_samples)
+        self.grad_weight = float(grad_weight)
+        self.marginal_weight = float(marginal_weight)
+
+    def _build_field(self, c_h: torch.Tensor, c_e: torch.Tensor) -> torch.Tensor:
+        ch = c_h.float().clamp(min=0.0, max=3.5)
+        ce = c_e.float().clamp(min=0.0, max=3.5)
+        gh = self.grad_weight * _sobel_grad_mag_torch(ch)
+        ge = self.grad_weight * _sobel_grad_mag_torch(ce)
+        return torch.cat([ch, ce, gh, ge], dim=1)
+
+    def _sample_projected_tokens(
+        self,
+        psi: torch.Tensor,
+        mask: Optional[torch.Tensor],
+        bank: torch.Tensor,
+        k: int,
+    ) -> torch.Tensor:
+        stride = max(1, k // 2)
+        proj = F.conv2d(psi, bank, stride=stride)  # (B, M, H', W')
+        tokens = proj.permute(0, 2, 3, 1).reshape(-1, bank.shape[0])
+        if mask is not None:
+            m_pool = F.avg_pool2d(mask.float(), kernel_size=k, stride=stride).reshape(-1)
+            fg_idx = torch.nonzero(m_pool >= 0.35, as_tuple=False).squeeze(-1)
+            if fg_idx.numel() >= 16:
+                tokens = tokens[fg_idx]
+        n = int(tokens.shape[0])
+        if n > self.num_samples:
+            perm = torch.randperm(n, device=tokens.device)[: self.num_samples]
+            tokens = tokens[perm]
+        return tokens
+
+    def forward(
+        self,
+        pred_ch: torch.Tensor,
+        pred_ce: torch.Tensor,
+        target_ch: torch.Tensor,
+        target_ce: torch.Tensor,
+        pred_mask: Optional[torch.Tensor] = None,
+        target_mask: Optional[torch.Tensor] = None,
+    ) -> Dict[str, torch.Tensor]:
+        device = pred_ch.device
+        psi_p = self._build_field(pred_ch, pred_ce)
+        psi_t = self._build_field(target_ch, target_ce).detach()
+        min_hw = min(psi_p.shape[-2], psi_p.shape[-1], psi_t.shape[-2], psi_t.shape[-1])
+
+        patch_loss = torch.tensor(0.0, device=device, dtype=torch.float32)
+        n_scales = 0
+        for k in self.patch_sizes:
+            if k > min_hw:
+                continue
+            bank = torch.randn(self.num_projections, 4, k, k, device=device, dtype=torch.float32)
+            bank = bank / bank.flatten(1).norm(dim=1).view(self.num_projections, 1, 1, 1).clamp(min=1e-6)
+            tok_p = self._sample_projected_tokens(psi_p, pred_mask, bank, k)
+            tok_t = self._sample_projected_tokens(psi_t, target_mask, bank, k)
+            n = min(int(tok_p.shape[0]), int(tok_t.shape[0]))
+            if n < 8:
+                continue
+            s_p = torch.sort(tok_p[:n], dim=0).values
+            s_t = torch.sort(tok_t[:n], dim=0).values
+            patch_loss = patch_loss + F.smooth_l1_loss(s_p, s_t, beta=0.03)
+            n_scales += 1
+
+        if n_scales > 0:
+            patch_loss = patch_loss / float(n_scales)
+
+        # 32-quantile 2D marginals + signed polarity (C_H - C_E) over tissue pixels.
+        ch_p = pred_ch.float()
+        ce_p = pred_ce.float()
+        ch_t = target_ch.float().detach()
+        ce_t = target_ce.float().detach()
+        if pred_mask is not None and int((pred_mask > 0.35).sum().item()) >= 16:
+            sp = pred_mask > 0.35
+            vp_h, vp_e = ch_p[sp], ce_p[sp]
+        else:
+            vp_h, vp_e = ch_p.reshape(-1), ce_p.reshape(-1)
+        if target_mask is not None and int((target_mask > 0.35).sum().item()) >= 16:
+            st = target_mask > 0.35
+            vt_h, vt_e = ch_t[st], ce_t[st]
+        else:
+            vt_h, vt_e = ch_t.reshape(-1), ce_t.reshape(-1)
+
+        qs = torch.linspace(0.02, 0.98, 32, device=device, dtype=torch.float32)
+        l_ch = F.l1_loss(_safe_quantile_1d(vp_h, qs), _safe_quantile_1d(vt_h, qs))
+        l_ce = F.l1_loss(_safe_quantile_1d(vp_e, qs), _safe_quantile_1d(vt_e, qs))
+        l_pol = F.l1_loss(_safe_quantile_1d(vp_h - vp_e, qs), _safe_quantile_1d(vt_h - vt_e, qs))
+        marg_loss = (l_ch + l_ce + l_pol) / 3.0
+
+        total = patch_loss + self.marginal_weight * marg_loss
+        return {
+            "swd_total": total,
+            "swd_patch": patch_loss,
+            "swd_marginal": marg_loss,
+            "swd_polarity": l_pol,
+        }
+
+
+class PanopticTwoToneChromaticCouplingLoss(nn.Module):
+    """Nuclear-coupled 2-tone H&E compartment separation + boundary-gated native 1:1 sharpness transport.
+
+    Enforces:
+    - Basophilic dark-plum `C_H` concentrated on predicted/optical nuclei (`M_nuc`, `C_H > C_E`),
+    - Translucent rose-pink `C_E` on non-nuclear, non-lumen cytoplasm/stroma (`M_stroma`, `C_H <= 0.10`),
+    - Clean pale/white goblet vacuoles & crypt lumina (`M_lum`: `C_H -> 0, C_E -> 0`),
+    - Zero Hematoxylin (`C_H -> 0`) on extravasated RBCs (`M_heme`),
+    - Boundary-gated native `1:1` log-LapVar sharpness matching real 10X H&E without stromal worm artifacts.
+    """
+
+    @staticmethod
+    def _optical_chromatin_prior(x_tho_01: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        xf = x_tho_01.float().clamp(0.0, 1.0)
+        lum = 0.299 * xf[:, 0:1] + 0.587 * xf[:, 1:2] + 0.114 * xf[:, 2:3]
+        t_clean = F.avg_pool2d(F.pad(lum, (1, 1, 1, 1), mode="reflect"), kernel_size=3, stride=1)
+        t_norm = ((t_clean + 0.02) / (0.755 + 0.02)).clamp(0.04, 1.05)
+        d_l = F.relu(-torch.log10(t_norm))
+        # Strict zero baseline on flat/bright stroma (dog <= 0.025 -> 0.0) so stromal pixels never
+        # leak into `M_nuc`, while localized dark chromatin condensations rise smoothly toward 1.0.
+        dog_od = apply_gaussian_blur(d_l, 1.0) - apply_gaussian_blur(d_l, 4.0)
+        s_nuc_opt = torch.tanh(18.0 * F.relu(dog_od - 0.025))
+        return t_norm, d_l, s_nuc_opt
+
+    def forward(
+        self,
+        mu_ch: torch.Tensor,
+        mu_ce: torch.Tensor,
+        virt_he_01: torch.Tensor,
+        inst_np_logit: torch.Tensor,
+        inst_bnd_logit: torch.Tensor,
+        gland_logits: torch.Tensor,
+        x_tho_01: torch.Tensor,
+        target_ch: torch.Tensor,
+        target_ce: torch.Tensor,
+        target_he_wb_01: torch.Tensor,
+        tissue_mask: torch.Tensor,
+        target_tissue_mask: torch.Tensor,
+        delta_heme_perp: Optional[torch.Tensor] = None,
+    ) -> Dict[str, torch.Tensor]:
+        ch = mu_ch.float()
+        ce = mu_ce.float()
+        m_tis = tissue_mask.float().clamp(0.0, 1.0).detach()
+        m_tgt = target_tissue_mask.float().clamp(0.0, 1.0).detach()
+
+        with torch.no_grad():
+            t_norm, d_l, s_nuc_opt = self._optical_chromatin_prior(x_tho_01)
+            p_np = torch.sigmoid(inst_np_logit.float())
+            p_gland_int = torch.sigmoid(gland_logits[:, 0:1].float())
+            p_gland_lum = torch.sigmoid(gland_logits[:, 1:2].float())
+            p_gland_wall = torch.sigmoid(gland_logits[:, 2:3].float())
+
+            # Margin-gate sigmoid probabilities (`<=0.15 -> 0.0`, `>=0.50 -> 1.0`) and use a strict
+            # zero-baseline transmittance ramp so low background sigmoid tails (~0.02-0.08 across 10x
+            # more stromal pixels) never leak nuclear `C_H` or lumen zero-OD penalties onto pink stroma!
+            p_np_gate = ((p_np - 0.15) / 0.35).clamp(0.0, 1.0)
+            p_lum_gate = ((p_gland_lum - 0.15) / 0.35).clamp(0.0, 1.0)
+            p_int_gate = ((p_gland_int - 0.25) / 0.40).clamp(0.0, 1.0)
+            bright_vac = torch.tanh(18.0 * F.relu(t_norm - 0.94))
+            m_lum = (torch.maximum(p_lum_gate, bright_vac * p_int_gate) * m_tis).clamp(0.0, 1.0)
+            if delta_heme_perp is not None:
+                m_heme = (delta_heme_perp.float() >= 0.05).float() * m_tis
+            else:
+                m_heme = torch.zeros_like(m_tis)
+            # Adaptive collapse-gated optical prior: bootstrap nuclear coupling with `s_nuc_opt`
+            # ONLY when `p_np` is under-activated (<10% tissue coverage), and trust `HoVer-NeXt`
+            # `p_np_gate` directly once active so dark eosinophilic crypt walls are never stained purple.
+            p_np_tis_mean = (p_np * m_tis).sum() / m_tis.sum().clamp(min=1.0)
+            w_opt = ((0.10 - p_np_tis_mean) / 0.10).clamp(0.0, 1.0) * 0.65
+            m_nuc = (
+                torch.maximum(p_np_gate, w_opt * s_nuc_opt) * m_tis * (1.0 - m_lum) * (1.0 - m_heme)
+            ).clamp(0.0, 1.0)
+            m_stroma = (m_tis * (1.0 - m_lum) * (1.0 - m_nuc)).clamp(0.0, 1.0)
+
+            sel_t = m_tgt > 0.35
+            tgt_ch_v = target_ch.float()[sel_t] if int(sel_t.sum().item()) >= 16 else target_ch.float().reshape(-1)
+            tgt_ce_v = target_ce.float()[sel_t] if int(sel_t.sum().item()) >= 16 else target_ce.float().reshape(-1)
+            q_e_med = _safe_quantile_1d(tgt_ce_v, torch.tensor(0.50, device=ch.device))
+            q_h_82 = _safe_quantile_1d(tgt_ch_v, torch.tensor(0.82, device=ch.device))
+            q_e_floor = (0.70 * q_e_med).clamp(0.26, 0.52)
+            q_h_nuc = q_h_82.clamp(0.48, 1.10)
+
+            m_bnd = (
+                torch.maximum(
+                    torch.sigmoid(inst_bnd_logit.float()),
+                    torch.maximum(2.0 * _sobel_grad_mag_torch(p_np), 2.0 * _sobel_grad_mag_torch(p_gland_wall)),
+                )
+                * m_tis
+            ).clamp(0.0, 1.0)
+            grad_dl = _sobel_grad_mag_torch(d_l)
+
+        # (a) Strip muddy Hematoxylin haze from eosinophilic stroma/cytoplasm
+        l_stroma_h = (F.relu(ch - 0.10).pow(2) * m_stroma).sum() / (m_stroma.sum() + 1.0)
+        # (b) Restore translucent rose-pink Eosin on stroma/cytoplasm
+        l_stroma_e = (F.relu(q_e_floor - ce).pow(2) * m_stroma).sum() / (m_stroma.sum() + 1.0)
+        # (c) Crisp dark-plum Hematoxylin dominance on nuclei
+        l_nuc = (
+            (F.relu(q_h_nuc - ch).pow(2) + F.relu(ce - 0.95 * ch).pow(2)) * m_nuc
+        ).sum() / (m_nuc.sum() + 1.0)
+        # (d) Clean white/pale goblet vacuoles & crypt lumina
+        l_lum = 0.75 * (
+            (F.relu(ch - 0.04).pow(2) + F.relu(ce - 0.08).pow(2)) * m_lum
+        ).sum() / (m_lum.sum() + 1.0)
+        # (e) Zero Hematoxylin on extravasated anucleate RBCs
+        l_heme = 1.5 * (ch.pow(2) * m_heme).sum() / (m_heme.sum() + 1.0)
+
+        two_tone_total = l_stroma_h + l_stroma_e + l_nuc + l_lum + l_heme
+
+        # Native 1:1 log-LapVar sharpness transport + boundary-gated OD gradient preservation
+        v_rgb = virt_he_01.float().clamp(0.0, 1.0)
+        t_rgb = target_he_wb_01.float().clamp(0.0, 1.0).detach()
+        l_virt_255 = (0.299 * v_rgb[:, 0:1] + 0.587 * v_rgb[:, 1:2] + 0.114 * v_rgb[:, 2:3]) * 255.0
+        l_real_255 = (0.299 * t_rgb[:, 0:1] + 0.587 * t_rgb[:, 1:2] + 0.114 * t_rgb[:, 2:3]) * 255.0
+        lap_v = _laplacian_ksize3_torch(l_virt_255)
+        lap_r = _laplacian_ksize3_torch(l_real_255)
+
+        mv_den = m_tis.sum().clamp(min=1.0)
+        mt_den = m_tgt.sum().clamp(min=1.0)
+        mu_lv = (lap_v * m_tis).sum() / mv_den
+        var_lv = ((lap_v - mu_lv).pow(2) * m_tis).sum() / mv_den
+        mu_lr = (lap_r * m_tgt).sum() / mt_den
+        var_lr = ((lap_r - mu_lr).pow(2) * m_tgt).sum() / mt_den
+        log_ratio = torch.log((var_lv + 1.0) / (var_lr.detach() + 1.0))
+        l_lap = F.smooth_l1_loss(log_ratio, torch.zeros_like(log_ratio), beta=0.10)
+
+        grad_od = _sobel_grad_mag_torch(ch + 0.60 * ce)
+        l_bnd_grad = 0.40 * (F.relu(1.35 * grad_dl - grad_od) * m_bnd).sum() / (m_bnd.sum() + 1.0)
+        sharp_od = l_lap + l_bnd_grad
+
+        return {
+            "two_tone_total": two_tone_total,
+            "sharp_od": sharp_od,
+            "l_stroma_h": l_stroma_h,
+            "l_stroma_e": l_stroma_e,
+            "l_nuc": l_nuc,
+            "l_lum": l_lum,
+            "l_heme": l_heme,
+            "l_lap": l_lap,
+        }
+
+
+class RealDomainNuclearSelfTrainingLoss(nn.Module):
+    """Confidence-gated sharpened 3x3 multi-view `NP` self-training + MATCH anti-collapse anchor.
+
+    Eliminates the trivial `NP(x_real) == 0` fixed point of unlabeled `MATCH` + `MVO` losses via
+    temperature-sharpened cross-view consensus (`HoVer-NeXt ST++` / `CAPL-Net`), conditional entropy
+    minimization, and an optical chromatin birth-persistence floor strictly gated off open glass & RBCs.
+    """
+
+    def __init__(self, temperature: float = 0.50, min_nuclear_frac: float = 0.11) -> None:
+        super().__init__()
+        self.temperature = float(temperature)
+        self.min_nuclear_frac = float(min_nuclear_frac)
+
+    def forward(
+        self,
+        out_a: Dict[str, torch.Tensor],
+        out_b: Dict[str, torch.Tensor],
+        H_a_to_b: torch.Tensor,
+        x_tho_a_01: torch.Tensor,
+        tissue_mask_a: torch.Tensor,
+        delta_heme_perp_a: Optional[torch.Tensor] = None,
+    ) -> Dict[str, torch.Tensor]:
+        z_np_a = out_a["inst_np_logit"].float()
+        p_a = torch.sigmoid(z_np_a)
+        p_b = torch.sigmoid(out_b["inst_np_logit"].float())
+        p_b_w, valid = warp_feature_homography_3x3(p_b, H_a_to_b)
+
+        m_tis = tissue_mask_a.float().clamp(0.0, 1.0).detach()
+        if delta_heme_perp_a is not None:
+            m_non_heme = (delta_heme_perp_a.float() < 0.05).float().detach()
+        else:
+            m_non_heme = torch.ones_like(m_tis)
+        m_valid = (valid.detach() * m_tis * m_non_heme).clamp(0.0, 1.0)
+
+        with torch.no_grad():
+            p_bar = (0.5 * (p_a.detach() + p_b_w.detach())).clamp(1e-5, 1.0 - 1e-5)
+            inv_t = 1.0 / max(self.temperature, 0.1)
+            p_pow = p_bar.pow(inv_t)
+            y_tilde = p_pow / (p_pow + (1.0 - p_bar).pow(inv_t) + 1e-8)
+
+            sel = m_valid > 0.5
+            if int(sel.sum().item()) >= 32:
+                q86 = _safe_quantile_1d(p_bar[sel], torch.tensor(0.86, device=z_np_a.device))
+                tau_pos = q86.clamp(0.22, 0.55)
+            else:
+                tau_pos = torch.tensor(0.35, device=z_np_a.device, dtype=torch.float32)
+            tau_neg = 0.08
+            m_self = m_valid * ((p_bar >= tau_pos) | (p_bar <= tau_neg)).float()
+
+            _, _, s_nuc_opt = PanopticTwoToneChromaticCouplingLoss._optical_chromatin_prior(x_tho_a_01)
+            p_lum = torch.sigmoid(out_a["gland_logits"][:, 1:2].float().detach())
+            s_nuc_opt = s_nuc_opt * m_valid * (1.0 - p_lum)
+            birth_mask = (s_nuc_opt > 0.70).float() * m_valid
+
+        bce_map = F.binary_cross_entropy_with_logits(z_np_a, y_tilde, reduction="none")
+        l_self_bce = (bce_map * m_self).sum() / (m_self.sum() + 1.0)
+
+        # Conditional entropy minimization on confident nuclear/background pixels.
+        p_c = p_a.clamp(1e-5, 1.0 - 1e-5)
+        ent_map = -(p_c * torch.log(p_c) + (1.0 - p_c) * torch.log(1.0 - p_c))
+        l_ent = 0.15 * (ent_map * m_self).sum() / (m_self.sum() + 1.0)
+
+        # MATCH optical chromatin birth-persistence anti-collapse anchor (inactive on pure glass/RBC tiles).
+        has_tis = (m_valid.sum() >= 32.0).float()
+        p_tis_mean = (p_a * m_valid).sum() / (m_valid.sum() + 1.0)
+        l_floor = has_tis * F.relu(self.min_nuclear_frac - p_tis_mean).pow(2)
+        l_birth = 0.5 * (F.relu(0.55 - p_a).pow(2) * birth_mask).sum() / (birth_mask.sum() + 1.0)
+        l_anti = l_floor + l_birth
+
+        return {
+            "total": l_self_bce + l_ent + l_anti,
+            "self_bce": l_self_bce,
+            "entropy": l_ent,
+            "anti_collapse": l_anti,
+            "m_self": m_self.detach(),
+            "y_tilde": y_tilde.detach(),
+        }
 
 
 class TissueStratifiedPatchSWDLoss(nn.Module):
@@ -530,9 +946,68 @@ class MultiViewOverlapEquivarianceLoss(nn.Module):
     """Physical Multi-View Overlap Equivariance (`L_mvo_equiv`) via strict 3x3 projective homography.
 
     Enforces that overlapping views `(view_A, view_B, H_A_to_B)` of the EXACT SAME physical cell
-    produce consistent mean OD chromophores, nuclear geometry, and cell types, while calibrating
-    predicted aleatoric uncertainty `stain_aleatoric_std` against empirical cross-view divergence.
+    produce consistent mean OD chromophores, nuclear probabilities, Jacobian-covariant `HV`
+    distance vectors, and cell types, while calibrating `stain_aleatoric_std` via heteroscedastic
+    Gaussian overlap NLL against empirical cross-view divergence.
     """
+
+    @staticmethod
+    def _project_hv_covariant_3x3(
+        hv_b_warped: torch.Tensor,
+        H_a_to_b: torch.Tensor,
+    ) -> torch.Tensor:
+        """Transform warped `HV` vectors from View B tangent basis into View A via local 2x2 Jacobian."""
+        b, _, h, w = hv_b_warped.shape
+        device = hv_b_warped.device
+        H = H_a_to_b.unsqueeze(0).expand(b, -1, -1) if H_a_to_b.ndim == 2 else H_a_to_b
+        H_f = H.to(device=device, dtype=torch.float32)
+        H_inv = torch.linalg.inv(H_f)  # H_b_to_a maps View B pixel coords -> View A pixel coords
+
+        yy = torch.arange(h, device=device, dtype=torch.float32)
+        xx = torch.arange(w, device=device, dtype=torch.float32)
+        gy, gx = torch.meshgrid(yy, xx, indexing="ij")
+        ones = torch.ones_like(gx)
+        coords_a = torch.stack([gx, gy, ones], dim=-1).view(1, h * w, 3).expand(b, -1, -1)
+
+        # Corresponding coordinates in B for each pixel in A
+        proj_b = torch.bmm(coords_a, H_f.transpose(1, 2))
+        wb = proj_b[..., 2]
+        safe_wb = torch.where(wb.abs() < 1e-6, torch.full_like(wb, 1e-6), wb)
+        xb = proj_b[..., 0] / safe_wb
+        yb = proj_b[..., 1] / safe_wb
+
+        # Exact analytical 2x2 Jacobian of H_b_to_a(xb, yb) = (u/w_a, v/w_a)
+        h00 = H_inv[:, 0:1, 0]
+        h01 = H_inv[:, 0:1, 1]
+        h02 = H_inv[:, 0:1, 2]
+        h10 = H_inv[:, 1:2, 0]
+        h11 = H_inv[:, 1:2, 1]
+        h12 = H_inv[:, 1:2, 2]
+        h20 = H_inv[:, 2:3, 0]
+        h21 = H_inv[:, 2:3, 1]
+        h22 = H_inv[:, 2:3, 2]
+
+        u = h00 * xb + h01 * yb + h02
+        v = h10 * xb + h11 * yb + h12
+        wa = h20 * xb + h21 * yb + h22
+        wa_sq = torch.where(wa.abs() < 1e-6, torch.full_like(wa, 1e-6), wa).pow(2)
+
+        j00 = (h00 * wa - u * h20) / wa_sq
+        j01 = (h01 * wa - u * h21) / wa_sq
+        j10 = (h10 * wa - v * h20) / wa_sq
+        j11 = (h11 * wa - v * h21) / wa_sq
+        # Scale-normalize the 2x2 Jacobian to preserve unit [-1, 1] HV vector magnitudes
+        j_scale = torch.sqrt(0.5 * (j00 * j00 + j01 * j01 + j10 * j10 + j11 * j11) + 1e-8)
+        j00 = (j00 / j_scale).view(b, 1, h, w)
+        j01 = (j01 / j_scale).view(b, 1, h, w)
+        j10 = (j10 / j_scale).view(b, 1, h, w)
+        j11 = (j11 / j_scale).view(b, 1, h, w)
+
+        vx = hv_b_warped[:, 0:1].float()
+        vy = hv_b_warped[:, 1:2].float()
+        vx_a = (j00 * vx + j01 * vy).clamp(-1.0, 1.0)
+        vy_a = (j10 * vx + j11 * vy).clamp(-1.0, 1.0)
+        return torch.cat([vx_a, vy_a], dim=1)
 
     def forward(
         self,
@@ -544,6 +1019,10 @@ class MultiViewOverlapEquivarianceLoss(nn.Module):
         np_a = torch.sigmoid(out_a["inst_np_logit"].float())
         np_b_w, valid = warp_feature_homography_3x3(torch.sigmoid(out_b["inst_np_logit"].float()), H_a_to_b)
 
+        hv_a = out_a["inst_hv"].float()
+        hv_b_raw, _ = warp_feature_homography_3x3(out_b["inst_hv"].float(), H_a_to_b)
+        hv_b_w = self._project_hv_covariant_3x3(hv_b_raw, H_a_to_b)
+
         od_a = torch.cat([out_a["stain_mu_ch"].float(), out_a["stain_mu_ce"].float()], dim=1)
         od_b = torch.cat([out_b["stain_mu_ch"].float(), out_b["stain_mu_ce"].float()], dim=1)
         od_b_w, _ = warp_feature_homography_3x3(od_b, H_a_to_b)
@@ -554,19 +1033,27 @@ class MultiViewOverlapEquivarianceLoss(nn.Module):
 
         denom = valid.sum().clamp(min=1.0)
         diff_np = ((np_a - np_b_w).abs() * valid).sum() / denom
+        fg_hv_w = torch.maximum(np_a, np_b_w).detach().clamp(min=0.05) * valid
+        diff_hv = ((hv_a - hv_b_w).pow(2).sum(dim=1, keepdim=True) * fg_hv_w).sum() / fg_hv_w.sum().clamp(min=1.0)
+
         diff_od_map = (od_a - od_b_w).abs().mean(dim=1, keepdim=True)
         diff_od = (diff_od_map * valid).sum() / denom
         kl_ct = ((ct_a * (ct_a.log() - ct_b_w.log())).sum(dim=1, keepdim=True) * valid).sum() / denom
 
-        # Calibrate predicted stain std to track empirical cross-view discrepancy (detached target).
-        pred_std = out_a["stain_aleatoric_std"].float()
-        cal_loss = ((pred_std - diff_od_map.detach()).pow(2) * valid).sum() / denom
+        # Heteroscedastic Gaussian overlap NLL calibrating stain_aleatoric_std against cross-view OD discrepancy.
+        std_a = out_a["stain_aleatoric_std"].float()
+        std_b_w, _ = warp_feature_homography_3x3(out_b["stain_aleatoric_std"].float(), H_a_to_b)
+        var_sum = (std_a.pow(2) + std_b_w.pow(2) + 1e-4).clamp(min=1e-4)
+        nll_map = 0.5 * (diff_od_map.detach().pow(2) / var_sum + torch.log(var_sum)) + 4.6
+        cal_loss = (nll_map * valid).sum() / denom
 
         return {
-            "mvo_total": diff_np + 1.5 * diff_od + 0.5 * kl_ct + 0.5 * cal_loss,
+            "mvo_total": diff_np + 0.5 * diff_hv + 1.5 * diff_od + 0.5 * kl_ct + 0.25 * cal_loss,
             "mvo_np": diff_np,
+            "mvo_hv": diff_hv,
             "mvo_od": diff_od,
             "mvo_ct": kl_ct,
+            "mvo_cal": cal_loss,
             "delta_overlap_mean": diff_od.detach(),
         }
 

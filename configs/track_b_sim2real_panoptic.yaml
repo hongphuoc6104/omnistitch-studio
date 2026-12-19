@@ -10,9 +10,12 @@ data:
   target_magnification: "10X"
   target_na: 0.25
   source_na: 0.75
+  target_mpp: 0.65
   crop_size: 256
-  public_cohorts: ["Lizard_495k", "GlaS", "CRAG", "EBHI-Seg"]
-  negative_controls: ["ghost_crypt_acellular", "anucleate_rbc_hc04"]
+  public_cohorts: ["GlaS", "CRC-VAL-HE-7K"]
+  real_gi_ratio: 0.75
+  negative_controls: ["ghost_crypt", "anucleate_rbc", "defocus_oob"]
+  neg_control_prob: 0.15
   overlap_edges_train: 3376
   overlap_edges_val: 428
   overlap_edges_test: 636
@@ -21,31 +24,53 @@ model:
   architecture: BioSim2Real-PanopticNet
   degrader: PRDegradNetV2
   backbone: ConvNeXtV2_Stride4
+  base_ch: 64
+  degrad_hidden: 64
+  degrad_blocks: 4
+  dropout: 0.10
   n_cell_classes: 6
   major_cell_classes: [1, 2, 3, 4]
   rare_cell_classes: [5, 6]
   evidential_dirichlet_head: true
   gland_betti_head: true
   beer_lambert_he_decoder: true
+  harmonize_input: true
+  white_balanced_i0: [0.969, 0.965, 0.973]
 
 loss:
-  lambda_destain_physics: 1.0
-  lambda_anti_stego_quant: 0.50
-  lambda_hover_instance: 1.0
-  lambda_evidential_dirichlet: 0.75
-  lambda_gland_betti: 0.50
-  lambda_od_he_recon: 1.0
+  lambda_s1_gan: 0.25
+  lambda_s1_fft: 2.00
+  lambda_s1_swd: 2.00
+  lambda_s1_contrast_hp: 0.65
+  lambda_od_he_recon: 1.00
+  lambda_hover_instance: 1.50
+  lambda_evidential_dirichlet: 1.00
+  lambda_gland_betti: 1.00
+  lambda_closed_loop_teacher: 0.40
+  lambda_match_topo: 0.35
   lambda_overlap_mvo: 0.50
-  lambda_ghost_crypt_penalty: 1.0
+  lambda_real_np_self: 0.45
+  lambda_ms_2d_patch_swd: 0.85
+  lambda_two_tone_coupling: 0.65
+  lambda_sharp_od: 0.35
+  lambda_real_closed_loop: 0.25
+  lambda_real_glass_lock: 2.00
+  lambda_real_glass_vacuity: 0.35
+  lambda_ghost_crypt_penalty: 3.00
 
 training:
   epochs: 1
-  max_steps: 12000
-  batch_size: 16
-  lr: 0.00015
+  stage1_iters: 2000
+  stage2_iters: 10000
+  max_steps: 10000
+  stage1_batch_size: 64
+  batch_size: 8
+  lr_stage1: 0.0002
+  lr_stage2: 0.0001
   weight_decay: 0.0001
   amp_dtype: bfloat16
-  save_every: 1000
+  log_every: 25
+  save_every: 500
   val_every: 500
 
 evaluation:

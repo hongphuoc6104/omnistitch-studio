@@ -47,6 +47,9 @@ CTUMP_OPTICS_PROFILES: Dict[str, Dict[str, Tuple[float, float, float]]] = {
     },
 }
 
+# Clinical white-balanced brightfield slide illumination reference (~247/255, aligned with CTUMP 10X H&E).
+CTUMP_WHITE_BALANCED_I0: Tuple[float, float, float] = (0.969, 0.965, 0.973)
+
 # Channelwise stray-light OD saturation ceiling: -log10(gamma_k / (1 + gamma_k))
 # for gamma_sl = [0.014, 0.022, 0.014].
 STRAY_LIGHT_OD_CEILING: Tuple[float, float, float] = (1.860, 1.667, 1.860)
@@ -106,6 +109,201 @@ def estimate_adaptive_tissue_mask(img_01: torch.Tensor) -> torch.Tensor:
     score = 2.6 * rel_dark + 3.2 * local_range + 4.0 * std7 + 2.5 * chroma
     mask = torch.sigmoid((score - 0.34) * 10.0)
     return mask.clamp(0.0, 1.0)
+
+
+def compute_local_clean_glass_mask(
+    img_01: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Strictly local, glass-fraction-invariant clean-glass detector & smooth tissue gate.
+
+    Unlike `estimate_adaptive_tissue_mask` (which uses a 1/8-scale 72-px max-pooled `bg`),
+    this detector relies strictly on local 3x3 luminance range, 15x15 local std, and RGB
+    chroma plus 5x5 morphological opening on tissue. Guarantees:
+    - Open slide glass (including noisy/vignetted MKTV8 gray glass) -> `g_tis == 0.0`
+      (`clean_glass_od_leak < 0.005`),
+    - Textured tissue & enclosed pale mucin vacuoles/lumina (surrounded by tissue within 15x15)
+      -> `g_tis -> 1.0` regardless of tile glass fraction (`BIGR > 0.91`).
+    """
+    was_3d = img_01.ndim == 3
+    xf = (img_01.unsqueeze(0) if was_3d else img_01).float().clamp(0.0, 1.0)
+    lum = 0.299 * xf[:, 0:1] + 0.587 * xf[:, 1:2] + 0.114 * xf[:, 2:3]
+    chroma = xf.max(dim=1, keepdim=True).values - xf.min(dim=1, keepdim=True).values
+
+    lp3 = F.pad(lum, (1, 1, 1, 1), mode="replicate")
+    l3 = F.avg_pool2d(lp3, kernel_size=3, stride=1)
+    l_range3 = F.max_pool2d(lp3, kernel_size=3, stride=1) + F.max_pool2d(-lp3, kernel_size=3, stride=1)
+
+    lp15 = F.pad(lum, (7, 7, 7, 7), mode="replicate")
+    l_mean15 = F.avg_pool2d(lp15, kernel_size=15, stride=1)
+    l_sq15 = F.avg_pool2d(F.pad(lum * lum, (7, 7, 7, 7), mode="replicate"), kernel_size=15, stride=1)
+    l_std15 = torch.sqrt((l_sq15 - l_mean15 * l_mean15).clamp(min=0.0) + 1e-8)
+
+    bright_glass = (l3 > 0.86) & (chroma < 0.075) & (l_range3 < 0.095)
+    flat_glass = (
+        (l3 > 0.44)
+        & (l_mean15 > 0.46)
+        & (l_range3 < 0.060)
+        & (l_std15 < 0.030)
+        & (chroma < 0.075)
+    )
+    raw_glass = (bright_glass | flat_glass).float()
+
+    # 5x5 morphological opening on tissue strips isolated sensor dust flecks on open glass
+    # while leaving crypts & enclosed goblet vacuoles intact.
+    tis_raw = 1.0 - raw_glass
+    eroded = -F.max_pool2d(F.pad(-tis_raw, (2, 2, 2, 2), mode="replicate"), kernel_size=5, stride=1)
+    opened = F.max_pool2d(F.pad(eroded, (2, 2, 2, 2), mode="replicate"), kernel_size=5, stride=1)
+    clean_glass = (1.0 - opened).clamp(0.0, 1.0)
+
+    m_glass = F.avg_pool2d(
+        F.pad(clean_glass, (2, 2, 2, 2), mode="replicate"), kernel_size=5, stride=1
+    ).clamp(0.0, 1.0)
+    # Smooth margin ramp: m_glass >= 0.75 -> g_tis == 0.0; m_glass <= 0.30 -> g_tis == 1.0.
+    t = (((1.0 - m_glass) - 0.25) / 0.45).clamp(0.0, 1.0)
+    g_tis = t * t * (3.0 - 2.0 * t)
+
+    if was_3d:
+        return m_glass.squeeze(0), g_tis.squeeze(0)
+    return m_glass, g_tis
+
+
+def compute_mie_orthogonal_heme_excess(
+    img_01: torch.Tensor,
+    magnification: str = "10X",
+) -> torch.Tensor:
+    """Extract hemoglobin Q-band + Soret excess orthogonal to dry Rayleigh-Mie dispersion.
+
+    In air-dried unstained FFPE mucosa, wavelength-dependent Mie dispersion yields yellow-olive
+    or cool-blue phase rims where `D_G - D_R` stays small (`~0.017`, `99% < 0.085`), whereas
+    extravasated anucleate erythrocytes (`HC-04`) exhibit selective green Q-band absorption
+    (`542/576 nm`: `D_G - D_R > 0.12`) alongside non-negative blue Soret absorption (`D_B >= D_R`).
+    """
+    was_3d = img_01.ndim == 3
+    xf = (img_01.unsqueeze(0) if was_3d else img_01).float().clamp(0.0, 1.0)
+    mag = magnification.upper().strip()
+    prof = CTUMP_OPTICS_PROFILES.get(mag, CTUMP_OPTICS_PROFILES["10X"])
+    i0 = torch.tensor(prof["i0_tho"], device=xf.device, dtype=torch.float32).view(1, 3, 1, 1)
+    trans = ((xf + 0.02) / (i0 + 0.02)).clamp(0.04, 1.05)
+    od = F.relu(-torch.log10(trans))
+    blue_soret_ok = torch.sigmoid(40.0 * (od[:, 2:3] - od[:, 0:1] + 0.02))
+    d_heme = F.relu(od[:, 1:2] - od[:, 0:1] - 0.085) * blue_soret_ok
+    return d_heme.squeeze(0) if was_3d else d_heme
+
+
+def harmonize_unstained_input_torch(
+    x_tho_01: torch.Tensor,
+    magnification: str = "10X",
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Parameter-free Sim2Real canonicalizer mapping `x_sim` & real dry `x_tho` to one manifold.
+
+    Eliminates the chromatic shortcut between achromatic `PRDegradNetV2` outputs (`R=G=B`) and
+    warm yellow-olive real dry tissue dispersion while preserving Mie-orthogonal hemoglobin
+    Q-band cues (`d_heme_perp`) for anucleate RBC (`HC-04`) rejection and maintaining strict
+    tile-glass-fraction invariance (`BIGR`).
+    """
+    was_3d = x_tho_01.ndim == 3
+    xf = (x_tho_01.unsqueeze(0) if was_3d else x_tho_01).float().clamp(0.0, 1.0)
+    m_glass, _ = compute_local_clean_glass_mask(xf)
+    d_heme = compute_mie_orthogonal_heme_excess(xf, magnification=magnification)
+    lum = 0.299 * xf[:, 0:1] + 0.587 * xf[:, 1:2] + 0.114 * xf[:, 2:3]
+    x_canon = torch.cat(
+        [
+            (lum + 0.45 * d_heme).clamp(0.0, 1.0),
+            (lum - 0.85 * d_heme).clamp(0.0, 1.0),
+            (lum + 0.15 * d_heme).clamp(0.0, 1.0),
+        ],
+        dim=1,
+    )
+    if was_3d:
+        return x_canon.squeeze(0), m_glass.squeeze(0), d_heme.squeeze(0)
+    return x_canon, m_glass, d_heme
+
+
+def white_balance_he_torch(
+    he_rgb_01: torch.Tensor,
+    target_i0: Tuple[float, float, float] = CTUMP_WHITE_BALANCED_I0,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """White-balance brightfield H&E RGB toward `target_i0` and return `(he_wb, m_he_tissue)`."""
+    was_3d = he_rgb_01.ndim == 3
+    xf = (he_rgb_01.unsqueeze(0) if was_3d else he_rgb_01).float().clamp(0.0, 1.0)
+    bsz = xf.shape[0]
+    i0 = torch.tensor(target_i0, device=xf.device, dtype=torch.float32).view(1, 3, 1, 1)
+    m_glass, _ = compute_local_clean_glass_mask(xf)
+    lum = 0.299 * xf[:, 0:1] + 0.587 * xf[:, 1:2] + 0.114 * xf[:, 2:3]
+    chroma = xf.max(dim=1, keepdim=True).values - xf.min(dim=1, keepdim=True).values
+
+    wb_list = []
+    for bi in range(bsz):
+        gl_sel = (m_glass[bi, 0] > 0.55) & (chroma[bi, 0] < 0.08) & (lum[bi, 0] > 0.52)
+        if int(gl_sel.sum().item()) >= 64:
+            bg_rgb = torch.quantile(xf[bi][:, gl_sel], 0.85, dim=1).view(3, 1, 1)
+            sc = (i0[0] / bg_rgb.clamp(min=0.50)).clamp(0.85, 1.55)
+        else:
+            flat_l = lum[bi, 0].reshape(-1)
+            q92 = torch.quantile(flat_l, 0.92)
+            hi_sel = (lum[bi, 0] >= q92) & (chroma[bi, 0] < 0.09) & (lum[bi, 0] > 0.58)
+            if int(hi_sel.sum().item()) >= 32:
+                bg_rgb = xf[bi][:, hi_sel].mean(dim=1).view(3, 1, 1)
+                sc = (i0[0] / bg_rgb.clamp(min=0.50)).clamp(0.85, 1.50)
+            else:
+                sc = torch.ones((3, 1, 1), device=xf.device, dtype=torch.float32)
+        wb_list.append((xf[bi] * sc).clamp(0.0, 1.0))
+
+    he_wb = torch.stack(wb_list, dim=0)
+    m_glass_wb, _ = compute_local_clean_glass_mask(he_wb)
+    rb_excess = torch.maximum(he_wb[:, 0:1], he_wb[:, 2:3]) - he_wb[:, 1:2]
+    m_tis_he = torch.maximum(1.0 - m_glass_wb, (rb_excess > 0.05).float()).clamp(0.0, 1.0)
+    if was_3d:
+        return he_wb.squeeze(0), m_tis_he.squeeze(0)
+    return he_wb, m_tis_he
+
+
+def align_sim2real_contrast_hp_torch(
+    x_sim_01: torch.Tensor,
+    real_tho_01: torch.Tensor,
+    sim_tissue_mask: torch.Tensor,
+    real_tissue_mask: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Align stain-blind 1D luminance contrast & high-pass scattering amplitude of `x_sim` to real `x_tho`.
+
+    Operates strictly on scalar 1D luminance (`R=G=B`) BEFORE any Stage-2 RBC heme injection,
+    preserving the Data Processing Inequality `I((C_H, C_E); X_sim | L_phys) = 0` and the
+    `stego_fragility_drop <= 0.030` gate while closing the macro/HF contrast gap.
+    """
+    sim = x_sim_01.float().clamp(0.0, 1.0)
+    real = real_tho_01.float().clamp(0.0, 1.0)
+    m_sim = sim_tissue_mask.float().clamp(0.0, 1.0)
+    if real_tissue_mask is None:
+        m_real_gl, _ = compute_local_clean_glass_mask(real)
+        m_real = (1.0 - m_real_gl).clamp(0.0, 1.0)
+    else:
+        m_real = real_tissue_mask.float().clamp(0.0, 1.0)
+
+    lum_s = 0.299 * sim[:, 0:1] + 0.587 * sim[:, 1:2] + 0.114 * sim[:, 2:3]
+    lum_r = 0.299 * real[:, 0:1] + 0.587 * real[:, 1:2] + 0.114 * real[:, 2:3]
+
+    # Measure batch tissue luminance std & high-pass (sigma=1.2 px) scattering std on real THO.
+    mr_sum = m_real.sum().clamp(min=1.0)
+    if float(mr_sum.item()) < 64.0:
+        return sim
+    mu_r = (lum_r * m_real).sum() / mr_sum
+    std_r = torch.sqrt(((lum_r - mu_r).pow(2) * m_real).sum() / mr_sum + 1e-6).clamp(0.06, 0.24)
+    hp_r = lum_r - apply_gaussian_blur(lum_r, 1.2)
+    hp_r_std = torch.sqrt((hp_r.pow(2) * m_real).sum() / mr_sum + 1e-6).clamp(0.015, 0.11)
+
+    ms_sum = m_sim.sum(dim=(2, 3), keepdim=True).clamp(min=1.0)
+    has_tis = (ms_sum > 32.0).float()
+    mu_s = (lum_s * m_sim).sum(dim=(2, 3), keepdim=True) / ms_sum
+    std_s = torch.sqrt(((lum_s - mu_s).pow(2) * m_sim).sum(dim=(2, 3), keepdim=True) / ms_sum + 1e-6)
+    hp_s = lum_s - apply_gaussian_blur(lum_s, 1.2)
+    hp_s_std = torch.sqrt((hp_s.pow(2) * m_sim).sum(dim=(2, 3), keepdim=True) / ms_sum + 1e-6)
+
+    # Blend 50% toward real tissue contrast & HP scatter amplitude (bounded for numerical stability).
+    gain_c = (0.5 + 0.5 * (std_r / std_s.clamp(min=0.04))).clamp(0.85, 1.45)
+    gain_hp = (0.5 * ((hp_r_std / hp_s_std.clamp(min=0.01)) - 1.0)).clamp(-0.20, 0.60)
+    lum_adj = (mu_s + gain_c * (lum_s - mu_s) + gain_hp * hp_s) * (m_sim * has_tis) + lum_s * (1.0 - m_sim * has_tis)
+    out = lum_adj.clamp(0.0, 1.0).expand(-1, 3, -1, -1)
+    return ste_uint8_sensor_barrier(out, training=False)
 
 
 def beer_lambert_unmix_torch(
@@ -529,12 +727,14 @@ class PRDegradNetV2(nn.Module):
         # Bug B4 fix: use a single achromatic scalar contrast across R/G/B (mean over channel dim,
         # preserving `(1,3,1,1)` parameter shape for strict=True ckpt compat) so channel differences
         # G-B cannot separate `lum` from `hf_res` and trip the stego_fragility_drop <= 0.030 gate.
-        # Clamp global_offset tightly to [-0.06, +0.06] so open glass never darkens by -20/255 vs CTUMP.
+        # Wave-4 fix: clamp global_offset tightly to [-0.035, +0.035] so open glass stays aligned
+        # with native CTUMP glass (~182-195/255), while widening contrast ceiling to 1.55 to match
+        # real dry scattering dynamic range.
         base_gray = lum.expand(-1, 3, -1, -1)
         mean_bg = base_gray.mean(dim=(2, 3), keepdim=True)
-        scalar_contrast = self.global_contrast.mean(dim=1, keepdim=True).clamp(0.75, 1.35)
+        scalar_contrast = self.global_contrast.mean(dim=1, keepdim=True).clamp(0.75, 1.55)
         scaled_base = mean_bg + scalar_contrast * (base_gray - mean_bg)
-        out = scaled_base + self.global_offset.clamp(-0.06, 0.06) + hf_res + raw_chr
+        out = scaled_base + self.global_offset.clamp(-0.035, 0.035) + hf_res + raw_chr
         return ste_uint8_sensor_barrier(out, training=self.training)
 
 

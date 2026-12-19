@@ -113,6 +113,28 @@ class TestCohortAndOpticalInvariants(unittest.TestCase):
         self.assertEqual(tuple(sample["delta_heme"].shape), (1, 64, 64))
         self.assertGreaterEqual(sample["focus_lap_var"], 0.0)
 
+        # Regression: real data_root with 0 images must raise FileNotFoundError (no silent synthetic fallback!)
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(FileNotFoundError):
+                CTUPCohortDataset(manifest, split="train", data_root=tmp, synthetic=False)
+            with self.assertRaises(FileNotFoundError):
+                CTUPCohortDataset(
+                    manifest, split="train", data_root=Path(tmp) / "missing_dir", synthetic=False
+                )
+            with self.assertRaises(ValueError):
+                CTUPCohortDataset(manifest, split="train", data_root=None, synthetic=False)
+            ds_fb = CTUPCohortDataset(
+                manifest,
+                split="val",
+                data_root=tmp,
+                crop_size=64,
+                samples_per_patient=1,
+                synthetic=False,
+                allow_synthetic_fallback=True,
+            )
+            self.assertTrue(ds_fb.synthetic)
+            self.assertEqual(len(ds_fb), 5)
+
     def test_path_containment_rejects_traversal_and_code_extensions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "cohort"
@@ -218,6 +240,16 @@ class TestHomography3x3AndOverlapGraph(unittest.TestCase):
         self.assertEqual(tuple(item["view_a"].shape), (3, 64, 64))
         self.assertEqual(tuple(item["view_b_warped"].shape), (3, 64, 64))
         self.assertEqual(tuple(item["H_crop_b_to_a"].shape), (3, 3))
+
+        # Regression: non-square images (H != W) must not transpose mask_b_full in extract_aligned_overlap_crop_pair
+        rect_a = rng.integers(30, 220, size=(160, 224, 3), dtype=np.uint8)
+        H_rect = np.array([[1.0, 0.0, 10.0], [0.0, 1.0, -6.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        rect_b = warp_perspective_3x3(
+            rect_a, invert_homography_3x3(H_rect), (160, 224), border_mode=cv2.BORDER_REFLECT_101
+        )
+        pair_rect = extract_aligned_overlap_crop_pair(rect_a, rect_b, H_rect, crop_size=96, rng=rng)
+        self.assertEqual(pair_rect["crop_a"].shape, (96, 96, 3))
+        self.assertGreater(pair_rect["focus_var_b"], 0.0)
 
     def test_ransac_3x3_estimation_recovers_known_translation(self) -> None:
         rng = np.random.default_rng(123)
@@ -443,6 +475,82 @@ class TestTournamentDispatcherAndConfigs(unittest.TestCase):
             self.assertEqual(summary["track"], "a")
             self.assertEqual(summary["result"]["status"], "ok")
             self.assertTrue((Path(tmp) / "run_a" / "tournament_summary.json").is_file())
+
+    def test_track_c_yaml_contract_and_tournament_hyperparam_passthrough(self) -> None:
+        from trust_histology.track_c_foundation.models import OPEN_PFM_SPECS
+        from trust_histology.train_tournament import build_arg_parser
+
+        # Verify Track C YAML has valid open teacher keys ('ctranspath', not 'ctranspath_swin_1mpp')
+        # and exact MRL nested dim 512 (not 384).
+        cfg_c = load_yaml_config(REPO_ROOT / "configs" / "track_c_foundation_conformal.yaml")
+        teachers_cfg = cfg_c["model"]["frozen_pfm_teachers"]
+        self.assertEqual(teachers_cfg, ["kaiko_vitb8", "ctranspath"])
+        for tk in teachers_cfg:
+            self.assertIn(tk, OPEN_PFM_SPECS)
+        self.assertEqual(cfg_c["model"]["matryoshka_dims"], [64, 128, 256, 512, 768])
+
+        # Verify CLI arg parser accepts all passthrough flags
+        parsed = build_arg_parser().parse_args(
+            [
+                "--track", "c",
+                "--out-dir", "/tmp/t_out",
+                "--patient-manifest", "/tmp/man.json",
+                "--lr", "0.00025",
+                "--val-every", "250",
+                "--conformal-alpha", "0.05",
+                "--teachers", "kaiko_vitb8,ctranspath",
+                "--variant", "small",
+            ]
+        )
+        self.assertEqual(parsed.patient_manifest, "/tmp/man.json")
+        self.assertAlmostEqual(parsed.lr, 0.00025, places=8)
+        self.assertEqual(parsed.val_every, 250)
+        self.assertAlmostEqual(parsed.conformal_alpha, 0.05, places=8)
+        self.assertEqual(parsed.teachers, "kaiko_vitb8,ctranspath")
+        self.assertEqual(parsed.variant, "small")
+
+        # Verify dispatch_track forwards YAML + CLI hyperparams cleanly to CLI entrypoint
+        captured: list[list[str]] = []
+
+        class _FakeTrackCTrainerMod:
+            @staticmethod
+            def run_track_c_cli(argv: list[str]) -> dict[str, object]:
+                captured.append(list(argv))
+                return {"ok": True}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch("importlib.import_module", return_value=_FakeTrackCTrainerMod):
+                summary = dispatch_track(
+                    "c",
+                    config=cfg_c,
+                    out_dir=Path(tmp) / "run_c",
+                    smoke_test=False,
+                    steps=100,
+                    batch_size=8,
+                    patient_manifest="/tmp/manifest.json",
+                    lr=2e-4,
+                    val_every=50,
+                    conformal_alpha=0.05,
+                    teachers="kaiko_vitb8,ctranspath",
+                    variant="small",
+                    seed=2026,
+                    device="cpu",
+                )
+            self.assertEqual(len(captured), 1)
+            argv = captured[0]
+            self.assertIn("--patient-manifest", argv)
+            self.assertEqual(argv[argv.index("--patient-manifest") + 1], "/tmp/manifest.json")
+            self.assertIn("--lr", argv)
+            self.assertEqual(argv[argv.index("--lr") + 1], "0.0002")
+            self.assertIn("--val-every", argv)
+            self.assertEqual(argv[argv.index("--val-every") + 1], "50")
+            self.assertIn("--conformal-alpha", argv)
+            self.assertEqual(argv[argv.index("--conformal-alpha") + 1], "0.05")
+            self.assertIn("--teachers", argv)
+            self.assertEqual(argv[argv.index("--teachers") + 1], "kaiko_vitb8,ctranspath")
+            self.assertIn("--variant", argv)
+            self.assertEqual(argv[argv.index("--variant") + 1], "small")
+            self.assertAlmostEqual(float(summary["conformal_alpha"]), 0.05, places=6)
 
 
 if __name__ == "__main__":

@@ -20,8 +20,9 @@ model:
   architecture: DryBridge-MRL-CALIFUSE
   stem: Haar2D_FrequencyGatedDeGritStem
   backbone: ConvNeXt_Stride4_MRL
-  matryoshka_dims: [64, 128, 256, 384, 768]
-  frozen_pfm_teachers: ["kaiko_vitb8", "ctranspath_swin_1mpp"]
+  variant: base
+  matryoshka_dims: [64, 128, 256, 512, 768]
+  frozen_pfm_teachers: ["kaiko_vitb8", "ctranspath"]
   held_out_external_judge: phikon_v2  # Strictly untouched during training (LAW-04)
   whole_strip_mil_head: UncertaintyGatedABMIL
   ood_subspace_rank: 64
@@ -32,6 +33,7 @@ loss:
   lambda_intra_patient_hard_nce: 0.50
   lambda_ood_subspace: 0.25
   lambda_abmil_triage: 0.50
+  lambda_haar_hh: 0.20
 
 training:
   epochs: 1

@@ -30,7 +30,14 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .optics_sim2real import PixelLayerNorm2d, beer_lambert_render_torch, estimate_adaptive_tissue_mask
+from .optics_sim2real import (
+    CTUMP_WHITE_BALANCED_I0,
+    PixelLayerNorm2d,
+    beer_lambert_render_torch,
+    compute_local_clean_glass_mask,
+    compute_mie_orthogonal_heme_excess,
+    harmonize_unstained_input_torch,
+)
 
 
 LIZARD_CLASS_NAMES: Tuple[str, ...] = (
@@ -315,10 +322,26 @@ class BioSim2RealPanopticNet(nn.Module):
         neighbor_memory: Optional[torch.Tensor] = None,
         i0_ref: Optional[torch.Tensor] = None,
         apply_glass_gate: bool = True,
+        harmonize_input: bool = True,
     ) -> Dict[str, torch.Tensor]:
         x = x_tho_01.float().clamp(0.0, 1.0)
         h_in, w_in = x.shape[-2:]
-        f1, f2, f4, f8, ctx_token = self.encode(x, neighbor_memory=neighbor_memory)
+
+        # Wave-4 Sim2Real input canonicalizer (0 new parameters -> 100% strict=True ckpt compatible):
+        # maps achromatic PRDegradNetV2 `x_sim` and warm Mie-scattered real dry `x_tho` onto the
+        # same luminance manifold while preserving Mie-orthogonal hemoglobin Q-band cues (`HC-04`).
+        if harmonize_input:
+            x_enc, m_glass_in, d_heme_perp = harmonize_unstained_input_torch(
+                x, magnification=self.magnification
+            )
+            t_gate = (((1.0 - m_glass_in) - 0.25) / 0.45).clamp(0.0, 1.0)
+            g_tis_in = t_gate * t_gate * (3.0 - 2.0 * t_gate)
+        else:
+            x_enc = x
+            m_glass_in, g_tis_in = compute_local_clean_glass_mask(x)
+            d_heme_perp = compute_mie_orthogonal_heme_excess(x, magnification=self.magnification)
+
+        f1, f2, f4, f8, ctx_token = self.encode(x_enc, neighbor_memory=neighbor_memory)
 
         # 1. HoVer-NeXt Instance Branch
         d_inst = self.inst_up1(self.inst_up2(self.inst_up4(f8, f4), f2), f1)
@@ -359,22 +382,32 @@ class BioSim2RealPanopticNet(nn.Module):
         od_params = self.stain_od_head(st_feat).float()
         mu_ch = F.softplus(od_params[:, 0:1]).clamp(max=2.8)
         mu_ce = F.softplus(od_params[:, 1:2]).clamp(max=2.8)
-        if apply_glass_gate:
-            # Bug B2 fix (zero new params, strict=True ckpt compatible): force clean open slide
-            # glass (m_tis < 0.06) to exact 0.000 OD while leaving tissue (m_tis >= 0.30) untouched.
-            m_tis_in = estimate_adaptive_tissue_mask(x).detach()
-            glass_gate = ((m_tis_in - 0.06) / 0.24).clamp(0.0, 1.0)
-            mu_ch = mu_ch * glass_gate
-            mu_ce = mu_ce * glass_gate
         logvar_ch = od_params[:, 2:3].clamp(-6.0, 2.0)
         logvar_ce = od_params[:, 3:4].clamp(-6.0, 2.0)
         stain_aleatoric_std = torch.sqrt(0.5 * (torch.exp(logvar_ch) + torch.exp(logvar_ce)) + 1e-8)
+
+        if apply_glass_gate:
+            # Wave-4 local BIGR-safe clean-glass gate (0 new params, strict=True ckpt compatible):
+            # drives open slide glass to <0.005 OD leak (0.000 on clean glass) while preserving
+            # enclosed pale mucin lumina and tile-glass-fraction hue invariance (BIGR).
+            glass_gate = g_tis_in.detach()
+            mu_ch = mu_ch * glass_gate
+            mu_ce = mu_ce * glass_gate
+            stain_aleatoric_std = stain_aleatoric_std * (0.02 + 0.98 * glass_gate)
+
+        # Standardize default rendering illumination to white-balanced clinical slide glass I0 ~ (0.969, 0.965, 0.973).
+        if i0_ref is None:
+            eff_i0 = torch.tensor(
+                CTUMP_WHITE_BALANCED_I0, device=x.device, dtype=torch.float32
+            ).view(1, 3, 1, 1)
+        else:
+            eff_i0 = i0_ref
 
         virt_he_01, virt_od = beer_lambert_render_torch(
             mu_ch,
             mu_ce,
             magnification=self.magnification,
-            i0=i0_ref,
+            i0=eff_i0,
             apply_stray_light_ceiling=True,
         )
 
@@ -396,6 +429,9 @@ class BioSim2RealPanopticNet(nn.Module):
             "virt_he_01": virt_he_01,
             "virt_od": virt_od,
             "context_token": ctx_token,
+            "glass_mask": m_glass_in.detach(),
+            "tissue_gate": g_tis_in.detach(),
+            "delta_heme_perp": d_heme_perp.detach(),
         }
 
 

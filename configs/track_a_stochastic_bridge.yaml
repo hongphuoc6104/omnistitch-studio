@@ -18,33 +18,53 @@ data:
 model:
   architecture: OverlapStochasticBridgeNet
   od_channels: 2
-  base_channels: 64
+  base_channels: 48
+  latent_channels: 4
   norm_type: PixelLayerNorm2d
   zero_1to1_raw_skip: true
   shortcut_step_conditioning: true
   posterior_samples_k: 4
   inference_nfe: 2
+  bridge_sigma: 0.06
 
 loss:
   uot_sinkhorn_eps: 0.04
   uot_sinkhorn_tau: 0.30
-  lambda_cfm: 1.0
-  lambda_shortcut: 0.50
-  lambda_overlap_equivariance: 0.75
-  lambda_variance_calibration: 0.25
-  lambda_clean_glass_od: 0.50
+  w_vel: 0.85
+  w_shortcut: 0.60
+  w_od_dist: 3.00
+  w_morph: 0.75
+  w_heme: 1.50
+  w_macro: 1.00
+  w_glass_stray: 2.00
+  w_mvo: 0.85
+  mvo_cal_weight: 0.40
+  mvo_mc_cal_weight: 0.65
+  mvo_mc_floor_weight: 0.40
+  mvo_base_dom_weight: 0.50
+  heme_aug_prob: 0.25
+  lambda_cfm: 0.85
+  lambda_shortcut: 0.60
+  lambda_overlap_equivariance: 0.85
+  lambda_variance_calibration: 0.40
+  lambda_clean_glass_od: 2.00
 
 training:
   epochs: 1
-  max_steps: 15000
+  max_steps: 12000
   batch_size: 16
-  lr: 0.0002
-  weight_decay: 0.0001
+  grad_accum: 1
+  mvo_train_samples: 2
+  mvo_every: 1
+  lr: 0.00015
+  weight_decay: 0.01
+  grad_clip: 1.0
   amp_dtype: bfloat16
   od_math_fp32: true
-  ema_decay: 0.999
-  save_every: 1000
-  val_every: 500
+  ema_decay: 0.995
+  save_every: 500
+  val_every: 250
+  log_every: 25
 
 evaluation:
   conformal_alpha: 0.05

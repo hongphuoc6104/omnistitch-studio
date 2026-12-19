@@ -56,6 +56,9 @@ __all__ = [
     "deconvolve_ctump_od",
     "apply_stray_light_od_ceiling",
     "apply_nuclear_cytoplasmic_steric_exclusion",
+    "compute_2d_hessian_eigenvalues",
+    "compute_heme_qband_gate",
+    "project_latent_to_2ch",
     "extract_physical_gland_conditioning",
     "PixelLayerNorm2d",
     "BlurDownsample2d",
@@ -146,6 +149,10 @@ def compute_adaptive_tissue_glass_masks(
         lum_min3 = -F.max_pool2d(F.pad(-lum, (1, 1, 1, 1), mode="replicate"), kernel_size=3, stride=1)
         local_range3 = lum_max3 - lum_min3
 
+        lum_mean9 = _replicate_avg_pool2d(lum, kernel_size=9)
+        lum_sq9 = _replicate_avg_pool2d(lum * lum, kernel_size=9)
+        local_std9 = torch.sqrt((lum_sq9 - lum_mean9 * lum_mean9).clamp(min=0.0) + 1e-8)
+
         lum_mean31 = _replicate_avg_pool2d(lum, kernel_size=31)
         lum_sq31 = _replicate_avg_pool2d(lum * lum, kernel_size=31)
         local_std31 = torch.sqrt((lum_sq31 - lum_mean31 * lum_mean31).clamp(min=0.0) + 1e-8)
@@ -158,7 +165,15 @@ def compute_adaptive_tissue_glass_masks(
             & (local_std31 < 0.032)
             & (chroma < 0.075)
         )
-        raw_glass = (bright_glass | flat_vignetted_glass).float()
+        # Edge-adjacent open slide glass (eliminates 15-px local_std31 skirt outside tissue borders)
+        near_edge_glass = (
+            (lum_3x3 > 0.58)
+            & (lum_mean9 > 0.56)
+            & (local_range3 < 0.050)
+            & (local_std9 < 0.022)
+            & (chroma < 0.065)
+        )
+        raw_glass = (bright_glass | flat_vignetted_glass | near_edge_glass).float()
         opened_tissue = _morphological_open(1.0 - raw_glass, kernel_size=5)
         clean_glass = (1.0 - opened_tissue).clamp(0.0, 1.0)
 
@@ -375,6 +390,74 @@ def apply_nuclear_cytoplasmic_steric_exclusion(
         return torch.cat([ch_eff, ce_eff], dim=1)
 
 
+def compute_2d_hessian_eigenvalues(
+    field: torch.Tensor,
+    sigma: float,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute scale-normalized 2D Hessian `(lam1, lam2, trace, det)` in FP32 with `lam1 <= lam2`."""
+    with torch.amp.autocast(device_type=_device_type(field), enabled=False):
+        u = field.float()
+        up = F.pad(u, (1, 1, 1, 1), mode="replicate")
+        s2 = float(sigma * sigma)
+        hxx = s2 * (up[:, :, 1:-1, 2:] - 2.0 * up[:, :, 1:-1, 1:-1] + up[:, :, 1:-1, :-2])
+        hyy = s2 * (up[:, :, 2:, 1:-1] - 2.0 * up[:, :, 1:-1, 1:-1] + up[:, :, :-2, 1:-1])
+        hxy = s2 * 0.25 * (
+            up[:, :, 2:, 2:] - up[:, :, 2:, :-2] - up[:, :, :-2, 2:] + up[:, :, :-2, :-2]
+        )
+        tr = hxx + hyy
+        det = hxx * hyy - hxy * hxy
+        disc = torch.sqrt((hxx - hyy).pow(2) + 4.0 * hxy.pow(2) + 1e-10)
+        lam1 = 0.5 * (tr - disc)
+        lam2 = 0.5 * (tr + disc)
+        return lam1, lam2, tr, det
+
+
+def compute_heme_qband_gate(
+    od_unst: torch.Tensor,
+    m_tissue: torch.Tensor,
+    m_glass: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute intrinsic erythrocyte hemoglobin Soret/Q-band gate `(delta_heme, r_heme, m_rbc)` in FP32.
+
+    Separates anucleate extravasated RBCs (strong green/blue absorption vs red transmittance:
+    `delta_heme > 0.08` and chromatic selectivity `r_heme = delta_heme / (od_r + 0.035) > 1.05`)
+    from achromatic dry Mie-scattered nuclei and neutral thick tissue folds (`r_heme < 0.30`).
+    """
+    with torch.amp.autocast(device_type=_device_type(od_unst), enabled=False):
+        od = od_unst.float()
+        od_r = od[:, 0:1]
+        od_g = od[:, 1:2]
+        od_b = od[:, 2:3]
+        delta_heme = F.relu(od_g - od_r) + 0.5 * F.relu(od_b - od_r)
+        r_heme = delta_heme / (od_r + 0.035)
+        mt = m_tissue.float().clamp(0.0, 1.0)
+        mg = m_glass.float().clamp(0.0, 1.0)
+        m_rbc = (
+            mt
+            * (1.0 - mg)
+            * torch.sigmoid((delta_heme - 0.080) / 0.020)
+            * torch.sigmoid((r_heme - 1.05) / 0.25)
+        ).clamp(0.0, 1.0)
+        return delta_heme, r_heme, m_rbc
+
+
+def project_latent_to_2ch(
+    z_latent: torch.Tensor,
+    target_hw: Tuple[int, int],
+) -> torch.Tensor:
+    """Deterministically project `(B, C_z, H_z, W_z)` latent to unit-variance 2-ch `(B, 2, H, W)`."""
+    with torch.amp.autocast(device_type=_device_type(z_latent), enabled=False):
+        zf = z_latent.float()
+        cz = zf.shape[1]
+        half = max(1, cz // 2)
+        z0 = zf[:, :half].sum(dim=1, keepdim=True) / math.sqrt(float(half))
+        z1 = zf[:, half:].sum(dim=1, keepdim=True) / math.sqrt(float(max(1, cz - half)))
+        z2 = torch.cat([z0, z1], dim=1)
+        if z2.shape[-2:] != (int(target_hw[0]), int(target_hw[1])):
+            z2 = F.interpolate(z2, size=(int(target_hw[0]), int(target_hw[1])), mode="bilinear", align_corners=False)
+        return z2
+
+
 def extract_physical_gland_conditioning(
     x_m11: torch.Tensor,
     m_glass: Optional[torch.Tensor] = None,
@@ -382,11 +465,13 @@ def extract_physical_gland_conditioning(
     mag: str = "10X",
     slide_hw: Optional[Tuple[int, int]] = None,
 ) -> Dict[str, torch.Tensor]:
-    """Extract low-bandwidth physical gland conditioning & dry-mass priors in FP32.
+    """Extract worm-free low-bandwidth physical gland, goblet-vacuole & heme conditioning in FP32.
 
-    Eliminates `1-4 px` dry air-mounted Mie-Fresnel scattering grit (`CASE-045`) via flat-field
-    condenser vignette normalization, scale-adaptive `LL3` low-pass grid, open crypt lumen gate,
-    band-pass DoG ridges, slide-relative focus gate, and dark-fold stray-light indicator.
+    Eliminates `1-4 px` dry air-mounted Mie-Fresnel scattering grit (`CASE-045`) and 1D DoG
+    worm-ridge artifacts via per-RGB-channel flat-field monotonic dry pseudo-OD, convex goblet
+    vacuole & open crypt lumen gating, 2D isotropic Hessian nuclear blobness vs. continuous
+    eosinophilic stroma decomposition, intrinsic hemoglobin Q-band erythrocyte veto (`m_rbc`),
+    slide-relative focus gate, and dark-fold stray-light indicator.
     """
     was_3d = x_m11.ndim == 3
     xin = x_m11.unsqueeze(0) if was_3d else x_m11
@@ -413,41 +498,41 @@ def extract_physical_gland_conditioning(
         mg = mg.clamp(0.0, 1.0)
         mt = mt.clamp(0.0, 1.0)
 
-        # 1. Flat-field condenser vignette normalization on 1/8 coarse illumination envelope
+        # 1. Per-RGB-channel 1/8 flat-field condenser envelope & monotonic dry pseudo-OD
         pad_h8 = (8 - (h % 8)) % 8
         pad_w8 = (8 - (w % 8)) % 8
         x_pad = F.pad(x_01_degrit, (0, pad_w8, 0, pad_h8), mode="replicate") if (pad_h8 or pad_w8) else x_01_degrit
-        lum_pad = _luminance(x_pad)
+        rgb_1_8 = F.avg_pool2d(x_pad, kernel_size=8, stride=8)
+        bg_max_rgb = F.max_pool2d(F.pad(rgb_1_8, (3, 3, 3, 3), mode="replicate"), kernel_size=7, stride=1)
 
-        lum_1_8 = F.avg_pool2d(lum_pad, kernel_size=8, stride=8)
-        bg_max = F.max_pool2d(F.pad(lum_1_8, (3, 3, 3, 3), mode="replicate"), kernel_size=7, stride=1)
         canon_glass = 0.62 if mag_key == "4X" else 0.72
+        lum_1_8 = _luminance(rgb_1_8)
         q90_bg = torch.quantile(lum_1_8.flatten(1), 0.90, dim=1).view(bsz, 1, 1, 1)
         bg_floor = torch.where(
             q90_bg < 0.56,
             torch.full_like(q90_bg, canon_glass),
             torch.full_like(q90_bg, 0.52),
         )
-        bg_env_1_8 = torch.maximum(_replicate_avg_pool2d(bg_max, kernel_size=7), bg_floor).clamp(0.50, 1.0)
-        bg_env = F.interpolate(bg_env_1_8, size=(h, w), mode="bilinear", align_corners=False)
+        bg_env_1_8 = torch.maximum(_replicate_avg_pool2d(bg_max_rgb, kernel_size=7), bg_floor).clamp(0.50, 1.0)
+        bg_env_rgb = F.interpolate(bg_env_1_8, size=(h, w), mode="bilinear", align_corners=False)
 
-        lum_raw = _luminance(x_01_degrit)
-        lum_ff = (lum_raw / bg_env * 0.968).clamp(0.0, 1.0)
+        t_ff = (x_01_degrit / bg_env_rgb.clamp(min=0.45)).clamp(1e-3, 1.05)
+        od_unst = -torch.log10(t_ff.clamp(0.04, 1.0))  # (B, 3, H, W) in [0, 1.40]
+        d_dry = 0.299 * od_unst[:, 0:1] + 0.587 * od_unst[:, 1:2] + 0.114 * od_unst[:, 2:3]
+        lum_ff = _luminance(t_ff).clamp(0.0, 1.0)
+        dry_mass_01 = (d_dry / 1.15).clamp(0.0, 1.0)
 
-        # Local contrast de-scattering inside thick mucosal tissue
-        mu_31 = _replicate_avg_pool2d(lum_ff, kernel_size=31)
-        sq_31 = _replicate_avg_pool2d(lum_ff * lum_ff, kernel_size=31)
-        std_31 = torch.sqrt((sq_31 - mu_31 * mu_31).clamp(min=0.0) + 1e-6)
-        z_local = ((mu_31 - lum_ff) / (std_31 + 0.04)).clamp(-2.5, 2.5)
-        gray_inv = ((1.0 - lum_ff) + 0.08 * z_local * mt).clamp(0.0, 1.0)
-
-        # 2. Scale-adaptive LL3 low-pass grid
+        # 2. Scale-adaptive LL3 low-pass grid on monotonic dry optical density (zero 1:1 grit)
         max_sdim = max(slide_hw) if slide_hw is not None else max(h, w)
         use_6x6_ll3 = (mag_key == "4X") and (1400 <= max_sdim <= 3000)
         ll_pool = 6 if use_6x6_ll3 else 8
         pad_h_ll = (ll_pool - (h % ll_pool)) % ll_pool
         pad_w_ll = (ll_pool - (w % ll_pool)) % ll_pool
-        g_pad = F.pad(gray_inv, (0, pad_w_ll, 0, pad_h_ll), mode="replicate") if (pad_h_ll or pad_w_ll) else gray_inv
+        g_pad = (
+            F.pad(dry_mass_01, (0, pad_w_ll, 0, pad_h_ll), mode="replicate")
+            if (pad_h_ll or pad_w_ll)
+            else dry_mass_01
+        )
         ll3 = F.avg_pool2d(g_pad, kernel_size=ll_pool, stride=ll_pool)
         ll3_smooth = _binomial_3x3_smooth(ll3)
         ll3_up = F.interpolate(ll3_smooth, size=(h, w), mode="bilinear", align_corners=False).clamp(0.0, 1.0)
@@ -460,82 +545,125 @@ def extract_physical_gland_conditioning(
         grad_1_8 = F.interpolate(grad_8, size=(h, w), mode="bilinear", align_corners=False)
         grad_1_8 = (grad_1_8 / grad_1_8.amax(dim=(2, 3), keepdim=True).clamp(min=0.10)).clamp(0.0, 1.0)
 
-        # 4. Open bright low-variance crypt lumen mask & debris separation
-        mt_dil = F.max_pool2d(F.pad(mt, (4, 4, 4, 4), mode="replicate"), kernel_size=9, stride=1)
-        mt_closed = -F.max_pool2d(F.pad(-mt_dil, (4, 4, 4, 4), mode="replicate"), kernel_size=9, stride=1)
-        interior_env = (mt_closed * (1.0 - mg)).clamp(0.0, 1.0)
+        # 4. Open bright crypt lumen & intratissue goblet-vacuole zero-OD gate (zero exterior halo)
+        mt_bin = (mt > 0.45).float()
+        mt_dil = F.max_pool2d(F.pad(mt_bin, (8, 8, 8, 8), mode="replicate"), kernel_size=17, stride=1)
+        mt_closed = -F.max_pool2d(F.pad(-mt_dil, (8, 8, 8, 8), mode="replicate"), kernel_size=17, stride=1)
+        # Mild erosion keeps interior_env strictly inside tissue so outer tissue-glass border never halos
+        mt_eroded_env = -F.max_pool2d(F.pad(-mt_closed, (2, 2, 2, 2), mode="replicate"), kernel_size=5, stride=1)
+        interior_env = (mt_eroded_env * (1.0 - mg)).clamp(0.0, 1.0)
 
         lum_orig = _luminance(x_01)
         mu_5 = _replicate_avg_pool2d(lum_orig, kernel_size=5)
         var_5 = (_replicate_avg_pool2d(lum_orig * lum_orig, kernel_size=5) - mu_5 * mu_5).clamp(min=0.0)
+        mu_15 = _replicate_avg_pool2d(lum_ff, kernel_size=15)
+        mu_31 = _replicate_avg_pool2d(lum_ff, kernel_size=31)
         lum_orig_p = F.pad(lum_orig, (1, 1, 1, 1), mode="replicate")
         grad_3 = torch.sqrt(
             F.conv2d(lum_orig_p, sx * 0.125).pow(2) + F.conv2d(lum_orig_p, sy * 0.125).pow(2) + 1e-8
         )
 
+        # Macro open crypt lumens (smooth bright cavities)
         p90_slide = torch.quantile(lum_ff.flatten(1), 0.90, dim=1).view(bsz, 1, 1, 1).clamp(0.86, 0.98)
-        bright_global = torch.sigmoid((lum_ff - (p90_slide - 0.075)) / 0.018)
-        bright_crypt_hole = torch.sigmoid((lum_ff - mu_31 - 0.075) / 0.020) * torch.sigmoid((lum_orig - 0.52) / 0.022)
-        bright_cavity = torch.maximum(bright_global, bright_crypt_hole)
-        raw_bright_guard = torch.sigmoid((lum_orig - (0.52 if mag_key == "4X" else 0.58)) / 0.025)
-        low_debris_var = (
-            torch.sigmoid((0.00065 - var_5) / 0.00018) * torch.sigmoid((0.022 - grad_3) / 0.006)
+        bright_global = torch.sigmoid((lum_ff - (p90_slide - 0.065)) / 0.018)
+        bright_crypt_hole = (
+            torch.sigmoid((lum_ff - mu_31 - 0.105) / 0.022)
+            * torch.sigmoid((lum_orig - (0.50 if mag_key == "4X" else 0.56)) / 0.025)
         )
+        low_var_macro = (
+            torch.sigmoid((0.00090 - var_5) / 0.00025)
+            * torch.sigmoid((0.028 - grad_3) / 0.008)
+        )
+        m_lumen_macro = interior_env * torch.maximum(bright_global, bright_crypt_hole) * low_var_macro
+
+        # Convex intratissue goblet-cell mucin vacuoles (local transmittance peaks with low dry OD)
+        lap_k = torch.tensor([[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]], device=xf.device).view(1, 1, 3, 3)
+        l_sm = _gaussian_blur_2d(lum_ff, sigma=1.2)
+        neg_lap = -F.conv2d(F.pad(l_sm, (1, 1, 1, 1), mode="replicate"), lap_k)
+        m_goblet_raw = (
+            interior_env
+            * torch.sigmoid((lum_ff - mu_15 - 0.075) / 0.018)
+            * torch.sigmoid((lum_ff - 0.78) / 0.026)
+            * torch.sigmoid((0.090 - d_dry) / 0.020)
+            * torch.sigmoid((neg_lap + 0.001) / 0.0035)
+        )
+        m_goblet_open = _morphological_open(m_goblet_raw, kernel_size=3)
         m_lumen_clean = _gaussian_blur_2d(
-            bright_cavity * raw_bright_guard * low_debris_var * interior_env, sigma=1.1
+            torch.maximum(m_lumen_macro, m_goblet_open), sigma=0.9
         ).clamp(0.0, 1.0)
 
+        # Preserve interior debris texture without creating exterior glass halos
         m_debris = (
-            mt_closed
+            mt_eroded_env
+            * (1.0 - mg)
             * torch.maximum(
-                torch.sigmoid((var_5 - 0.00065) / 0.00020),
-                torch.sigmoid((grad_3 - 0.022) / 0.006),
+                torch.sigmoid((var_5 - 0.00090) / 0.00025),
+                torch.sigmoid((grad_3 - 0.028) / 0.008),
             )
         ).clamp(0.0, 1.0)
-        mg_ext = (mg * (1.0 - m_debris)).clamp(0.0, 1.0)
-        mt_eff = torch.maximum(mt, 0.65 * m_debris).clamp(0.0, 1.0)
+        mg_ext = mg.clamp(0.0, 1.0)
+        mt_eff = torch.maximum(mt, 0.50 * m_debris).clamp(0.0, 1.0)
 
         # 5. Clean-glass & clean-lumen zero-OD trajectory gate `tau_gate`
-        mg_smooth = (_gaussian_blur_2d(mg_ext, sigma=1.1) * (1.0 - m_debris)).clamp(0.0, 1.0)
+        mg_smooth = _gaussian_blur_2d(mg_ext, sigma=1.0).clamp(0.0, 1.0)
         tau_gate = torch.clamp(1.0 - torch.maximum(mg_smooth, m_lumen_clean), 0.0, 1.0)
 
-        # 6. Band-pass DoG ridges + Gladstone-Dale dry-mass initial concentration prior `c0_dry`
-        if mag_key == "10X":
-            g_a = _gaussian_blur_2d(gray_inv, sigma=1.8)
-            g_b = _gaussian_blur_2d(gray_inv, sigma=3.6)
-            g_c = _gaussian_blur_2d(gray_inv, sigma=7.0)
-            dog_band = torch.cat(
-                [
-                    ((g_a - g_b) * 4.2).clamp(-1.0, 1.0) * tau_gate,
-                    ((g_b - g_c) * 3.8).clamp(-1.0, 1.0) * tau_gate,
-                ],
-                dim=1,
-            )
-            dog_ridge = _gaussian_blur_2d(gray_inv, sigma=1.8) - _gaussian_blur_2d(gray_inv, sigma=6.5)
-        else:
-            g_a = _gaussian_blur_2d(gray_inv, sigma=2.4)
-            g_b = _gaussian_blur_2d(gray_inv, sigma=6.0)
-            g_c = _gaussian_blur_2d(gray_inv, sigma=10.5)
-            dog_band = torch.cat(
-                [
-                    ((g_a - g_b) * 4.0).clamp(-1.0, 1.0) * tau_gate,
-                    ((g_b - g_c) * 3.6).clamp(-1.0, 1.0) * tau_gate,
-                ],
-                dim=1,
-            )
-            dog_ridge = _gaussian_blur_2d(gray_inv, sigma=2.6) - _gaussian_blur_2d(gray_inv, sigma=9.5)
+        # 6. Intrinsic hemoglobin Soret/Q-band erythrocyte veto (HC-04)
+        delta_heme, r_heme, m_rbc = compute_heme_qband_gate(od_unst, mt_eff, mg_ext)
 
-        # Include contrast-normalized smooth local darkness z_pos so dark thick mucosa
-        # (meanRGB ~ 38/255) retains nuclear/glandular ridge contrast instead of zeroing c0_h.
-        z_smooth = _gaussian_blur_2d(z_local, sigma=1.6)
-        z_pos = F.relu(z_smooth - 0.25)
-        c0_h = (2.8 * F.relu(dog_ridge - 0.020) + 0.22 * z_pos).clamp(0.0, 1.35) * tau_gate
-        # Initialize Eosin dry-mass prior at physiological translucent rose-pink stroma scale (~0.16-0.28)
-        c0_e = (0.28 * ll3_up * mt_eff + 0.06 * mt_eff + 0.08 * m_debris).clamp(0.0, 0.75) * tau_gate
+        # 7. Worm-free 2D concave nuclear condensation vs. continuous eosinophilic stroma decomposition
+        sigma_nuc = 2.0 if mag_key == "10X" else 2.6
+        sigma_fine = 1.2 if mag_key == "10X" else 1.6
+        sigma_broad = 8.0 if mag_key == "10X" else 10.5
+        u_nuc = _gaussian_blur_2d(d_dry, sigma=sigma_nuc)
+        lam1, lam2, _, _ = compute_2d_hessian_eigenvalues(u_nuc, sigma=sigma_nuc)
+        # Exact 2D concave blobness: strictly 0 on 1D Turing ridges (lam2 >= 0) and valleys
+        b_nuc = (torch.sqrt(F.relu(-lam1) * F.relu(-lam2) + 1e-10) - 1e-5).clamp(min=0.0)
+        d_smooth = _gaussian_blur_2d(d_dry, sigma=sigma_fine)
+        d_broad = _gaussian_blur_2d(d_dry, sigma=sigma_broad)
+        d_nuc = F.relu(d_smooth - 0.78 * d_broad - 0.018)
+
+        d_q65_list: List[torch.Tensor] = []
+        for bi in range(bsz):
+            t_sel = tau_gate[bi, 0] > 0.35
+            if int(t_sel.sum().item()) >= 32:
+                vals_d = d_dry[bi, 0][t_sel]
+                if vals_d.numel() > 8192:
+                    vals_d = vals_d[:: max(1, vals_d.numel() // 8192)]
+                q65 = torch.quantile(vals_d, 0.65)
+            else:
+                q65 = torch.tensor(0.30, device=xf.device, dtype=torch.float32)
+            d_q65_list.append(q65.view(1, 1, 1))
+        d_q65 = torch.stack(d_q65_list, dim=0)
+
+        s_nuc = (
+            tau_gate
+            * (1.0 - m_rbc)
+            * (1.45 * d_nuc + 2.40 * b_nuc + 0.45 * F.relu(_gaussian_blur_2d(d_dry, sigma=1.4) - d_q65))
+        ).clamp(min=0.0)
+        s_stroma = (
+            tau_gate
+            * (
+                0.26 * mt_eff
+                + 0.85 * _gaussian_blur_2d(d_dry, sigma=2.2)
+                + 0.65 * m_rbc * (2.0 * delta_heme).clamp(0.25, 0.90)
+            )
+        ).clamp(min=0.0)
+
+        c0_h = (1.65 * s_nuc).clamp(0.0, 1.35) * tau_gate
+        c0_e = s_stroma.clamp(0.0, 0.95) * tau_gate
         c0_dry = torch.cat([c0_h, c0_e], dim=1)
 
-        # 7. Slide-relative MTF focus gate (smoothed at 1/4 so 1:1 edges never leak)
-        lap_k = torch.tensor([[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]], device=xf.device).view(1, 1, 3, 3)
+        # Checkpoint-compatible 2-channel `dog_band` (shape (B, 2, H, W), 0 state_dict key drift)
+        dog_band = torch.cat(
+            [
+                torch.tanh(2.2 * s_nuc),
+                torch.tanh(1.6 * s_stroma - 1.2 * m_rbc),
+            ],
+            dim=1,
+        )
+
+        # 8. Slide-relative MTF focus gate (smoothed at 1/4 so 1:1 edges never leak)
         lap_resp = F.conv2d(F.pad(lum_orig * 255.0, (1, 1, 1, 1), mode="replicate"), lap_k)
         lap_var_15 = _replicate_avg_pool2d(lap_resp * lap_resp, kernel_size=15)
         floor_v = 12.0 if mag_key == "4X" else 6.0
@@ -559,12 +687,26 @@ def extract_physical_gland_conditioning(
         )
         focus_gate = F.interpolate(focus_1_4, size=(h, w), mode="bilinear", align_corners=False).clamp(0.0, 1.0)
 
-        # 8. Thick dark-fold / stray-light saturation indicator (low flat-field transmittance)
+        # 9. Thick dark-fold / stray-light saturation indicator & local optical ambiguity field
         dark_fold_raw = torch.sigmoid((0.20 - lum_ff) / 0.05) * mt_eff
         dark_fold_1_4 = F.avg_pool2d(
             F.pad(dark_fold_raw, (0, pad_w4, 0, pad_h4), mode="replicate"), kernel_size=4, stride=4
         )
         dark_fold_mask = F.interpolate(dark_fold_1_4, size=(h, w), mode="bilinear", align_corners=False).clamp(0.0, 1.0)
+
+        d_dry_p = F.pad(d_dry, (1, 1, 1, 1), mode="replicate")
+        grad_dry = torch.sqrt(
+            F.conv2d(d_dry_p, sx * 0.125).pow(2) + F.conv2d(d_dry_p, sy * 0.125).pow(2) + 1e-8
+        )
+        opt_ambiguity = (
+            tau_gate
+            * (
+                0.10
+                + 0.50 * (1.0 - focus_gate)
+                + 0.65 * dark_fold_mask
+                + 0.30 * torch.sigmoid(10.0 * (grad_dry - 0.05))
+            ).clamp(0.08, 1.0)
+        )
 
         s_gland = torch.cat([ll3_up, mt_eff, m_lumen_clean, grad_1_8], dim=1)
 
@@ -578,6 +720,13 @@ def extract_physical_gland_conditioning(
         "dog_band": dog_band,
         "focus_gate": focus_gate,
         "dark_fold_mask": dark_fold_mask,
+        "d_dry": d_dry,
+        "delta_heme": delta_heme,
+        "r_heme": r_heme,
+        "m_rbc": m_rbc,
+        "s_nuc": s_nuc,
+        "s_stroma": s_stroma,
+        "opt_ambiguity": opt_ambiguity,
     }
 
 
@@ -1158,6 +1307,7 @@ class OverlapStochasticBridgeNet(nn.Module):
         init_eps: Optional[torch.Tensor] = None,
         step_eps_list: Optional[List[torch.Tensor]] = None,
         sigma_lat: Optional[torch.Tensor] = None,
+        base_var_od: Optional[torch.Tensor] = None,
         deterministic: bool = False,
         posterior_scale: float = 1.0,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1171,25 +1321,29 @@ class OverlapStochasticBridgeNet(nn.Module):
         tau = cond["tau_gate"].float()
         bsz, _, h, w = c0_dry.shape
 
-        if sigma_lat is None:
-            sigma_lat, base_var_od = self.predict_uncertainty_scales(cond)
-        else:
-            _, base_var_od = self.predict_uncertainty_scales(cond)
+        if sigma_lat is None or base_var_od is None:
+            sig_pred, bv_pred = self.predict_uncertainty_scales(cond)
+            if sigma_lat is None:
+                sigma_lat = sig_pred
+            if base_var_od is None:
+                base_var_od = bv_pred
 
         if deterministic:
             z_use = None
             c_t = c0_dry * tau
         else:
-            z_use = (
+            z_raw = (
                 z_latent
                 if z_latent is not None
                 else self.sample_latent(bsz, (h, w), device=c0_dry.device)
             )
-            if p_scale != 1.0:
-                z_use = z_use * p_scale
+            z_use = z_raw * p_scale if p_scale != 1.0 else z_raw
             eps0 = torch.randn_like(c0_dry) if init_eps is None else init_eps.to(c0_dry.device, dtype=torch.float32)
-            # Reparameterized stochastic initialization scaled directly by sigma_lat (differentiable!)
-            c_t = F.relu(c0_dry + (0.24 * p_scale) * sigma_lat.float() * eps0) * tau
+            # ReSeed-inspired coherent 1/4-scale + smoothed first-step innovation prevents
+            # BlurDownsample2d from attenuating t=0 stochastic posterior dispersion by 16x.
+            z_2ch_up = project_latent_to_2ch(z_raw, (h, w))
+            eta0 = math.sqrt(0.75) * z_2ch_up + math.sqrt(0.25) * _gaussian_blur_2d(eps0, sigma=1.1)
+            c_t = F.relu(c0_dry + (0.34 * p_scale) * sigma_lat.float() * eta0) * tau
 
         dt = 1.0 / float(steps)
         for idx in range(steps):
@@ -1216,6 +1370,19 @@ class OverlapStochasticBridgeNet(nn.Module):
 
         mg_lock = (1.0 - cond["m_glass"].float().clamp(0.0, 1.0)).clamp(0.0, 1.0)
         c_eff = apply_nuclear_cytoplasmic_steric_exclusion(c_t) * tau * mg_lock
+
+        # Intrinsic hemoglobin Soret/Q-band optical conservation (HC-04): suppress nuclear C_H -> 0
+        # and route anucleate extravasated erythrocytes smoothly into eosinophilic C_E.
+        m_rbc = cond.get("m_rbc")
+        delta_heme = cond.get("delta_heme")
+        if m_rbc is not None and delta_heme is not None:
+            m_rbc_f = m_rbc.float().clamp(0.0, 1.0)
+            dh_f = delta_heme.float().clamp(min=0.0)
+            ch_out = c_eff[:, 0:1] * (1.0 - 0.95 * m_rbc_f)
+            ce_rbc = m_rbc_f * (2.1 * dh_f).clamp(0.35, 0.95)
+            ce_out = torch.maximum(c_eff[:, 1:2], ce_rbc) * tau * mg_lock
+            c_eff = torch.cat([ch_out, ce_out], dim=1)
+
         return c_eff, sigma_lat, base_var_od
 
     def sample_posterior_detailed(
@@ -1255,6 +1422,7 @@ class OverlapStochasticBridgeNet(nn.Module):
         # Tile conditioning across K draws for single-pass vectorized GPU/CPU execution
         cond_k = {k: v.repeat_interleave(k_samples, dim=0) for k, v in cond.items()}
         sigma_lat_k = sigma_lat.repeat_interleave(k_samples, dim=0)
+        base_var_k = base_var_od.repeat_interleave(k_samples, dim=0)
 
         gen: Optional[torch.Generator] = None
         if seed is not None:
@@ -1282,6 +1450,7 @@ class OverlapStochasticBridgeNet(nn.Module):
             init_eps=init_eps_k,
             step_eps_list=step_eps,
             sigma_lat=sigma_lat_k,
+            base_var_od=base_var_k,
             deterministic=False,
             posterior_scale=posterior_scale,
         )
@@ -1347,6 +1516,9 @@ class OverlapStochasticBridgeNet(nn.Module):
             "samples_he_rgb": samples_he_rgb,
             "m_glass": m_glass_f,
             "m_tissue": m_tissue_f,
+            "m_lumen_clean": cond["m_lumen_clean"].float(),
+            "m_rbc": cond["m_rbc"].float(),
+            "delta_heme": cond["delta_heme"].float(),
             "tau_gate": tau,
             "sigma_lat": sigma_lat.float(),
             "base_var_od": base_var_od.float(),
@@ -1430,5 +1602,11 @@ class ExponentialMovingAverage:
     def safe_state_dict(self) -> Dict[str, torch.Tensor]:
         return {k: v.detach().cpu() for k, v in self.ema_model.state_dict().items()}
 
-    def load_safe_state_dict(self, state_dict: Dict[str, torch.Tensor]) -> None:
+    def load_safe_state_dict(
+        self,
+        state_dict: Dict[str, torch.Tensor],
+        num_updates: Optional[int] = None,
+    ) -> None:
         self.ema_model.load_state_dict(state_dict, strict=True)
+        if num_updates is not None:
+            self.num_updates = max(0, int(num_updates))

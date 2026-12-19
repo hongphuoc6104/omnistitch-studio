@@ -33,10 +33,13 @@ __all__ = [
     "TrackCLossSuite",
     "TrackCTrainer",
     "WholeStripGatedABMIL",
+    "build_hungarian_teacher_soft_prototypes",
     "build_physical_unstained_tensor",
     "compute_califuse_jsd",
     "compute_native_laplacian_variance",
+    "derive_deterministic_probe_labels",
     "evaluate_track_c_checkpoint",
+    "fit_frozen_mrl_probes",
     "render_cividis_deferral_contour",
     "run_track_c_cli",
     "warp_tensor_homography_3x3",
@@ -67,7 +70,10 @@ _SYMBOL_TO_MODULE: Dict[str, str] = {
     "TrackCConfig": ".trainer",
     "TrackCTrainer": ".trainer",
     "run_track_c_cli": ".trainer",
+    "build_hungarian_teacher_soft_prototypes": ".eval_checkpoint",
+    "derive_deterministic_probe_labels": ".eval_checkpoint",
     "evaluate_track_c_checkpoint": ".eval_checkpoint",
+    "fit_frozen_mrl_probes": ".eval_checkpoint",
 }
 
 
