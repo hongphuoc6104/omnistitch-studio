@@ -48,6 +48,7 @@ _EXPORTS: Dict[str, Tuple[str, str]] = {
     "MultiViewOverlapEquivarianceLoss": (".losses", "MultiViewOverlapEquivarianceLoss"),
     "PanopticTwoToneChromaticCouplingLoss": (".losses", "PanopticTwoToneChromaticCouplingLoss"),
     "RealDomainNuclearSelfTrainingLoss": (".losses", "RealDomainNuclearSelfTrainingLoss"),
+    "SoftDeadzoneBeerLambertChromatinLoss": (".losses", "SoftDeadzoneBeerLambertChromatinLoss"),
     "TissueStratifiedPatchSWDLoss": (".losses", "TissueStratifiedPatchSWDLoss"),
     "calibrate_patient_cluster_conformal": (".losses", "calibrate_patient_cluster_conformal"),
     "compute_2d_fft_log_psd_loss": (".losses", "compute_2d_fft_log_psd_loss"),
@@ -59,6 +60,7 @@ _EXPORTS: Dict[str, Tuple[str, str]] = {
     "RealPublicGIPanopticSampler": (".trainer", "RealPublicGIPanopticSampler"),
     "TrackBConfig": (".trainer", "TrackBConfig"),
     "TrackBTrainer": (".trainer", "TrackBTrainer"),
+    "apply_track_b_stage_selective_wiseft": (".trainer", "apply_track_b_stage_selective_wiseft"),
 }
 
 __all__ = list(_EXPORTS.keys())

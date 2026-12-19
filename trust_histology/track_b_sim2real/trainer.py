@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 from collections import OrderedDict
 import concurrent.futures
+import copy
 from dataclasses import asdict, dataclass
 import hashlib
 import json
@@ -40,6 +41,16 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from trust_histology.common.foundation_r3gan import (
+    OrthogonalPathologyProjectedDiscriminator,
+    PatchSampleMLP,
+    R3GANFoundationLossEngine,
+    compute_multilayer_patchnce,
+    ensure_spectral_norm_initialized,
+    estimate_batch_native_i0,
+    layer_selective_wiseft_blend,
+)
+
 from .losses import (
     DifferentiableBettiGlandLoss,
     EvidentialDirichletLoss,
@@ -50,6 +61,7 @@ from .losses import (
     MultiViewOverlapEquivarianceLoss,
     PanopticTwoToneChromaticCouplingLoss,
     RealDomainNuclearSelfTrainingLoss,
+    SoftDeadzoneBeerLambertChromatinLoss,
     TissueStratifiedPatchSWDLoss,
     compute_2d_fft_log_psd_loss,
     compute_four_way_panoptic_audit,
@@ -220,6 +232,82 @@ def _extract_hematoxylin_nuclei_watershed(
     return lut[raw_inst]
 
 
+def _compact_relabel_area_filter(
+    inst_map: np.ndarray,
+    min_area: int = 4,
+    max_area: int = 320,
+) -> np.ndarray:
+    """Filter downsampled instance IDs by 10X pixel area bounds and compact-relabel `1..K`."""
+    raw = np.asarray(inst_map, dtype=np.int32)
+    max_id = int(raw.max())
+    if max_id <= 0:
+        return np.zeros(raw.shape, dtype=np.int32)
+    areas = np.bincount(raw.ravel(), minlength=max_id + 1)
+    valid = (areas >= int(min_area)) & (areas <= int(max_area))
+    valid[0] = False
+    valid_ids = np.nonzero(valid)[0]
+    if valid_ids.size == 0:
+        return np.zeros(raw.shape, dtype=np.int32)
+    lut = np.zeros(max_id + 1, dtype=np.int32)
+    lut[valid_ids] = np.arange(1, valid_ids.size + 1, dtype=np.int32)
+    return lut[raw]
+
+
+def _build_crossfaded_mosaic(
+    tiles: Sequence[np.ndarray],
+    grid_side: int = 2,
+    blend_px: int = 16,
+) -> np.ndarray:
+    """Build a `(grid_side x grid_side)` seamless cross-faded mosaic from equal-sized RGB tiles.
+
+    Eliminates hard synthetic seam edges (which would otherwise trigger false phase-gradient rims
+    in `MKTV8ForwardPhysics`) so 20X `224x224` CRC tiles can be downsampled `0.5x` via `INTER_AREA`
+    without EVER upscaling `224 -> 256`!
+    """
+    g = max(1, int(grid_side))
+    th, tw = tiles[0].shape[:2]
+    b = max(0, min(int(blend_px), th // 4, tw // 4))
+    step_y = th - b
+    step_x = tw - b
+    out_h = th + (g - 1) * step_y
+    out_w = tw + (g - 1) * step_x
+    acc = np.zeros((out_h, out_w, 3), dtype=np.float32)
+    w_acc = np.zeros((out_h, out_w, 1), dtype=np.float32)
+
+    wy = np.ones((th,), dtype=np.float32)
+    wx = np.ones((tw,), dtype=np.float32)
+    if b > 0:
+        ramp = np.linspace(0.0, 1.0, b + 2, dtype=np.float32)[1:-1]
+        wy[:b] = ramp
+        wy[-b:] = ramp[::-1]
+        wx[:b] = ramp
+        wx[-b:] = ramp[::-1]
+    weight_2d = np.outer(wy, wx)[..., None]
+
+    for r in range(g):
+        for c in range(g):
+            t_arr = tiles[r * g + c].astype(np.float32)
+            if t_arr.shape[:2] != (th, tw):
+                t_arr = cv2.resize(t_arr, (tw, th), interpolation=cv2.INTER_AREA).astype(np.float32)
+            # Keep outer borders at full weight 1.0; only feather interior overlap seams.
+            w_tile = weight_2d.copy()
+            if b > 0:
+                if r == 0:
+                    w_tile[:b, :, :] = 1.0
+                if r == g - 1:
+                    w_tile[-b:, :, :] = 1.0
+                if c == 0:
+                    w_tile[:, :b, :] = 1.0
+                if c == g - 1:
+                    w_tile[:, -b:, :] = 1.0
+            y0 = r * step_y
+            x0 = c * step_x
+            acc[y0 : y0 + th, x0 : x0 + tw] += t_arr * w_tile
+            w_acc[y0 : y0 + th, x0 : x0 + tw] += w_tile
+    out = acc / np.maximum(w_acc, 1e-6)
+    return np.ascontiguousarray(np.clip(np.round(out), 0.0, 255.0).astype(np.uint8))
+
+
 def _apply_d4_aug(
     img: np.ndarray,
     rng: np.random.Generator,
@@ -361,7 +449,7 @@ class RealPublicGIPanopticSampler:
         c_h: np.ndarray,
         c_e: np.ndarray,
     ) -> np.ndarray:
-        """Assign biophysically grounded 6-class priors to GlaS nuclei in one vectorized pass."""
+        """Assign biophysically grounded 6-class priors to scale-aligned 10X GlaS nuclei in one pass."""
         ct_map = np.zeros(inst_map.shape, dtype=np.int64)
         fg_ys, fg_xs = np.nonzero(inst_map > 0)
         if fg_ys.size == 0:
@@ -397,8 +485,9 @@ class RealPublicGIPanopticSampler:
         cls_lut[1:] = 3
         # Connective/fibroblast: elongated spindle or lower hematoxylin density.
         cls_lut[(aspect > 1.75) | (mean_ch < 0.42)] = 4
-        # Lymphocyte: compact, round, hyperchromatic stromal nucleus.
-        cls_lut[(areas <= 60) & (mean_ch >= 0.48) & (aspect <= 1.65)] = 2
+        # Lymphocyte: compact, round, hyperchromatic stromal nucleus (Wave-5 10X area <= 22 px^2, 0.25x 20X).
+        lym_max_area = 22 if self.magnification == "10X" else 60
+        cls_lut[(areas <= lym_max_area) & (mean_ch >= 0.48) & (aspect <= 1.65)] = 2
         # Eosinophil: strong eosinophilic cytoplasmic signal around stromal nucleus.
         cls_lut[(mean_ce > 0.65) & (aspect <= 1.65) & (gland_frac < 0.35)] = 6
         # Epithelial: nuclei residing inside exact Warwick GlaS ground-truth glands!
@@ -415,39 +504,66 @@ class RealPublicGIPanopticSampler:
             anno = cv2.resize(anno, (w, h), interpolation=cv2.INTER_NEAREST)
 
         ps = self.patch_size
-        # Random FOV scale jitter [1.0, 1.45] to bridge 20X GlaS -> 10X/15X CTUMP scale.
+        # Wave-5 exact 0.5x physical scale alignment (20X 0.50 um/px -> 10X 0.85-1.00 um/px):
+        # Sample kappa in [1.65, min(2.15, min(H, W) / P)], extract 20X watershed nuclei FIRST
+        # while adjacent epithelial nuclei are cleanly separated, then downsample RGB via anti-aliased
+        # INTER_AREA and masks/instances via INTER_NEAREST, and recompute exact 10X HV maps!
         max_side = min(h, w)
+        is_downscaled = False
         if max_side >= ps:
-            src_ps = int(round(ps * float(rng.uniform(1.0, min(1.45, max_side / float(ps))))))
-            src_ps = max(ps, min(src_ps, max_side))
+            max_kappa = min(2.15, max_side / float(ps))
+            min_kappa = min(1.65, max_kappa)
+            kappa = float(rng.uniform(min_kappa, max_kappa)) if max_kappa > min_kappa + 1e-4 else max_kappa
+            src_ps = max(ps, min(int(round(ps * kappa)), max_side))
             y0 = int(rng.integers(0, h - src_ps + 1))
             x0 = int(rng.integers(0, w - src_ps + 1))
-            crop_rgb = rgb_u8[y0 : y0 + src_ps, x0 : x0 + src_ps]
-            crop_anno = anno[y0 : y0 + src_ps, x0 : x0 + src_ps]
-            if src_ps != ps:
-                crop_rgb = cv2.resize(crop_rgb, (ps, ps), interpolation=cv2.INTER_CUBIC)
-                crop_anno = cv2.resize(crop_anno, (ps, ps), interpolation=cv2.INTER_NEAREST)
+            crop_rgb_src = rgb_u8[y0 : y0 + src_ps, x0 : x0 + src_ps]
+            crop_anno_src = anno[y0 : y0 + src_ps, x0 : x0 + src_ps]
+            is_downscaled = src_ps > int(round(ps * 1.15))
         else:
-            crop_rgb = cv2.resize(rgb_u8, (ps, ps), interpolation=cv2.INTER_CUBIC)
-            crop_anno = cv2.resize(anno, (ps, ps), interpolation=cv2.INTER_NEAREST)
+            crop_rgb_src = rgb_u8
+            crop_anno_src = anno
 
-        crop_rgb, crop_anno = _apply_d4_aug(crop_rgb, rng, crop_anno)
-        assert crop_anno is not None
+        crop_rgb_src, crop_anno_src = _apply_d4_aug(crop_rgb_src, rng, crop_anno_src)
+        assert crop_anno_src is not None
+
+        # Step A: Extract discrete 20X watershed nuclear instances BEFORE 0.5x downsampling!
+        he_src_hwc = np.clip(crop_rgb_src.astype(np.float32) * (1.0 / 255.0), 0.0, 1.0)
+        ch_src, ce_src = _unmix_he_numpy(he_src_hwc, self.V, self.V_pinv)
+        inst_src = _extract_hematoxylin_nuclei_watershed(ch_src, ce_src)
+
+        # Step B: Anti-aliased INTER_AREA RGB + exact INTER_NEAREST anno/inst downsampling to 10X!
+        if crop_rgb_src.shape[:2] != (ps, ps):
+            interp_rgb = cv2.INTER_AREA if (crop_rgb_src.shape[0] >= ps and crop_rgb_src.shape[1] >= ps) else cv2.INTER_CUBIC
+            crop_rgb = cv2.resize(crop_rgb_src, (ps, ps), interpolation=interp_rgb)
+            crop_anno = cv2.resize(crop_anno_src, (ps, ps), interpolation=cv2.INTER_NEAREST)
+            inst_raw_10x = cv2.resize(inst_src, (ps, ps), interpolation=cv2.INTER_NEAREST)
+            inst_map = _compact_relabel_area_filter(
+                inst_raw_10x,
+                min_area=4 if is_downscaled else 6,
+                max_area=320 if is_downscaled else 1200,
+            )
+        else:
+            crop_rgb = crop_rgb_src
+            crop_anno = crop_anno_src
+            inst_map = inst_src
+
+        # Step C: Unmix 10X anti-aliased RGB, recompute exact 10X HV maps, and use 10X k3 lumen erosion!
         he_hwc = np.clip(crop_rgb.astype(np.float32) * (1.0 / 255.0), 0.0, 1.0)
         c_h, c_e = _unmix_he_numpy(he_hwc, self.V, self.V_pinv)
 
         gland_bin = (crop_anno > 0).astype(np.uint8)
         gland_interior = gland_bin.astype(np.float32)
 
+        k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
         tissue_raw = (((c_h + c_e) > 0.08) | (gland_bin > 0)).astype(np.uint8)
         tissue = cv2.morphologyEx(tissue_raw, cv2.MORPH_CLOSE, k5).astype(np.float32)
 
-        inst_map = _extract_hematoxylin_nuclei_watershed(c_h, c_e)
         hv_map = _compute_hv_maps(inst_map)
 
-        # Topologically enclosed lumen strictly inside eroded GT gland boundary so wall encloses lumen!
-        inner_gland = cv2.erode(gland_bin, k5)
+        # Topologically enclosed lumen strictly inside 10X-eroded (k3) GT gland boundary so 6-12 px walls stay intact!
+        inner_gland = cv2.erode(gland_bin, k3)
         gland_lumen = ((inner_gland > 0) & (c_h < 0.20) & (c_e < 0.26) & (inst_map == 0)).astype(np.float32)
         gland_wall = np.clip(gland_interior - gland_lumen, 0.0, 1.0).astype(np.float32)
         ct_map = self._assign_glas_cell_types(inst_map, gland_interior, c_h, c_e)
@@ -468,18 +584,75 @@ class RealPublicGIPanopticSampler:
     def _sample_crc(self, rng: np.random.Generator) -> Dict[str, np.ndarray]:
         cls_name = self.crc_classes[int(rng.integers(0, len(self.crc_classes)))]
         paths = self.crc_by_class[cls_name]
-        img_path = paths[int(rng.integers(0, len(paths)))]
-        rgb_u8 = self._rgb_cache.get_rgb_u8(img_path)
         ps = self.patch_size
-        h, w = rgb_u8.shape[:2]
-        if (h, w) != (ps, ps):
-            crop_rgb = cv2.resize(rgb_u8, (ps, ps), interpolation=cv2.INTER_CUBIC)
+
+        # Wave-5 0.5x scale alignment for 20X CRC-VAL-HE-7K (224x224 @ 0.50 um/px):
+        # NEVER upscale 224 -> 256! When tiles are >= 128 px (real 20X 224x224 CRC tiles), build a
+        # seamless cross-faded 2x2 or 3x3 class-consistent mosaic so source FOV spans [1.70*ps, 2.10*ps]
+        # at 20X -> extract 20X watershed nuclei -> INTER_AREA RGB + INTER_NEAREST inst_map downsample
+        # to exact 10X (0.88-1.05 um/px) -> recompute 10X HV! (Tiny pre-shrunk test tiles <= 64 px stay 1:1.)
+        first_rgb = self._rgb_cache.get_rgb_u8(paths[int(rng.integers(0, len(paths)))])
+        th, tw = first_rgb.shape[:2]
+        min_side = min(th, tw)
+        target_src_hi = int(round(ps * 2.10))
+        if min_side >= 128 and min_side < target_src_hi:
+            blend_px = min(16, max(4, min_side // 10))
+            eff_step = max(8, min_side - blend_px)
+            grid_side = 2 if (min_side + eff_step >= int(round(ps * 1.75))) else 3
+            tiles_u8: List[np.ndarray] = []
+            for ti in range(grid_side * grid_side):
+                raw_t = first_rgb if ti == 0 else self._rgb_cache.get_rgb_u8(paths[int(rng.integers(0, len(paths)))])
+                aug_t, _ = _apply_d4_aug(raw_t, rng, None)
+                tiles_u8.append(aug_t)
+            mosaic_u8 = _build_crossfaded_mosaic(tiles_u8, grid_side=grid_side, blend_px=blend_px)
+            mh, mw = mosaic_u8.shape[:2]
+            max_k = min(2.10, min(mh, mw) / float(ps))
+            min_k = min(1.70, max_k)
+            kappa = float(rng.uniform(min_k, max_k)) if max_k > min_k + 1e-4 else max_k
+            src_ps = max(ps, min(int(round(ps * kappa)), min(mh, mw)))
+            y0 = int(rng.integers(0, mh - src_ps + 1))
+            x0 = int(rng.integers(0, mw - src_ps + 1))
+            crop_rgb_src = mosaic_u8[y0 : y0 + src_ps, x0 : x0 + src_ps]
+            is_downscaled = src_ps > int(round(ps * 1.15))
+        elif min_side >= target_src_hi:
+            max_k = min(2.10, min_side / float(ps))
+            min_k = min(1.70, max_k)
+            kappa = float(rng.uniform(min_k, max_k)) if max_k > min_k + 1e-4 else max_k
+            src_ps = max(ps, min(int(round(ps * kappa)), min_side))
+            y0 = int(rng.integers(0, th - src_ps + 1))
+            x0 = int(rng.integers(0, tw - src_ps + 1))
+            crop_rgb_src, _ = _apply_d4_aug(first_rgb[y0 : y0 + src_ps, x0 : x0 + src_ps], rng, None)
+            is_downscaled = src_ps > int(round(ps * 1.15))
         else:
-            crop_rgb = rgb_u8
-        crop_rgb, _ = _apply_d4_aug(crop_rgb, rng, None)
+            crop_rgb_src, _ = _apply_d4_aug(first_rgb, rng, None)
+            is_downscaled = False
+
+        # Step A: Extract 20X nuclei FIRST on full-res mosaic before 0.5x downsampling!
+        he_src_hwc = np.clip(crop_rgb_src.astype(np.float32) * (1.0 / 255.0), 0.0, 1.0)
+        ch_src, ce_src = _unmix_he_numpy(he_src_hwc, self.V, self.V_pinv)
+        if cls_name == "BACK":
+            inst_src = np.zeros(crop_rgb_src.shape[:2], dtype=np.int32)
+        elif cls_name in ("DEB", "ADI"):
+            inst_src = _extract_hematoxylin_nuclei_watershed(ch_src, ce_src, min_ch=0.38)
+        else:
+            inst_src = _extract_hematoxylin_nuclei_watershed(ch_src, ce_src)
+
+        # Step B: Anti-aliased INTER_AREA RGB + INTER_NEAREST inst_map -> exact 10X HV recomputation!
+        if crop_rgb_src.shape[:2] != (ps, ps):
+            crop_rgb = cv2.resize(crop_rgb_src, (ps, ps), interpolation=cv2.INTER_AREA)
+            inst_raw_10x = cv2.resize(inst_src, (ps, ps), interpolation=cv2.INTER_NEAREST)
+            inst_map = _compact_relabel_area_filter(
+                inst_raw_10x,
+                min_area=4 if is_downscaled else 6,
+                max_area=320 if is_downscaled else 1200,
+            )
+        else:
+            crop_rgb = crop_rgb_src
+            inst_map = inst_src
 
         he_hwc = np.clip(crop_rgb.astype(np.float32) * (1.0 / 255.0), 0.0, 1.0)
         c_h, c_e = _unmix_he_numpy(he_hwc, self.V, self.V_pinv)
+        k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
         k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
 
         gland_interior = np.zeros((ps, ps), dtype=np.float32)
@@ -493,38 +666,32 @@ class RealPublicGIPanopticSampler:
             hv_map = np.zeros((2, ps, ps), dtype=np.float32)
             ct_map = np.zeros((ps, ps), dtype=np.int64)
         elif cls_name in ("DEB", "ADI"):
-            # Negative / acellular debris & adipose stroma control.
             tissue = cv2.morphologyEx(((c_h + c_e) > 0.08).astype(np.uint8), cv2.MORPH_CLOSE, k5).astype(np.float32)
-            inst_map = _extract_hematoxylin_nuclei_watershed(c_h, c_e, min_ch=0.38)
             hv_map = _compute_hv_maps(inst_map)
             ct_map = np.where(inst_map > 0, 4, 0).astype(np.int64)
         elif cls_name == "LYM":
             tissue = cv2.morphologyEx(((c_h + c_e) > 0.07).astype(np.uint8), cv2.MORPH_CLOSE, k5).astype(np.float32)
-            inst_map = _extract_hematoxylin_nuclei_watershed(c_h, c_e)
             hv_map = _compute_hv_maps(inst_map)
             ct_map = np.where(inst_map > 0, 2, 0).astype(np.int64)  # Lymphocyte
         elif cls_name in ("STR", "MUS"):
             tissue = cv2.morphologyEx(((c_h + c_e) > 0.07).astype(np.uint8), cv2.MORPH_CLOSE, k5).astype(np.float32)
-            inst_map = _extract_hematoxylin_nuclei_watershed(c_h, c_e)
             hv_map = _compute_hv_maps(inst_map)
             ct_map = np.where(inst_map > 0, 4, 0).astype(np.int64)  # Connective
         else:
-            # MUC / TUM / NORM -> epithelial nuclei + glandular architecture prior.
+            # MUC / TUM / NORM -> epithelial nuclei + 10X-scaled glandular architecture prior.
             tissue = cv2.morphologyEx(((c_h + c_e) > 0.06).astype(np.uint8), cv2.MORPH_CLOSE, k5).astype(np.float32)
-            inst_map = _extract_hematoxylin_nuclei_watershed(c_h, c_e)
             hv_map = _compute_hv_maps(inst_map)
             ct_map = np.where(inst_map > 0, 1, 0).astype(np.int64)  # Epithelial
-            k9 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
             if cls_name == "MUC":
-                gland_bin = cv2.morphologyEx(((c_h + c_e) > 0.04).astype(np.uint8), cv2.MORPH_CLOSE, k9)
-                inner_gl = cv2.erode(gland_bin, k5)
+                gland_bin = cv2.morphologyEx(((c_h + c_e) > 0.04).astype(np.uint8), cv2.MORPH_CLOSE, k5)
+                inner_gl = cv2.erode(gland_bin, k3)
                 gland_interior = gland_bin.astype(np.float32)
                 gland_lumen = ((inner_gl > 0) & (c_h < 0.18) & (inst_map == 0)).astype(np.float32)
                 gland_wall = np.clip(gland_interior - gland_lumen, 0.0, 1.0).astype(np.float32)
             else:
                 epi_seed = ((inst_map > 0) | (c_h > 0.22)).astype(np.uint8)
-                gland_bin = cv2.morphologyEx(cv2.dilate(epi_seed, k9), cv2.MORPH_CLOSE, k9)
-                inner_gl = cv2.erode(gland_bin, k5)
+                gland_bin = cv2.morphologyEx(cv2.dilate(epi_seed, k5), cv2.MORPH_CLOSE, k5)
+                inner_gl = cv2.erode(gland_bin, k3)
                 gland_interior = gland_bin.astype(np.float32)
                 gland_lumen = (
                     (inner_gl > 0) & (c_h < 0.18) & (c_e < 0.24) & (inst_map == 0)
@@ -548,7 +715,8 @@ class RealPublicGIPanopticSampler:
         if not self.has_real_data:
             raise RuntimeError("RealPublicGIPanopticSampler has no indexed GlaS or CRC-VAL-HE-7K data.")
         if self.has_glas and self.has_crc:
-            if float(rng.random()) < 0.50:
+            # Wave-5 cohort priority: 70% intact multi-crypt GlaS / 30% cross-faded 10X CRC mosaic!
+            if float(rng.random()) < 0.70:
                 return self._sample_glas(rng)
             return self._sample_crc(rng)
         if self.has_glas:
@@ -1465,9 +1633,102 @@ class RealOverlapPairSampler:
         return torch.cat(a_list, dim=0), torch.cat(b_list, dim=0), torch.cat(h_list, dim=0), real_hits
 
 
+def _compute_he_tissue_glass_masks_torch(he_rgb_01: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    """H&E-aware `(m_glass, m_tissue)` mask so pale rose-pink Eosin stroma is never mislabeled as glass."""
+    x = he_rgb_01.detach().float().clamp(0.0, 1.0)
+    m_gl_adp, _ = compute_local_clean_glass_mask(x)
+    m_tis_adp = (1.0 - m_gl_adp).clamp(0.0, 1.0)
+    rb_excess = torch.maximum(x[:, 0:1], x[:, 2:3]) - x[:, 1:2]
+    chroma_raw = (rb_excess > 0.042).float()
+    eroded = 1.0 - F.max_pool2d(1.0 - chroma_raw, kernel_size=3, stride=1, padding=1)
+    opened = F.max_pool2d(eroded, kernel_size=3, stride=1, padding=1)
+    m_he_chroma = F.avg_pool2d(opened, kernel_size=5, stride=1, padding=2, count_include_pad=False).clamp(0.0, 1.0)
+    m_tis = torch.maximum(m_tis_adp, m_he_chroma).clamp(0.0, 1.0)
+    m_glass = (1.0 - m_tis).clamp(0.0, 1.0)
+    return m_glass, m_tis
+
+
+def _cosine_lr_with_floor(
+    step: int,
+    start_step: int,
+    total_steps: int,
+    base_lr: float,
+    min_lr_ratio: float = 0.20,
+) -> float:
+    if step <= start_step or total_steps <= start_step:
+        return float(base_lr)
+    prog = min(1.0, max(0.0, float(step - start_step) / float(max(1, total_steps - start_step))))
+    cos_mult = 0.5 * (1.0 + math.cos(math.pi * prog))
+    floor = max(0.0, min(1.0, float(min_lr_ratio)))
+    return float(base_lr) * (floor + (1.0 - floor) * cos_mult)
+
+
+@torch.no_grad()
+def _ema_update_fixed(src: nn.Module, ema: nn.Module, decay: float) -> None:
+    """Warm-start-safe fixed-decay EMA update (`HIGH-04`: never resets on step=0)."""
+    d = float(max(0.0, min(0.9999, decay)))
+    for p_ema, p_src in zip(ema.parameters(), src.parameters()):
+        p_ema.data.mul_(d).add_(p_src.detach().data, alpha=1.0 - d)
+    for b_ema, b_src in zip(ema.buffers(), src.buffers()):
+        b_ema.copy_(b_src)
+
+
+def apply_track_b_stage_selective_wiseft(
+    parent_ckpt_path: str,
+    child_ckpt_path: str,
+    out_ckpt_path: str,
+    ctx_alpha: float = 0.15,
+    stain_alpha: float = 0.30,
+) -> Path:
+    """BN-free stage-selective `WiSE-FT` weight blend for `BioSim2RealPanopticNet` (Phase 3).
+
+    Keeps `stem..stage4` and all 3 panoptic decoders (`inst_*`, `ct_*`, `gland_*`) strictly at
+    `alpha = 0.0` (bit-for-bit preserving Phase-1 10X nuclear/gland/vacuity calibration), while
+    blending `stage8_conv/global_attn` (`ctx_alpha`) and `decoder_stain` (`stain_alpha`).
+    Zero `SWA-BN` recalibration needed because `BioSim2RealPanopticNet` uses 100% `PixelLayerNorm2d`!
+    """
+    parent = torch.load(parent_ckpt_path, map_location="cpu", weights_only=True)
+    child = torch.load(child_ckpt_path, map_location="cpu", weights_only=True)
+    p_key = "panoptic_ema" if "panoptic_ema" in parent else "panoptic_net"
+    c_key = "panoptic_ema" if "panoptic_ema" in child else "panoptic_net"
+    prefix_alphas = {
+        "stage8_conv.": float(ctx_alpha),
+        "global_attn.": float(ctx_alpha),
+        "stain_up4.": float(stain_alpha),
+        "stain_up2.": float(stain_alpha),
+        "stain_refine.": float(stain_alpha),
+        "stain_od_head.": float(stain_alpha),
+    }
+    blended_sd = layer_selective_wiseft_blend(
+        parent[p_key],
+        child[c_key],
+        prefix_alphas=prefix_alphas,
+        default_alpha=0.0,
+    )
+    out_payload = {
+        "config": dict(child.get("config", parent.get("config", {}))),
+        "stage1_done": True,
+        "stage2_step": int(child.get("stage2_step", parent.get("stage2_step", 0))),
+        "wiseft_meta": {
+            "parent": str(Path(parent_ckpt_path).name),
+            "child": str(Path(child_ckpt_path).name),
+            "ctx_alpha": float(ctx_alpha),
+            "stain_alpha": float(stain_alpha),
+        },
+        "degrad_net": parent.get("degrad_net", child.get("degrad_net")),
+        "panoptic_net": blended_sd,
+        "panoptic_ema": blended_sd,
+        "he_teacher": parent.get("he_teacher", child.get("he_teacher")),
+    }
+    out_p = Path(out_ckpt_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    torch.save(out_payload, out_p)
+    return out_p
+
+
 @dataclass
 class TrackBConfig:
-    """Configuration for Track B (`BioSim2Real-PanopticNet`) training."""
+    """Configuration for Track B (`BioSim2Real-PanopticNet` Wave-5) training."""
 
     magnification: str = "10X"
     patch_size: int = 256
@@ -1477,14 +1738,52 @@ class TrackBConfig:
     degrad_hidden: int = 48
     degrad_blocks: int = 4
     stage1_iters: int = 2000
-    stage2_iters: int = 10000
+    stage2_iters: int = 5000
     lr_stage1: float = 2e-4
     lr_stage2: float = 1e-4
+    enc_panoptic_lr_mult: float = 0.50
+    phase0_burnin_steps: int = 250
+    phase1_end_step: int = 2000
+    phase2_lr_stain: float = 5e-5
+    phase2_ctx_lr_mult: float = 0.25
+    ema_decay: float = 0.995
+    ema_decay_phase2: float = 0.997
     log_every: int = 25
-    save_every: int = 500
+    save_every: int = 400
     neg_control_prob: float = 0.15
     real_gi_ratio: float = 0.75
-    target_mpp: float = 0.65
+    target_mpp: float = 0.85
+    # Wave-5 Foundation Projected R3GAN + Luminance PatchNCE + Kaiko Token SWD
+    use_foundation_r3gan: bool = True
+    proj_backbone: str = "kaiko_vitb8"
+    mock_foundation_backbone: bool = False
+    include_haar_hf: bool = True
+    include_patch_s1: bool = True
+    dual_scale_disc: bool = True
+    shift_jitter: int = 7
+    proj_ch: int = 128
+    lr_d: float = 5e-5
+    lr_nce: float = 1e-4
+    r3_reg_every: int = 8
+    r3_burn_in: int = 500
+    r3_ramp: int = 2500
+    gamma_pix_min: float = 0.25
+    gamma_pix_max: float = 0.90
+    gamma_feat_min: float = 0.15
+    gamma_feat_max: float = 0.45
+    lambda_adv_start: float = 0.35
+    lambda_adv_end: float = 0.85
+    lambda_adv_phase2: float = 1.00
+    lambda_patch_nce: float = 1.50
+    lambda_kaiko_swd: float = 1.00
+    lambda_soft_chromatin: float = 0.15
+    lambda_real_glass_lock: float = 2.50
+    lambda_real_glass_np: float = 1.00
+    lambda_real_glass_vacuity: float = 0.35
+    nce_num_patches: int = 256
+    nce_tissue_frac: float = 0.85
+    nce_tau: float = 0.07
+    reset_stage2_step_on_resume: bool = False
     seed: int = 2026
     use_amp: bool = True
     data_root: Optional[str] = None
@@ -1502,7 +1801,11 @@ class TrackBConfig:
         raw = yaml.safe_load(Path(yaml_path).read_text(encoding="utf-8")) or {}
         data_cfg = raw.get("data", {}) or {}
         model_cfg = raw.get("model", {}) or {}
+        loss_cfg = raw.get("loss", {}) or {}
+        r3_cfg = raw.get("foundation_r3gan", {}) or {}
         train_cfg = raw.get("training", {}) or {}
+        gp_range = r3_cfg.get("gamma_pix_range", [0.25, 0.90])
+        gf_range = r3_cfg.get("gamma_feat_range", [0.15, 0.45])
         return cls(
             magnification=str(data_cfg.get("target_magnification", "10X")),
             patch_size=int(data_cfg.get("crop_size", 256)),
@@ -1516,20 +1819,55 @@ class TrackBConfig:
             degrad_hidden=int(model_cfg.get("degrad_hidden", 48)),
             degrad_blocks=int(model_cfg.get("degrad_blocks", 4)),
             stage1_iters=int(train_cfg.get("stage1_iters", 2000)),
-            stage2_iters=int(train_cfg.get("stage2_iters", train_cfg.get("max_steps", 10000))),
+            stage2_iters=int(train_cfg.get("stage2_iters", train_cfg.get("max_steps", 5000))),
             lr_stage1=float(train_cfg.get("lr_stage1", 2e-4)),
             lr_stage2=float(train_cfg.get("lr_stage2", train_cfg.get("lr", 1e-4))),
+            enc_panoptic_lr_mult=float(train_cfg.get("enc_panoptic_lr_mult", 0.50)),
+            phase0_burnin_steps=int(train_cfg.get("phase0_burnin_steps", 250)),
+            phase1_end_step=int(train_cfg.get("phase1_end_step", 2000)),
+            phase2_lr_stain=float(train_cfg.get("phase2_lr_stain", 5e-5)),
+            phase2_ctx_lr_mult=float(train_cfg.get("phase2_ctx_lr_mult", 0.25)),
+            ema_decay=float(train_cfg.get("ema_decay", 0.995)),
+            ema_decay_phase2=float(train_cfg.get("ema_decay_phase2", 0.997)),
             log_every=int(train_cfg.get("log_every", 25)),
-            save_every=int(train_cfg.get("save_every", 500)),
+            save_every=int(train_cfg.get("save_every", 400)),
             neg_control_prob=float(data_cfg.get("neg_control_prob", 0.15)),
             real_gi_ratio=float(data_cfg.get("real_gi_ratio", 0.75)),
-            target_mpp=float(data_cfg.get("target_mpp", 0.65)),
+            target_mpp=float(data_cfg.get("target_mpp", 0.85)),
+            use_foundation_r3gan=bool(r3_cfg.get("enabled", True)),
+            proj_backbone=str(r3_cfg.get("backbone", "kaiko_vitb8")),
+            include_haar_hf=bool(r3_cfg.get("include_haar_hf", True)),
+            include_patch_s1=bool(r3_cfg.get("include_patch_s1", True)),
+            dual_scale_disc=bool(r3_cfg.get("dual_scale", True)),
+            shift_jitter=int(r3_cfg.get("shift_jitter", 7)),
+            proj_ch=int(r3_cfg.get("proj_ch", 128)),
+            lr_d=float(r3_cfg.get("lr_d", 5e-5)),
+            lr_nce=float(r3_cfg.get("lr_nce", 1e-4)),
+            r3_reg_every=int(r3_cfg.get("reg_every", 8)),
+            r3_burn_in=int(r3_cfg.get("r3_burn_in", 500)),
+            r3_ramp=int(r3_cfg.get("r3_ramp", 2500)),
+            gamma_pix_min=float(gp_range[0]),
+            gamma_pix_max=float(gp_range[1]),
+            gamma_feat_min=float(gf_range[0]),
+            gamma_feat_max=float(gf_range[1]),
+            lambda_adv_start=float(loss_cfg.get("lambda_adv_start", 0.35)),
+            lambda_adv_end=float(loss_cfg.get("lambda_adv_end", 0.85)),
+            lambda_adv_phase2=float(loss_cfg.get("lambda_adv_phase2", 1.00)),
+            lambda_patch_nce=float(loss_cfg.get("lambda_patch_nce", 1.50)),
+            lambda_kaiko_swd=float(loss_cfg.get("lambda_kaiko_swd", 1.00)),
+            lambda_soft_chromatin=float(loss_cfg.get("lambda_soft_chromatin", 0.15)),
+            lambda_real_glass_lock=float(loss_cfg.get("lambda_real_glass_lock", 2.50)),
+            lambda_real_glass_np=float(loss_cfg.get("lambda_real_glass_np", 1.00)),
+            lambda_real_glass_vacuity=float(loss_cfg.get("lambda_real_glass_vacuity", 0.35)),
+            nce_num_patches=int(r3_cfg.get("nce_num_patches", 256)),
+            nce_tissue_frac=float(r3_cfg.get("nce_tissue_frac", 0.85)),
+            nce_tau=float(r3_cfg.get("nce_tau", 0.07)),
             seed=int(raw.get("seed", 2026)),
         )
 
 
 class TrackBTrainer:
-    """Two-Stage Bi-Directional Sim2Real & Closed-Loop Panoptic Trainer."""
+    """Two-Stage Bi-Directional Sim2Real & Closed-Loop Panoptic Trainer (Wave-5 Foundation R3GAN)."""
 
     def __init__(self, cfg: TrackBConfig, device: Optional[torch.device] = None) -> None:
         self.cfg = cfg
@@ -1543,7 +1881,7 @@ class TrackBTrainer:
         self.out_dir = Path(cfg.out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
 
-        # Stage-1 modules: Optical forward physics + Anti-stego PR-DegradNet v2 + Spectral Haar Critic.
+        # Stage-1 modules: Optical forward physics (0.85 um/px 10X) + Anti-stego PR-DegradNet v2 + Spectral Haar Critic.
         self.physics_sim = MKTV8ForwardPhysics(
             magnification=cfg.magnification,
             source_na=0.75,
@@ -1555,34 +1893,71 @@ class TrackBTrainer:
         ).to(self.device)
         self.stage1_critic = SpectralHaarPatchCritic(base_ch=max(16, cfg.base_ch)).to(self.device)
 
-        # Stage-2 modules: BioSim2RealPanopticNet + Closed-Loop H&E Teacher + Negative-Control Synth.
+        # Stage-2 modules: BioSim2RealPanopticNet (ZERO new keys -> strict=True ckpt compat!)
+        # + Warm-start-safe EMA copy + Closed-Loop H&E Teacher + Negative-Control Synth.
         self.panoptic_net = BioSim2RealPanopticNet(
             base_ch=cfg.base_ch,
             num_cell_classes=6,
             magnification=cfg.magnification,
             dropout=0.10,
         ).to(self.device)
+        self.panoptic_ema = copy.deepcopy(self.panoptic_net).to(self.device)
+        self.panoptic_ema.eval()
+        for p in self.panoptic_ema.parameters():
+            p.requires_grad_(False)
         self.he_teacher = CompactHEPanopticTeacher(
             base_ch=max(16, cfg.base_ch // 2),
             num_cell_classes=6,
         ).to(self.device)
         self.neg_synth = SyntheticNegativeControlSynthesizer(magnification=cfg.magnification)
 
-        # Loss suites.
+        # Stage-1 & Stage-2 Sim2Real Panoptic Loss suites.
         self.swd_loss = TissueStratifiedPatchSWDLoss(patch_size=5, num_projections=32, num_samples=192)
-        self.ms_2d_swd_loss = MultiScale2DChromaticPatchSWDLoss(
-            patch_sizes=(3, 7, 15), num_projections=48, num_samples=192, grad_weight=1.5, marginal_weight=0.5
-        )
-        self.two_tone_loss = PanopticTwoToneChromaticCouplingLoss()
-        self.real_np_self_loss = RealDomainNuclearSelfTrainingLoss(
-            temperature=0.75, min_nuclear_frac=0.10, max_nuclear_frac=0.26
-        )
+        self.soft_chrom_loss = SoftDeadzoneBeerLambertChromatinLoss(
+            magnification=cfg.magnification,
+            ema_decay=0.98,
+            deadzone=0.08,
+        ).to(self.device)
         self.od_loss = HeteroscedasticBeerLambertODLoss(magnification=cfg.magnification)
         self.inst_loss = HoVerNeXtInstanceLoss(phantom_weight=3.0)
         self.edl_loss = EvidentialDirichletLoss(num_classes=6, kl_weight=0.15, uncertain_weight=1.5)
         self.gland_loss = DifferentiableBettiGlandLoss(topo_weight=0.25, enclosure_weight=0.50)
         self.match_loss = MATCHTopoConsistencyLoss()
         self.mvo_loss = MultiViewOverlapEquivarianceLoss()
+
+        # Wave-5 Real-Domain Modules (stored in OPTIONAL top-level checkpoint keys — ZERO keys added to panoptic_net!):
+        # - Frozen Orthogonal Kaiko ViT-B/8 Projected R3GAN + 2-level HaarWaveletHFDiscriminator + PatchGAN-s1
+        # - Luminance-Manifold Multi-Layer ConvNeXt-V2 PatchNCE (taps f2/f4/f8, skipping raw f1 per LAW-03!)
+        self.foundation_disc: Optional[OrthogonalPathologyProjectedDiscriminator] = None
+        self.r3gan_engine: Optional[R3GANFoundationLossEngine] = None
+        self.patch_nce_mlp: Optional[PatchSampleMLP] = None
+        self.opt_nce: Optional[torch.optim.Optimizer] = None
+        if cfg.use_foundation_r3gan:
+            self.foundation_disc = OrthogonalPathologyProjectedDiscriminator(
+                backbone=cfg.proj_backbone,
+                include_haar_hf=cfg.include_haar_hf,
+                include_patch_s1=cfg.include_patch_s1,
+                dual_scale=cfg.dual_scale_disc,
+                shift_jitter=cfg.shift_jitter,
+                proj_ch=cfg.proj_ch,
+                mock_backbone=cfg.mock_foundation_backbone,
+            ).to(self.device)
+            ensure_spectral_norm_initialized(self.foundation_disc, n_iters=2)
+            self.r3gan_engine = R3GANFoundationLossEngine(
+                self.foundation_disc,
+                lr_d=cfg.lr_d,
+                betas=(0.0, 0.99),
+                reg_every=cfg.r3_reg_every,
+                r3_burn_in=cfg.r3_burn_in,
+                r3_ramp=cfg.r3_ramp,
+                gamma_pix_range=(cfg.gamma_pix_min, cfg.gamma_pix_max),
+                gamma_feat_range=(cfg.gamma_feat_min, cfg.gamma_feat_max),
+                swd_num_proj=128,
+                swd_num_quantiles=256,
+            )
+            c2, c4, c8 = cfg.base_ch * 2, cfg.base_ch * 4, cfg.base_ch * 6
+            self.patch_nce_mlp = PatchSampleMLP([c2, c4, c8], proj_dim=256).to(self.device)
+            self.opt_nce = torch.optim.AdamW(self.patch_nce_mlp.parameters(), lr=cfg.lr_nce, weight_decay=1e-4)
 
         # Real CTUMP disk sampler (falls back seamlessly to procedural GI pairs in smoke tests).
         self.real_sampler = RealCTUMPDiskSampler(
@@ -1593,7 +1968,7 @@ class TrackBTrainer:
             split="train",
             seed=cfg.seed,
         )
-        # Real public human GI sampler (GlaS + CRC-VAL-HE-7K; falls back to 100% procedural if unset/empty).
+        # Real public human GI sampler (0.5x scale-aligned 10X GlaS 70% + CRC-mosaic 30%).
         self.public_gi_sampler = RealPublicGIPanopticSampler(
             public_gi_root=cfg.public_gi_root,
             magnification=cfg.magnification,
@@ -1616,10 +1991,33 @@ class TrackBTrainer:
         self.overlap_resolved_count = len(self.overlap_sampler.edges)
         self._real_overlap_pairs_served = 0
 
-        # Optimizers.
+        # Optimizers with disjoint parameter groups for Wave-5 Freeze/Unfreeze schedule:
+        # - Group 0 ("enc_panoptic"): stem..stage4 + inst/ct/gland decoders (0.5x LR Phase 1 -> FROZEN Phase 2!)
+        # - Group 1 ("ctx"): stage8_conv + global_attn (0.5x LR Phase 1 -> 0.25x LR Phase 2)
+        # - Group 2 ("stain"): stain_up4, stain_up2, stain_refine, stain_od_head (1.0x LR Phase 1 & Phase 2)
         self.opt_deg = torch.optim.AdamW(self.degrad_net.parameters(), lr=cfg.lr_stage1, betas=(0.5, 0.999), weight_decay=1e-4)
         self.opt_crit = torch.optim.AdamW(self.stage1_critic.parameters(), lr=cfg.lr_stage1, betas=(0.5, 0.999), weight_decay=1e-4)
-        self.opt_pan = torch.optim.AdamW(self.panoptic_net.parameters(), lr=cfg.lr_stage2, weight_decay=1e-4)
+        self._pan_groups = self._partition_panoptic_params()
+        self.opt_pan = torch.optim.AdamW(
+            [
+                {
+                    "params": self._pan_groups["enc_panoptic"],
+                    "lr": cfg.lr_stage2 * cfg.enc_panoptic_lr_mult,
+                    "group_name": "enc_panoptic",
+                },
+                {
+                    "params": self._pan_groups["ctx"],
+                    "lr": cfg.lr_stage2 * cfg.enc_panoptic_lr_mult,
+                    "group_name": "ctx",
+                },
+                {
+                    "params": self._pan_groups["stain"],
+                    "lr": cfg.lr_stage2,
+                    "group_name": "stain",
+                },
+            ],
+            weight_decay=1e-4,
+        )
         self.opt_teach = torch.optim.AdamW(self.he_teacher.parameters(), lr=cfg.lr_stage2 * 2.0, weight_decay=1e-4)
         self.start_stage2_step = 0
         self.stage1_done = False
@@ -1636,10 +2034,87 @@ class TrackBTrainer:
             f"overlap_resolved={self.overlap_resolved_count}/{self.overlap_edge_count} "
             f"public_gi_glas={pgi['glas_pairs']} public_gi_crc={pgi['crc_patches']} "
             f"real_gi_ratio={self.cfg.real_gi_ratio if self.public_gi_sampler.has_real_data else 0.0:.2f} "
+            f"r3gan={cfg.use_foundation_r3gan}({cfg.proj_backbone if not cfg.mock_foundation_backbone else 'mock'}) "
+            f"burnin={cfg.phase0_burnin_steps} phase1_end={cfg.phase1_end_step} "
             f"ram_cache_gib={self.real_sampler._cache.max_bytes / (1024 ** 3):.1f} "
             f"stage1_done={self.stage1_done} start_s2={self.start_stage2_step}",
             flush=True,
         )
+
+    def _partition_panoptic_params(self) -> Dict[str, List[nn.Parameter]]:
+        enc_pan: List[nn.Parameter] = []
+        ctx: List[nn.Parameter] = []
+        stain: List[nn.Parameter] = []
+        for name, param in self.panoptic_net.named_parameters():
+            if name.startswith(("stain_up4.", "stain_up2.", "stain_refine.", "stain_od_head.")):
+                stain.append(param)
+            elif name.startswith(("stage8_conv.", "global_attn.")):
+                ctx.append(param)
+            else:
+                enc_pan.append(param)
+        return {"enc_panoptic": enc_pan, "ctx": ctx, "stain": stain}
+
+    def _apply_stage2_phase_schedule(self, local_step: int, total_steps: int) -> Tuple[int, float]:
+        """Configure Freeze/Unfreeze (`Phase 0 -> Phase 1 -> Phase 2`), discriminative LRs, and lambda_adv."""
+        burnin = max(0, int(self.cfg.phase0_burnin_steps))
+        p1_end = max(burnin + 1, int(self.cfg.phase1_end_step))
+
+        if local_step < burnin:
+            # Phase 0: Freeze `panoptic_net` & `panoptic_ema` completely while burning in D/Haar/PatchNCE!
+            phase = 0
+            for p in self.panoptic_net.parameters():
+                p.requires_grad_(False)
+            self.panoptic_net.eval()
+            lam_adv = 0.0
+        elif local_step < p1_end:
+            # Phase 1: Structural Panoptic + Crypt Anchor (enc+panoptic 0.5x, stain 1.0x, linear lambda_adv ramp)
+            phase = 1
+            for p in self.panoptic_net.parameters():
+                p.requires_grad_(True)
+            self.panoptic_net.train()
+            lr_g = float(self.cfg.lr_stage2)
+            for pg in self.opt_pan.param_groups:
+                gname = pg.get("group_name", "")
+                pg["lr"] = lr_g if gname == "stain" else lr_g * float(self.cfg.enc_panoptic_lr_mult)
+            if self.r3gan_engine is not None:
+                for pg in self.r3gan_engine.opt_d.param_groups:
+                    pg["lr"] = float(self.cfg.lr_d)
+            ramp_den = max(1, min(750, p1_end - burnin))
+            ramp = min(1.0, max(0.0, float(local_step - burnin) / float(ramp_den)))
+            lam_adv = float(self.cfg.lambda_adv_start) + ramp * (
+                float(self.cfg.lambda_adv_end) - float(self.cfg.lambda_adv_start)
+            )
+        else:
+            # Phase 2: Adversarial-HF Chromatin Polish — FREEZE stem..stage4 + inst/ct/gland (0.0x LR)
+            # so 10X nuclear/gland/vacuity calibration is strictly preserved!
+            phase = 2
+            for p in self._pan_groups["enc_panoptic"]:
+                p.requires_grad_(False)
+                p.grad = None
+            for p in self._pan_groups["ctx"]:
+                p.requires_grad_(True)
+            for p in self._pan_groups["stain"]:
+                p.requires_grad_(True)
+            self.panoptic_net.train()
+            lr_stain = _cosine_lr_with_floor(
+                local_step, p1_end, max(total_steps, p1_end + 1), float(self.cfg.phase2_lr_stain), min_lr_ratio=0.20
+            )
+            lr_d_p2 = _cosine_lr_with_floor(
+                local_step, p1_end, max(total_steps, p1_end + 1), float(self.cfg.lr_d) * 0.5, min_lr_ratio=0.20
+            )
+            for pg in self.opt_pan.param_groups:
+                gname = pg.get("group_name", "")
+                if gname == "enc_panoptic":
+                    pg["lr"] = 0.0
+                elif gname == "ctx":
+                    pg["lr"] = lr_stain * float(self.cfg.phase2_ctx_lr_mult)
+                else:
+                    pg["lr"] = lr_stain
+            if self.r3gan_engine is not None:
+                for pg in self.r3gan_engine.opt_d.param_groups:
+                    pg["lr"] = lr_d_p2
+            lam_adv = float(self.cfg.lambda_adv_phase2)
+        return phase, lam_adv
 
     def _resolve_stage1_batch_size(self) -> int:
         if self.cfg.stage1_batch_size is not None and int(self.cfg.stage1_batch_size) > 0:
@@ -1674,13 +2149,30 @@ class TrackBTrainer:
         if ckpt is not None:
             loaded = torch.load(ckpt, map_location=self.device, weights_only=True)
             if "degrad_net" in loaded:
-                self.degrad_net.load_state_dict(loaded["degrad_net"])
+                self.degrad_net.load_state_dict(loaded["degrad_net"], strict=True)
             if "panoptic_net" in loaded:
-                self.panoptic_net.load_state_dict(loaded["panoptic_net"])
+                self.panoptic_net.load_state_dict(loaded["panoptic_net"], strict=True)
+            # Warm-start-safe EMA initialization: inherit panoptic_ema if saved, else mirror loaded panoptic_net!
+            if "panoptic_ema" in loaded:
+                self.panoptic_ema.load_state_dict(loaded["panoptic_ema"], strict=True)
+            elif "panoptic_net" in loaded:
+                self.panoptic_ema.load_state_dict(loaded["panoptic_net"], strict=True)
             if "he_teacher" in loaded:
-                self.he_teacher.load_state_dict(loaded["he_teacher"])
+                self.he_teacher.load_state_dict(loaded["he_teacher"], strict=True)
+            if "soft_chrom_loss" in loaded:
+                self.soft_chrom_loss.load_state_dict(loaded["soft_chrom_loss"], strict=False)
+            if self.patch_nce_mlp is not None and "patch_nce_mlp" in loaded:
+                self.patch_nce_mlp.load_state_dict(loaded["patch_nce_mlp"], strict=True)
+            if self.r3gan_engine is not None and "r3gan_bundle" in loaded:
+                try:
+                    self.r3gan_engine.load_state_dict_bundle(loaded["r3gan_bundle"])
+                except Exception:
+                    pass
             self.stage1_done = bool(loaded.get("stage1_done", False))
-            self.start_stage2_step = int(loaded.get("stage2_step", 0))
+            if self.cfg.reset_stage2_step_on_resume:
+                self.start_stage2_step = 0
+            else:
+                self.start_stage2_step = int(loaded.get("stage2_step", 0))
 
     def _amp_ctx(self):
         use_bf16 = self.cfg.use_amp and self.device.type == "cuda" and torch.cuda.is_bf16_supported()
@@ -1784,13 +2276,11 @@ class TrackBTrainer:
 
     def train_stage2_step(self, step: int, total_steps: int) -> Dict[str, float]:
         self.degrad_net.eval()
-        self.panoptic_net.train()
-        self.he_teacher.train()
+        local_step = max(0, int(step) - int(self.start_stage2_step))
+        phase, lam_adv = self._apply_stage2_phase_schedule(local_step, max(1, int(total_steps) - int(self.start_stage2_step)))
+        in_burnin = phase == 0
 
-        # 1. Sample 0.00-px labeled GI batch + inject per-sample hard negative controls every batch.
-        # Bug B1/B3 fix: instead of rolling one batch-level coin (5% per mode, immediately overwritten
-        # by the next 19 steps), apply negative controls per-sample cycling across all 3 modes
-        # (ghost_crypt, anucleate_rbc, defocus_oob) so vacuity & anti-phantom losses stay active!
+        # 1. Sample 0.5x scale-aligned (1.0 um/px) labeled GI batch + per-sample hard negative controls.
         gi = self._sample_labeled_gi_batch(self.cfg.batch_size)
         he_gt = gi["he_rgb_01"].clone()
         np_gt = gi["np_mask"].clone()
@@ -1799,7 +2289,6 @@ class TrackBTrainer:
         gl_gt = gi["gland_mask"].clone()
         tis_gt = gi["tissue_mask"].clone()
         ghost_mask = torch.zeros_like(np_gt)
-        # Bug B1 fix: clean open glass (1 - tis_gt) is acellular -> high epistemic vacuity target
         uncertain_mask = (1.0 - tis_gt).clamp(0.0, 1.0)
         rbc_mask = torch.zeros_like(np_gt)
 
@@ -1807,8 +2296,6 @@ class TrackBTrainer:
         nc_modes = ("ghost_crypt", "anucleate_rbc", "defocus_oob")
         if self.cfg.neg_control_prob > 0.0 and bsz > 0:
             for bi in range(bsz):
-                # Guarantee at least 1 negative-control sample whenever bsz >= 2 (cycling all 3 modes),
-                # plus independent per-sample Bernoulli draws for the rest of the batch.
                 force_one = (bsz >= 2) and (bi == bsz - 1)
                 if force_one or (float(self.rng.random()) < self.cfg.neg_control_prob):
                     mode = nc_modes[(step + bi) % len(nc_modes)]
@@ -1832,38 +2319,35 @@ class TrackBTrainer:
                     if mode in ("ghost_crypt", "anucleate_rbc"):
                         hv_gt[bi : bi + 1] = hv_gt[bi : bi + 1] * (1.0 - nc["ghost_mask"])
 
-        # Sample real CTUMP unstained + real H&E + physical 3x3 overlap pair BEFORE finalizing x_sim_tho
-        # so we can align stain-blind 1D tissue contrast & HF scattering amplitude to real dry CTUMP frames.
+        # Sample real CTUMP unstained + UNTOUCHED RAW real CTUMP H&E + physical 3x3 overlap pair.
         real_tho, real_he = self._sample_real_ctump_batch(self.cfg.batch_size)
         real_tho_a, real_tho_b, H_a_to_b, n_real_ov = self.overlap_sampler.sample_batch(
             self.cfg.batch_size, real_tho, self.rng
         )
         self._real_overlap_pairs_served += n_real_ov
 
-        # Synthesize 0.00-px CTUMP-calibrated unstained input through frozen PR-DegradNet v2.
+        # Synthesize 0.00-px CTUMP-calibrated unstained input through frozen PR-DegradNet v2 + ARB-01 native I0.
         with torch.no_grad():
             phys = self.physics_sim(he_gt, tis_gt, randomize_optics=True, apply_differential_otf=True)
             x_sim_tho = self.degrad_net(phys["tho_phys_01"], phys["tissue_mask"])
-            # Wave-4 Sim2Real contrast & HF scatter alignment strictly on 1D luminance before RBC heme cue.
             x_sim_tho = align_sim2real_contrast_hp_torch(x_sim_tho, real_tho_a, phys["tissue_mask"])
-            # Wave-4 HC-04 fix: physical oxyhemoglobin Q-band green dip (`[1.03, 0.74, 0.96]`,
-            # G drops sharply below BOTH R and B -> Mie-orthogonal `d_heme_perp > 0.08`) strictly on
-            # anucleate_rbc masks AFTER stain-blind PRDegradNetV2 so real Mie dispersion never triggers it!
             if float(rbc_mask.sum().item()) > 0.5:
                 heme_scale = torch.tensor([1.03, 0.74, 0.96], device=x_sim_tho.device, dtype=x_sim_tho.dtype).view(1, 3, 1, 1)
                 x_sim_tho = torch.where(rbc_mask > 0.5, (x_sim_tho * heme_scale).clamp(0.0, 1.0), x_sim_tho)
-            # Standardize white-balanced H&E reference illumination for both synthetic and real CTUMP batches.
             he_gt_q95 = torch.quantile(he_gt.float().flatten(2), 0.95, dim=2).view(bsz, 3, 1, 1)
             he_gt_i0 = he_gt_q95.clamp(0.75, 0.99)
             c_h_gt, c_e_gt, _ = beer_lambert_unmix_torch(he_gt, magnification=self.cfg.magnification, i0=he_gt_i0)
 
-            real_he_wb, m_real_he = white_balance_he_torch(real_he, target_i0=CTUMP_WHITE_BALANCED_I0)
-            i0_wb = torch.tensor(CTUMP_WHITE_BALANCED_I0, device=real_he.device, dtype=torch.float32).view(1, 3, 1, 1)
-            real_ch, real_ce, _ = beer_lambert_unmix_torch(
-                real_he_wb, magnification=self.cfg.magnification, i0=i0_wb
-            )
+            # ARB-01 Physics-Matched Native I0 Estimation on UNTOUCHED RAW real_he (0 brightness shortcut!):
+            prof = CTUMP_OPTICS_PROFILES.get(self.cfg.magnification, CTUMP_OPTICS_PROFILES["10X"])
+            i0_real_b = estimate_batch_native_i0(
+                real_he, fallback_i0=prof["i0_he"], clamp_range=(0.58, 0.92)
+            ).to(device=real_he.device, dtype=torch.float32)
+            m_real_he_glass, m_real_he_tis = _compute_he_tissue_glass_masks_torch(real_he)
+            real_he_m11 = (real_he.float().clamp(0.0, 1.0) * 2.0 - 1.0)
 
-        # 2. Update CompactHEPanopticTeacher on ground-truth Real H&E (so teacher guides virtual H&E).
+        # 2. Update CompactHEPanopticTeacher on 0.5x scale-aligned ground-truth Real H&E.
+        self.he_teacher.train()
         self.opt_teach.zero_grad(set_to_none=True)
         with self._amp_ctx():
             t_out = self.he_teacher(he_gt)
@@ -1874,16 +2358,83 @@ class TrackBTrainer:
         loss_teacher.backward()
         self.opt_teach.step()
 
-        # 3. Update BioSim2RealPanopticNet via memory-efficient sequential micro-backward passes
-        #    (100% mathematically identical gradients while keeping <= 2 PanopticNet graphs live!).
+        # ------------------------------------------------------------------
+        # PHASE 0 (Cold-Start D/Haar/PatchNCE Burn-In): panoptic_net & EMA 100% FROZEN!
+        # ------------------------------------------------------------------
+        if in_burnin:
+            with torch.no_grad(), self._amp_ctx():
+                out_burn = self.panoptic_net(real_tho_a, i0_ref=i0_real_b, return_feats=True)
+                fake_disc_m11_det = (out_burn["virt_he_01"].float().clamp(0.0, 1.0) * 2.0 - 1.0).detach()
+                m_real_glass_a = out_burn["glass_mask"]
+                m_real_tis_a = (1.0 - m_real_glass_a).clamp(0.0, 1.0)
+                self.soft_chrom_loss.update_real_stats(real_he, m_real_he_tis, m_real_he_glass, i0_real=i0_real_b)
+
+            d_logs: Dict[str, float] = {}
+            if self.r3gan_engine is not None:
+                d_logs = self.r3gan_engine.d_step(real_he_m11, fake_disc_m11_det, step=local_step)
+
+            s2_nce = 0.0
+            if self.patch_nce_mlp is not None and self.opt_nce is not None:
+                with torch.no_grad(), self._amp_ctx():
+                    v_rgb = out_burn["virt_he_01"].float().clamp(0.0, 1.0)
+                    v_lum3 = (0.299 * v_rgb[:, 0:1] + 0.587 * v_rgb[:, 1:2] + 0.114 * v_rgb[:, 2:3]).expand(-1, 3, -1, -1)
+                    _, q2, q4, q8, _ = self.panoptic_net.encode(v_lum3)
+                    k_feats = [out_burn["enc_f2"].detach(), out_burn["enc_f4"].detach(), out_burn["enc_f8"].detach()]
+                    q_feats = [q2.detach(), q4.detach(), q8.detach()]
+                self.opt_nce.zero_grad(set_to_none=True)
+                with self._amp_ctx():
+                    l_nce_b, _ = compute_multilayer_patchnce(
+                        q_feats,
+                        k_feats,
+                        self.patch_nce_mlp,
+                        m_tis_01=m_real_tis_a,
+                        num_patches=self.cfg.nce_num_patches,
+                        tissue_frac=self.cfg.nce_tissue_frac,
+                        tau=self.cfg.nce_tau,
+                        pool2_indices=(0, 1),
+                    )
+                l_nce_b.backward()
+                torch.nn.utils.clip_grad_norm_(self.patch_nce_mlp.parameters(), max_norm=2.0)
+                self.opt_nce.step()
+                s2_nce = float(l_nce_b.detach().item())
+
+            total_gi = max(self._real_gi_samples_served + self._proc_gi_samples_served, 1)
+            return {
+                "s2_phase": 0.0,
+                "s2_total": float(d_logs.get("loss_d", 0.0)) + s2_nce,
+                "s2_od": 0.0,
+                "s2_inst": 0.0,
+                "s2_edl": 0.0,
+                "s2_gland": 0.0,
+                "s2_closed_loop": 0.0,
+                "s2_match": 0.0,
+                "s2_mvo": 0.0,
+                "s2_delta_overlap": 0.0,
+                "s2_d_loss": float(d_logs.get("loss_d", 0.0)),
+                "s2_g_adv": 0.0,
+                "s2_kaiko_swd": 0.0,
+                "s2_patch_nce": s2_nce,
+                "s2_soft_chrom": 0.0,
+                "s2_np_tis_mean": float((torch.sigmoid(out_burn["inst_np_logit"]) * m_real_tis_a).sum().item() / (m_real_tis_a.sum().item() + 1.0)),
+                "s2_glass_np": 0.0,
+                "s2_real_overlap_hits": float(n_real_ov),
+                "s2_mean_vacuity": float(out_burn["ct_vacuity"].mean().item()),
+                "s2_real_gi_frac": round(self._real_gi_samples_served / float(total_gi), 4),
+            }
+
+        # ------------------------------------------------------------------
+        # PHASE 1 & PHASE 2: Joint Sim2Real Panoptic + Real CTUMP Foundation R3GAN + PatchNCE + Kaiko SWD
+        # ------------------------------------------------------------------
         self.opt_pan.zero_grad(set_to_none=True)
+        if self.opt_nce is not None:
+            self.opt_nce.zero_grad(set_to_none=True)
         anneal = min(1.0, float(step + 1) / max(float(total_steps) * 0.35, 1.0))
 
-        # Freeze teacher parameters temporarily during closed-loop backprop into decoder_stain.
         for p in self.he_teacher.parameters():
             p.requires_grad_(False)
 
-        # Micro-Pass 1: Sim2Real paired supervision + Closed-Loop Teacher gradients -> backward & free graph.
+        # Micro-Pass 1: 0.5x Scale-Aligned Sim2Real Panoptic Supervision + Closed-Loop Teacher gradients.
+        # (In Phase 2, enc_panoptic params have requires_grad=False so only ctx + decoder_stain update from OD/loop!)
         with self._amp_ctx():
             out_sim = self.panoptic_net(x_sim_tho, i0_ref=he_gt_i0)
             l_od = self.od_loss(
@@ -1913,21 +2464,22 @@ class TrackBTrainer:
                 anneal_factor=anneal,
             )
             l_gland = self.gland_loss(out_sim["gland_logits"], gl_gt)
-
-            # Closed-Loop Task-Driven Supervision through frozen H&E Teacher onto virt_he_01!
             t_virt = self.he_teacher(out_sim["virt_he_01"])
             l_closed_loop = (
                 F.binary_cross_entropy_with_logits(t_virt["inst_np_logit"].float(), np_gt.float())
                 + F.mse_loss(t_virt["inst_hv"].float(), hv_gt.float())
                 + F.binary_cross_entropy_with_logits(t_virt["gland_logits"].float(), gl_gt.float())
             )
-            loss_sim = (
-                1.0 * l_od["od_total"]
-                + 1.5 * l_inst["inst_total"]
-                + 1.0 * l_edl["edl_total"]
-                + 1.0 * l_gland["gland_total"]
-                + 0.4 * l_closed_loop
-            )
+            if phase == 2:
+                loss_sim = 1.0 * l_od["od_total"] + 0.4 * l_closed_loop
+            else:
+                loss_sim = (
+                    1.0 * l_od["od_total"]
+                    + 1.5 * l_inst["inst_total"]
+                    + 1.0 * l_edl["edl_total"]
+                    + 1.0 * l_gland["gland_total"]
+                    + 0.4 * l_closed_loop
+                )
 
         s2_od = float(l_od["od_total"].detach().item())
         s2_inst = float(l_inst["inst_total"].detach().item())
@@ -1939,131 +2491,159 @@ class TrackBTrainer:
         loss_sim.backward()
         del out_sim, t_virt, l_od, l_inst, l_edl, l_gland, l_closed_loop, loss_sim
 
-        # Micro-Pass 2: Real CTUMP Domain Adaptation (MATCH + 3x3 MVO-Equiv + Anti-Collapse NP Self-Training
-        # + Multiscale 2D (C_H, C_E) Patch-SWD + Panoptic 2-Tone Chromatic Coupling + Sharpness + Real Loop).
-        # Backprop MATCH first (retain_graph=True on out_real_a1, then immediately drop out_real_a2)
-        # before building out_real_b so peak live PanopticNet graphs stay <= 2 (halving peak VRAM!).
+        # Micro-Pass 2: Real CTUMP 10X Foundation-Projected R3GAN + HaarHF + Luminance deep_pool2 PatchNCE
+        #               + Zero-Extra-ViT Kaiko Token SWD + Soft Deadzone Chromatin + 3x3 MVO + MATCH!
+        # Step 2a: Forward out_real_a1 (ARB-01 native-I0 rendered!) & MATCH dropout pass.
         with self._amp_ctx():
-            out_real_a1 = self.panoptic_net(real_tho_a)
-            out_real_a2 = self.panoptic_net(real_tho_a)
+            out_real_a1 = self.panoptic_net(real_tho_a, i0_ref=i0_real_b, return_feats=True)
+            out_real_a2 = self.panoptic_net(real_tho_a, i0_ref=i0_real_b)
             l_match = self.match_loss(out_real_a1, out_real_a2)
             loss_match = 0.35 * l_match
         s2_match = float(l_match.detach().item())
         loss_match_val = float(loss_match.detach().item())
-        loss_match.backward(retain_graph=True)
+        if loss_match.requires_grad:
+            loss_match.backward(retain_graph=True)
         del out_real_a2, l_match, loss_match
 
+        # Step 2b: Update Frozen-Kaiko Projected R3GAN + HaarWaveletHF + PatchGAN-s1 (and lazy Split-Space R1/R2!)
+        fake_disc_m11 = (out_real_a1["virt_he_01"].float().clamp(0.0, 1.0) * 2.0 - 1.0)
+        d_logs = {}
+        if self.r3gan_engine is not None:
+            d_logs = self.r3gan_engine.d_step(real_he_m11, fake_disc_m11.detach(), step=local_step)
+
+        # Step 2c: Generator Real-Domain Tail (MVO + R3GAN-G + Kaiko Token SWD w/ OPUS-CRIT-02 glass mask
+        #          + Luminance deep_pool2 PatchNCE + Soft Deadzone Chromatin + Clean Glass & Zero-Glass-NP Locks).
         with self._amp_ctx():
-            out_real_b = self.panoptic_net(real_tho_b)
+            out_real_b = self.panoptic_net(real_tho_b, i0_ref=i0_real_b)
             l_mvo = self.mvo_loss(out_real_a1, out_real_b, H_a_to_b)
             m_real_glass_a = out_real_a1["glass_mask"]
             m_real_tis_a = (1.0 - m_real_glass_a).clamp(0.0, 1.0)
             d_heme_a = out_real_a1["delta_heme_perp"]
 
-            # Confidence-gated sharpened 3x3 multi-view NP self-training + MATCH anti-collapse anchor
-            l_np_self = self.real_np_self_loss(
-                out_real_a1, out_real_b, H_a_to_b, real_tho_a, m_real_tis_a, delta_heme_perp_a=d_heme_a
-            )
-            # Multiscale 2D (C_H, C_E, 1.5*||nabla C_H||, 1.5*||nabla C_E||) Patch-SWD + 2D marginals
-            l_ms_swd = self.ms_2d_swd_loss(
-                out_real_a1["stain_mu_ch"],
-                out_real_a1["stain_mu_ce"],
-                real_ch,
-                real_ce,
-                pred_mask=m_real_tis_a,
-                target_mask=m_real_he,
-            )
-            # Panoptic-coupled 2-tone H&E separation + boundary-gated native 1:1 sharpness transport
-            l_2tone = self.two_tone_loss(
-                out_real_a1["stain_mu_ch"],
-                out_real_a1["stain_mu_ce"],
-                out_real_a1["virt_he_01"],
-                out_real_a1["inst_np_logit"],
-                out_real_a1["inst_bnd_logit"],
-                out_real_a1["gland_logits"],
-                real_tho_a,
-                real_ch,
-                real_ce,
-                real_he_wb,
-                tissue_mask=m_real_tis_a,
-                target_tissue_mask=m_real_he,
-                delta_heme_perp=d_heme_a,
-            )
-            # Frozen H&E teacher round-trip morphometric consistency on white-balanced real virt_he_01
-            # Gate `l_real_loop_np` strictly OFF whenever `p_tis_mean > 0.30` so teacher never amplifies purple clay!
-            t_real_virt = self.he_teacher(out_real_a1["virt_he_01"])
-            m_self_a = l_np_self["m_self"]
-            y_tilde_a = l_np_self["y_tilde"]
-            p_tis_mean_val = float(l_np_self["p_tis_mean"].item())
-            loop_np_gate = 1.0 if p_tis_mean_val <= 0.30 else 0.0
-            l_real_loop_np = loop_np_gate * (
-                F.binary_cross_entropy_with_logits(
-                    t_real_virt["inst_np_logit"].float(), y_tilde_a, reduction="none"
+            # Foundation Projected R3GAN G-loss + Zero-Extra-ViT Foreground-Token Kaiko SWD (0.0 glass grad!)
+            l_adv_swd = torch.zeros((), device=self.device, dtype=torch.float32)
+            g_adv_logs: Dict[str, float] = {}
+            if self.r3gan_engine is not None:
+                l_adv_swd, g_adv_logs = self.r3gan_engine.compute_g_adv_and_swd(
+                    real_he_m11,
+                    fake_disc_m11,
+                    m_tis_fake_01=m_real_tis_a,
+                    m_tis_real_01=m_real_he_tis,
+                    lambda_adv=lam_adv,
+                    lambda_swd=self.cfg.lambda_kaiko_swd,
                 )
-                * m_self_a
-            ).sum() / (m_self_a.sum() + 1.0)
-            l_real_loop_gl = F.binary_cross_entropy_with_logits(
-                t_real_virt["gland_logits"].float(),
-                torch.sigmoid(out_real_a1["gland_logits"].float().detach()),
-            )
-            l_real_loop = l_real_loop_np + 0.5 * l_real_loop_gl
 
-            # Clean-glass zero-OD (including glass-tissue rim via `m_glass^0.5`) + high-vacuity lock
+            # Luminance-Manifold Multi-Layer ConvNeXt-V2 PatchNCE (taps f2/f4/f8, skipping raw f1 per LAW-03!)
+            l_patch_nce = torch.zeros((), device=self.device, dtype=torch.float32)
+            if self.patch_nce_mlp is not None and self.cfg.lambda_patch_nce > 0.0:
+                v_rgb = out_real_a1["virt_he_01"].float().clamp(0.0, 1.0)
+                v_lum3 = (0.299 * v_rgb[:, 0:1] + 0.587 * v_rgb[:, 1:2] + 0.114 * v_rgb[:, 2:3]).expand(-1, 3, -1, -1)
+                _, q2, q4, q8, _ = self.panoptic_net.encode(v_lum3)
+                k_feats = [out_real_a1["enc_f2"].detach(), out_real_a1["enc_f4"].detach(), out_real_a1["enc_f8"].detach()]
+                l_patch_nce, _ = compute_multilayer_patchnce(
+                    [q2, q4, q8],
+                    k_feats,
+                    self.patch_nce_mlp,
+                    m_tis_01=m_real_tis_a,
+                    num_patches=self.cfg.nce_num_patches,
+                    tissue_frac=self.cfg.nce_tissue_frac,
+                    tau=self.cfg.nce_tau,
+                    pool2_indices=(0, 1),
+                )
+
+            # Spatially non-thresholding Soft Deadzone Beer-Lambert Chromatin guard (replaces posterizing 2-tone!)
+            l_soft_chrom, chrom_logs = self.soft_chrom_loss(
+                out_real_a1["stain_mu_ch"],
+                out_real_a1["stain_mu_ce"],
+                m_real_tis_a,
+                real_he,
+                m_real_he_tis,
+                m_real_he_glass,
+                i0_real=i0_real_b,
+            )
+
+            # Clean-glass zero-OD (including glass-tissue rim via m_glass^0.5) + zero-glass/RBC-NP + high vacuity
             m_glass_rim = m_real_glass_a.clamp(0.0, 1.0).pow(0.5)
-            g_den = m_glass_rim.sum().clamp(min=1.0)
             l_real_glass = (
                 (out_real_a1["stain_mu_ch"].float().pow(2) + out_real_a1["stain_mu_ce"].float().pow(2))
                 * m_glass_rim
-            ).sum() / g_den
-            l_real_glass_vac = ((1.0 - out_real_a1["ct_vacuity"].float()).pow(2) * m_real_glass_a).sum() / m_real_glass_a.sum().clamp(min=1.0)
+            ).sum() / m_glass_rim.sum().clamp(min=1.0)
+
+            m_zero_np = ((m_real_glass_a > 0.5).float() + (d_heme_a >= 0.05).float() * m_real_tis_a).clamp(0.0, 1.0)
+            if float(m_zero_np.sum().item()) > 0.5 and phase == 1:
+                bce_z = F.binary_cross_entropy_with_logits(
+                    out_real_a1["inst_np_logit"].float(),
+                    torch.zeros_like(out_real_a1["inst_np_logit"].float()),
+                    reduction="none",
+                )
+                l_glass_np = (bce_z * m_zero_np).sum() / (m_zero_np.sum() + 1.0)
+            else:
+                l_glass_np = torch.zeros((), device=self.device, dtype=torch.float32)
+
+            if phase == 1:
+                l_real_glass_vac = (
+                    (1.0 - out_real_a1["ct_vacuity"].float()).pow(2) * m_real_glass_a
+                ).sum() / m_real_glass_a.sum().clamp(min=1.0)
+            else:
+                l_real_glass_vac = torch.zeros((), device=self.device, dtype=torch.float32)
 
             loss_real_tail = (
                 0.50 * l_mvo["mvo_total"]
-                + 0.45 * l_np_self["total"]
-                + 1.00 * l_ms_swd["swd_total"]
-                + 0.85 * l_2tone["two_tone_total"]
-                + 0.35 * l_2tone["sharp_od"]
-                + 0.15 * l_real_loop
-                + 2.50 * l_real_glass
-                + 0.35 * l_real_glass_vac
+                + l_adv_swd
+                + self.cfg.lambda_patch_nce * l_patch_nce
+                + self.cfg.lambda_soft_chromatin * l_soft_chrom
+                + self.cfg.lambda_real_glass_lock * l_real_glass
+                + self.cfg.lambda_real_glass_np * l_glass_np
+                + self.cfg.lambda_real_glass_vacuity * l_real_glass_vac
             )
+
         s2_mvo = float(l_mvo["mvo_total"].detach().item())
         s2_delta_overlap = float(l_mvo["delta_overlap_mean"].detach().item())
-        s2_real_swd = float(l_ms_swd["swd_total"].detach().item())
-        s2_two_tone = float(l_2tone["two_tone_total"].detach().item())
-        s2_sharp_od = float(l_2tone["sharp_od"].detach().item())
-        s2_np_self = float(l_np_self["total"].detach().item())
-        s2_np_tis_mean = float(l_np_self["p_tis_mean"].detach().item())
-        s2_np_ceil = float(l_np_self["upper_ceiling"].detach().item())
-        s2_glass_np = float(l_np_self["glass_np"].detach().item())
-        s2_real_loop = float(l_real_loop.detach().item())
+        s2_g_adv = float(g_adv_logs.get("loss_g_adv", 0.0))
+        s2_kaiko_swd = float(g_adv_logs.get("loss_g_swd", 0.0))
+        s2_patch_nce = float(l_patch_nce.detach().item())
+        s2_soft_chrom = float(l_soft_chrom.detach().item())
+        s2_glass_np = float(l_glass_np.detach().item())
+        s2_np_tis_mean = float(
+            (torch.sigmoid(out_real_a1["inst_np_logit"].detach()) * m_real_tis_a).sum().item()
+            / (m_real_tis_a.sum().item() + 1.0)
+        )
         loss_real_tail_val = float(loss_real_tail.detach().item())
-        loss_real_tail.backward()
+        if loss_real_tail.requires_grad:
+            loss_real_tail.backward()
         del (
             out_real_a1,
             out_real_b,
-            t_real_virt,
+            fake_disc_m11,
             l_mvo,
-            l_np_self,
-            l_ms_swd,
-            l_2tone,
-            l_real_loop,
+            l_adv_swd,
+            l_patch_nce,
+            l_soft_chrom,
             m_real_glass_a,
             m_glass_rim,
             m_real_tis_a,
             l_real_glass,
+            l_glass_np,
             l_real_glass_vac,
             loss_real_tail,
         )
 
         torch.nn.utils.clip_grad_norm_(self.panoptic_net.parameters(), max_norm=2.0)
         self.opt_pan.step()
+        if self.patch_nce_mlp is not None and self.opt_nce is not None:
+            torch.nn.utils.clip_grad_norm_(self.patch_nce_mlp.parameters(), max_norm=2.0)
+            self.opt_nce.step()
+
+        # Warm-start-safe fixed-decay EMA update (`HIGH-04`: never resets on step=0!)
+        ema_d = self.cfg.ema_decay_phase2 if phase == 2 else self.cfg.ema_decay
+        _ema_update_fixed(self.panoptic_net, self.panoptic_ema, decay=ema_d)
 
         for p in self.he_teacher.parameters():
             p.requires_grad_(True)
 
         total_gi = max(self._real_gi_samples_served + self._proc_gi_samples_served, 1)
         return {
+            "s2_phase": float(phase),
             "s2_total": loss_sim_val + loss_match_val + loss_real_tail_val,
             "s2_od": s2_od,
             "s2_inst": s2_inst,
@@ -2073,14 +2653,14 @@ class TrackBTrainer:
             "s2_match": s2_match,
             "s2_mvo": s2_mvo,
             "s2_delta_overlap": s2_delta_overlap,
-            "s2_real_swd": s2_real_swd,
-            "s2_two_tone": s2_two_tone,
-            "s2_sharp_od": s2_sharp_od,
-            "s2_np_self": s2_np_self,
+            "s2_d_loss": float(d_logs.get("loss_d", 0.0)),
+            "s2_g_adv": s2_g_adv,
+            "s2_kaiko_swd": s2_kaiko_swd,
+            "s2_patch_nce": s2_patch_nce,
+            "s2_soft_chrom": s2_soft_chrom,
+            "s2_chrom_hdom": float(chrom_logs.get("chrom_hdom", 0.0)),
             "s2_np_tis_mean": s2_np_tis_mean,
-            "s2_np_ceil": s2_np_ceil,
             "s2_glass_np": s2_glass_np,
-            "s2_real_loop": s2_real_loop,
             "s2_real_overlap_hits": float(n_real_ov),
             "s2_mean_vacuity": s2_mean_vacuity,
             "s2_real_gi_frac": round(self._real_gi_samples_served / float(total_gi), 4),
@@ -2129,16 +2709,22 @@ class TrackBTrainer:
         }
 
     def save_checkpoint(self, tag: str, stage1_done: bool = True, stage2_step: int = 0) -> Path:
-        """Save `weights_only=True` safe checkpoint containing pure tensors & primitive metadata."""
+        """Save `weights_only=True` safe checkpoint (optional top-level Wave-5 keys, strict=True panoptic_net!)."""
         ckpt_path = self.out_dir / f"track_b_{tag}.pt"
-        payload = {
+        payload: Dict[str, object] = {
             "config": asdict(self.cfg),
             "stage1_done": bool(stage1_done),
             "stage2_step": int(stage2_step),
             "degrad_net": {k: v.detach().cpu() for k, v in self.degrad_net.state_dict().items()},
             "panoptic_net": {k: v.detach().cpu() for k, v in self.panoptic_net.state_dict().items()},
+            "panoptic_ema": {k: v.detach().cpu() for k, v in self.panoptic_ema.state_dict().items()},
             "he_teacher": {k: v.detach().cpu() for k, v in self.he_teacher.state_dict().items()},
+            "soft_chrom_loss": {k: v.detach().cpu() for k, v in self.soft_chrom_loss.state_dict().items()},
         }
+        if self.patch_nce_mlp is not None:
+            payload["patch_nce_mlp"] = {k: v.detach().cpu() for k, v in self.patch_nce_mlp.state_dict().items()}
+        if self.r3gan_engine is not None:
+            payload["r3gan_bundle"] = self.r3gan_engine.state_dict_bundle()
         torch.save(payload, ckpt_path)
         return ckpt_path
 
@@ -2217,14 +2803,17 @@ class TrackBTrainer:
                     log_f.write(json.dumps(rec) + "\n")
                     log_f.flush()
                     print(
-                        f"[TrackB S2] step={step + 1}/{self.cfg.stage2_iters} bs={self.cfg.batch_size} "
+                        f"[TrackB S2 P{int(last_s2.get('s2_phase', 1))}] step={step + 1}/{self.cfg.stage2_iters} bs={self.cfg.batch_size} "
                         f"tot={last_s2['s2_total']:.4f} od={last_s2['s2_od']:.3f} inst={last_s2['s2_inst']:.3f} "
-                        f"edl={last_s2['s2_edl']:.3f} gl={last_s2['s2_gland']:.3f} "
-                        f"mvo={last_s2['s2_mvo']:.3f} np_tis={last_s2['s2_np_tis_mean']:.3f} "
-                        f"ov={last_s2['s2_real_overlap_hits']:.0f} real_gi={last_s2['s2_real_gi_frac']:.2f} "
-                        f"t={rec['elapsed_sec']}s",
+                        f"d={last_s2.get('s2_d_loss', 0.0):.3f} adv={last_s2.get('s2_g_adv', 0.0):.3f} "
+                        f"swd={last_s2.get('s2_kaiko_swd', 0.0):.3f} nce={last_s2.get('s2_patch_nce', 0.0):.3f} "
+                        f"mvo={last_s2['s2_mvo']:.3f} np={last_s2['s2_np_tis_mean']:.3f} "
+                        f"ov={last_s2['s2_real_overlap_hits']:.0f} t={rec['elapsed_sec']}s",
                         flush=True,
                     )
+                local_done = (step + 1) - int(self.start_stage2_step)
+                if local_done == int(self.cfg.phase1_end_step):
+                    self.save_checkpoint("phase1_struct", stage1_done=True, stage2_step=step + 1)
                 if (step + 1) % max(1, self.cfg.save_every) == 0:
                     self.save_checkpoint(f"step_{step + 1}", stage1_done=True, stage2_step=step + 1)
                     self._save_preview_grid(f"step_{step + 1}")
@@ -2284,9 +2873,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--base-ch", type=int, default=32)
     p.add_argument("--degrad-hidden", type=int, default=48)
     p.add_argument("--stage1-iters", type=int, default=2000)
-    p.add_argument("--iters", type=int, default=10000, help="Stage-2 joint closed-loop iterations")
+    p.add_argument("--iters", type=int, default=5000, help="Stage-2 joint closed-loop iterations")
+    p.add_argument("--phase0-burnin", type=int, default=250, help="Phase-0 D/Haar/PatchNCE burn-in steps (panoptic_net frozen)")
+    p.add_argument("--phase1-end", type=int, default=2000, help="End step of Phase-1 structural anchor (Phase-2 polishes decoder_stain)")
+    p.add_argument("--proj-backbone", type=str, default="kaiko_vitb8", help="Orthogonal pathology backbone (LAW-04: never phikon)")
+    p.add_argument("--mock-foundation", action="store_true", help="Use offline mock conv pyramid instead of Kaiko ViT-B/8")
+    p.add_argument("--reset-s2-step", action="store_true", help="Reset stage2_step to 0 when warm-starting from an archived checkpoint")
+    p.add_argument("--wiseft-blend", nargs=3, metavar=("PARENT_PT", "CHILD_PT", "OUT_PT"), default=None, help="Offline BN-free stage-selective WiSE-FT blend")
+    p.add_argument("--wiseft-ctx-alpha", type=float, default=0.15)
+    p.add_argument("--wiseft-stain-alpha", type=float, default=0.30)
     p.add_argument("--log-every", type=int, default=25)
-    p.add_argument("--save-every", type=int, default=500)
+    p.add_argument("--save-every", type=int, default=400)
     p.add_argument("--resume", type=str, default=None, help="Checkpoint path or 'auto' to resume from out-dir")
     p.add_argument("--seed", type=int, default=2026)
     p.add_argument("--smoke-test", action="store_true", help="Fast <3s CPU smoke test (2+2 tiny steps)")
@@ -2295,6 +2892,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[List[str]] = None) -> Dict[str, object]:
     args = build_arg_parser().parse_args(argv)
+    if args.wiseft_blend is not None:
+        out_p = apply_track_b_stage_selective_wiseft(
+            args.wiseft_blend[0],
+            args.wiseft_blend[1],
+            args.wiseft_blend[2],
+            ctx_alpha=args.wiseft_ctx_alpha,
+            stain_alpha=args.wiseft_stain_alpha,
+        )
+        return {"track": "track_b_sim2real", "wiseft_out": str(out_p)}
     if args.smoke_test:
         cfg = TrackBConfig(
             magnification=args.mag,
@@ -2305,9 +2911,15 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, object]:
             degrad_hidden=16,
             degrad_blocks=2,
             stage1_iters=2,
-            stage2_iters=2,
-            save_every=2,
+            stage2_iters=3,
+            phase0_burnin_steps=1,
+            phase1_end_step=2,
+            save_every=3,
             use_amp=False,
+            use_foundation_r3gan=True,
+            mock_foundation_backbone=True,
+            dual_scale_disc=False,
+            nce_num_patches=32,
             data_root=args.data_root,
             public_gi_root=None,
             manifest_path=args.manifest,
@@ -2330,6 +2942,10 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, object]:
                 cfg.overlap_manifest_path = args.overlap_manifest
             if args.resume is not None:
                 cfg.resume = args.resume
+            if args.mock_foundation:
+                cfg.mock_foundation_backbone = True
+            if args.reset_s2_step:
+                cfg.reset_stage2_step_on_resume = True
         else:
             cfg = TrackBConfig(
                 magnification=args.mag,
@@ -2340,6 +2956,11 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, object]:
                 degrad_hidden=args.degrad_hidden,
                 stage1_iters=args.stage1_iters,
                 stage2_iters=args.iters,
+                phase0_burnin_steps=args.phase0_burnin,
+                phase1_end_step=args.phase1_end,
+                proj_backbone=args.proj_backbone,
+                mock_foundation_backbone=args.mock_foundation,
+                reset_stage2_step_on_resume=args.reset_s2_step,
                 log_every=args.log_every,
                 save_every=args.save_every,
                 real_gi_ratio=args.real_gi_ratio,

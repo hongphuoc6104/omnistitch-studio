@@ -22,7 +22,7 @@ from unpaired_virtual_he.models import ResnetGenerator
 
 torch.set_num_threads(4)
 
-ARCHIVE_ROOT = Path("/home/hongphuoc/Desktop/CTU_P/weights_archive/paper_nckh_unpaired_he")
+ARCHIVE_ROOT = Path.home() / "Desktop" / "CTU_P" / "weights_archive" / "paper_nckh_unpaired_he"
 
 
 class TestStageBlending(unittest.TestCase):

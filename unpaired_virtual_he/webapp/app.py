@@ -47,7 +47,7 @@ MAX_DECODED_IMAGE_BYTES = 128 * 1024 * 1024     # 128 MiB
 
 WEBAPP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = WEBAPP_DIR / "static"
-DEFAULT_WEIGHTS_ARCHIVE = Path("/home/hongphuoc/Desktop/CTU_P/weights_archive/paper_nckh_unpaired_he")
+DEFAULT_WEIGHTS_ARCHIVE = Path.home() / "Desktop" / "CTU_P" / "weights_archive" / "paper_nckh_unpaired_he"
 
 
 @dataclass

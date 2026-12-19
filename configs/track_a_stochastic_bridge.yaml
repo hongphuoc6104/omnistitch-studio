@@ -1,5 +1,6 @@
 # =============================================================================
-# Track A (GPU Slot 1): Overlap-Equivariant Stochastic Flow Bridge + Shortcut
+# Track A (GPU Slot 1): Wave-5 Adversarial Foundation-Projected Stochastic Bridge
+# (`OverlapStochasticBridgeNet v2` — RESEARCH_WAVE5_BRANCH1_TRACK_A.md)
 # =============================================================================
 track: a
 name: track_a_stochastic_bridge
@@ -17,6 +18,7 @@ data:
 
 model:
   architecture: OverlapStochasticBridgeNet
+  arch_version: v2
   od_channels: 2
   base_channels: 48
   latent_channels: 4
@@ -27,43 +29,79 @@ model:
   inference_nfe: 2
   bridge_sigma: 0.06
 
+discriminator:
+  backbone: kaiko_vitb8
+  include_haar_hf: true
+  include_patch_s1: true
+  dual_scale: true
+  shift_jitter: 7
+  proj_ch: 128
+  lr_d: 0.000075
+  reg_every: 8
+  r3_burn_in: 500
+  r3_ramp: 2500
+  gamma_pix_min: 0.25
+  gamma_pix_max: 0.90
+  gamma_feat_min: 0.15
+  gamma_feat_max: 0.45
+
 loss:
+  use_wave5_r3gan: true
+  use_heuristic_ot_target: false
   uot_sinkhorn_eps: 0.04
   uot_sinkhorn_tau: 0.30
-  w_vel: 1.10
-  w_shortcut: 0.60
-  w_od_dist: 2.80
-  w_morph: 1.60
-  w_heme: 1.50
-  w_macro: 1.00
-  w_glass_stray: 2.00
+  w_gan: 1.00
+  w_nce: 1.00
+  w_idt: 1.00
+  w_idt_od: 0.25
+  w_swd_kaiko: 0.80
+  w_shortcut: 0.50
+  w_sb_lp: 0.40
   w_mvo: 0.85
+  w_div: 0.60
+  w_heme: 1.50
+  w_glass_stray: 2.00
+  w_gi: 0.15
+  w_wri: 0.25
+  nce_num_patches: 256
+  nce_tissue_frac: 0.75
+  nce_tau: 0.07
   mvo_cal_weight: 0.40
   mvo_mc_cal_weight: 0.65
   mvo_mc_floor_weight: 0.40
   mvo_base_dom_weight: 0.50
   heme_aug_prob: 0.25
-  lambda_cfm: 1.10
-  lambda_shortcut: 0.60
+  # Legacy Wave-4 compatibility aliases (used only if arch_version=v1)
+  w_vel: 0.00
+  w_od_dist: 0.00
+  w_morph: 0.25
+  w_macro: 0.40
+  lambda_shortcut: 0.50
   lambda_overlap_equivariance: 0.85
   lambda_variance_calibration: 0.40
   lambda_clean_glass_od: 2.00
 
 training:
   epochs: 1
-  max_steps: 12000
+  max_steps: 3500
+  d_burnin_iters: 150
+  adv_ramp_iters: 150
+  e_img_decay_after: 2500
+  e_img_lr_mult: 0.20
   batch_size: 16
   grad_accum: 1
   mvo_train_samples: 2
-  mvo_every: 1
+  mvo_every: 2
   lr: 0.00015
+  lr_decay_start: 0.35
+  min_lr_ratio: 0.20
   weight_decay: 0.01
   grad_clip: 1.0
   amp_dtype: bfloat16
   od_math_fp32: true
   ema_decay: 0.995
-  save_every: 500
-  val_every: 250
+  save_every: 400
+  val_every: 200
   log_every: 25
 
 evaluation:

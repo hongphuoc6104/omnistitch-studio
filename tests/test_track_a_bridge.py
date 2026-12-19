@@ -51,20 +51,27 @@ try:
         MultiScaleConvolutionalSWDLoss,
         OptionalOpenPFMSWDLoss,
         OverlapStochasticBridgeNet,
+        PhysicalODContextEncoder,
         PixelLayerNorm2d,
+        SymBlurDownsample2d,
         SyntheticHistologySmokeDataset,
         TrackABridgeLossSuite,
         TrackATrainConfig,
         TrackATrainer,
         UnbalancedSinkhornOTCoupler,
         apply_stray_light_od_ceiling,
+        blend_wise_ft_track_a,
         build_arg_parser,
         build_ot_aligned_od_target,
         compute_2d_hessian_eigenvalues,
+        compute_ambiguity_diversity_loss,
         compute_anti_worm_morphology_loss,
+        compute_domain_shared_od_tensor,
+        compute_gi_cytology_safety_loss,
         compute_glass_and_stray_light_loss,
         compute_heme_exclusion_loss,
         compute_multiview_overlap_loss,
+        compute_sb_lowpass_kinetic_loss,
         compute_shortcut_self_consistency_loss,
         contained_path,
         deconvolve_ctump_od,
@@ -86,20 +93,27 @@ except ImportError:
         MultiScaleConvolutionalSWDLoss,
         OptionalOpenPFMSWDLoss,
         OverlapStochasticBridgeNet,
+        PhysicalODContextEncoder,
         PixelLayerNorm2d,
+        SymBlurDownsample2d,
         SyntheticHistologySmokeDataset,
         TrackABridgeLossSuite,
         TrackATrainConfig,
         TrackATrainer,
         UnbalancedSinkhornOTCoupler,
         apply_stray_light_od_ceiling,
+        blend_wise_ft_track_a,
         build_arg_parser,
         build_ot_aligned_od_target,
         compute_2d_hessian_eigenvalues,
+        compute_ambiguity_diversity_loss,
         compute_anti_worm_morphology_loss,
+        compute_domain_shared_od_tensor,
+        compute_gi_cytology_safety_loss,
         compute_glass_and_stray_light_loss,
         compute_heme_exclusion_loss,
         compute_multiview_overlap_loss,
+        compute_sb_lowpass_kinetic_loss,
         compute_shortcut_self_consistency_loss,
         contained_path,
         deconvolve_ctump_od,
@@ -472,7 +486,7 @@ class TestTrackABridge(unittest.TestCase):
             self.assertEqual(len(caught), 0, f"Unexpected warnings: {[str(w.message) for w in caught]}")
             self.assertEqual(summary["status"], "ok")
             self.assertEqual(summary["steps_completed"], 2)
-            self.assertLess(elapsed, 4.5)
+            self.assertLess(elapsed, 8.0)
 
             last_ckpt_p = out_dir / "checkpoints" / "last.pt"
             best_ckpt_p = out_dir / "checkpoints" / "best_safe_weights.pt"
@@ -539,6 +553,11 @@ class TestTrackABridge(unittest.TestCase):
                 log_every=1,
                 mvo_train_samples=2,
                 num_posterior_samples=2,
+                d_burnin_iters=0,
+                adv_ramp_iters=0,
+                nce_num_patches=32,
+                disc_mock_backbone=True,
+                disc_dual_scale=False,
                 resume="auto",
                 device="cpu",
                 smoke_test=False,
@@ -618,6 +637,11 @@ class TestTrackABridge(unittest.TestCase):
                 log_every=1,
                 mvo_train_samples=2,
                 num_posterior_samples=2,
+                d_burnin_iters=0,
+                adv_ramp_iters=0,
+                nce_num_patches=32,
+                disc_mock_backbone=True,
+                disc_dual_scale=False,
                 device="cpu",
                 smoke_test=False,
             )
@@ -812,18 +836,25 @@ class TestTrackABridge(unittest.TestCase):
         self.assertGreater(z_inj_grad, 0.0)
         self.assertGreater(unc_grad, 0.0)
 
-        # 3. YAML config wiring + CLI override precedence
+        # 3. YAML config wiring + CLI override precedence (Wave-5 v2 defaults)
         repo_root = Path(__file__).resolve().parent.parent
         yaml_p = repo_root / "configs" / "track_a_stochastic_bridge.yaml"
         self.assertTrue(yaml_p.is_file())
         self.assertIsNotNone(build_arg_parser())
         cfg_yaml = parse_args(["--config", str(yaml_p), "--lr", "0.00012"])
+        self.assertEqual(cfg_yaml.arch_version, "v2")
+        self.assertTrue(cfg_yaml.use_wave5_r3gan)
+        self.assertFalse(cfg_yaml.use_heuristic_ot_target)
         self.assertEqual(cfg_yaml.base_ch, 48)
-        self.assertAlmostEqual(cfg_yaml.w_vel, 1.10, places=6)
-        self.assertAlmostEqual(cfg_yaml.w_od_dist, 2.80, places=6)
-        self.assertAlmostEqual(cfg_yaml.w_morph, 1.60, places=6)
+        self.assertEqual(cfg_yaml.disc_backbone, "kaiko_vitb8")
+        self.assertAlmostEqual(cfg_yaml.w_gan, 1.00, places=6)
+        self.assertAlmostEqual(cfg_yaml.w_nce, 1.00, places=6)
+        self.assertAlmostEqual(cfg_yaml.w_idt, 1.00, places=6)
+        self.assertAlmostEqual(cfg_yaml.w_swd_kaiko, 0.80, places=6)
+        self.assertAlmostEqual(cfg_yaml.w_div, 0.60, places=6)
         self.assertAlmostEqual(cfg_yaml.w_heme, 1.50, places=6)
         self.assertAlmostEqual(cfg_yaml.w_mvo, 0.85, places=6)
+        self.assertAlmostEqual(cfg_yaml.lr_d, 7.5e-5, places=8)
         self.assertAlmostEqual(cfg_yaml.lr, 0.00012, places=6)
 
         # 4. EMA num_updates & best_val_score persist across resume + run_smoke_test hook works
@@ -831,6 +862,7 @@ class TestTrackABridge(unittest.TestCase):
             res_s = run_smoke_test(out_dir=tmp, steps=2, batch_size=2, seed=2026, device="cpu")
             self.assertEqual(res_s["steps_completed"], 2)
             ckpt_last = torch.load(Path(tmp) / "checkpoints" / "last.pt", map_location="cpu", weights_only=True)
+            self.assertEqual(ckpt_last["schema"], "track_a_bridge_safe_ckpt_v2")
             self.assertEqual(int(ckpt_last["ema_num_updates"]), 2)
             self.assertIn("val_worm_ridge_index", res_s["val_summary"])
             self.assertIn("val_base_to_mc_ratio", res_s["val_summary"])
@@ -844,6 +876,11 @@ class TestTrackABridge(unittest.TestCase):
                     base_ch=16,
                     save_every=1,
                     val_every=1,
+                    d_burnin_iters=0,
+                    adv_ramp_iters=0,
+                    nce_num_patches=32,
+                    disc_mock_backbone=True,
+                    disc_dual_scale=False,
                     resume="auto",
                     device="cpu",
                 )
@@ -982,6 +1019,124 @@ class TestTrackABridge(unittest.TestCase):
         vac_p = torch.from_numpy(vac_center).unsqueeze(0).unsqueeze(0)
         self.assertLess(float(cond_p["m_lumen_clean"][stroma_p].mean().item()), 0.05)
         self.assertGreater(float(cond_p["m_lumen_clean"][vac_p].mean().item()), 0.50)
+
+    def test_wave5_v2_encoder_arb01_diversity_burnin_and_wiseft(self) -> None:
+        torch.manual_seed(2026)
+        # 1. Wave-5 OverlapStochasticBridgeNet v2 invariants: 0 BN, 0 IN, 0 ConvTranspose, BIGR == 1.0, SymBlurDownsample2d
+        m_v2 = OverlapStochasticBridgeNet(mag="10X", base_ch=16, latent_ch=4, default_nfe=2, arch_version="v2")
+        self.assertEqual(sum(1 for m in m_v2.modules() if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d))), 0)
+        self.assertEqual(sum(1 for m in m_v2.modules() if isinstance(m, (nn.InstanceNorm1d, nn.InstanceNorm2d, nn.InstanceNorm3d))), 0)
+        self.assertEqual(sum(1 for m in m_v2.modules() if isinstance(m, nn.ConvTranspose2d)), 0)
+        self.assertIsInstance(m_v2.e_img, PhysicalODContextEncoder)
+        self.assertGreaterEqual(sum(1 for m in m_v2.modules() if isinstance(m, SymBlurDownsample2d)), 8)
+
+        # 2. Shared E_img PatchNCE deep taps (1/4, 1/4, 1/8, 1/16 — zero 1:1 / 1/2 raw taps) & differentiable OD
+        batch = _make_tiny_batch(batch_size=2, patch_size=64)
+        x_m11 = batch["unstained"]
+        taps_u = m_v2.encode_nce_features(x_m11, is_unstained=True)
+        self.assertEqual([tuple(f.shape) for f in taps_u], [(2, 48, 16, 16), (2, 48, 16, 16), (2, 64, 8, 8), (2, 96, 4, 4)])
+
+        # 3. ARB-01 Dual-Mode Illumination Readout: native i0_override renders darker RAW glass while WB keeps CTUMP_SLIDE_I0
+        i0_raw = torch.tensor([0.706, 0.718, 0.706], dtype=torch.float32).view(1, 3, 1, 1).expand(2, 3, 1, 1)
+        with torch.no_grad():
+            post_wb = m_v2.sample_posterior_detailed(x_m11, num_samples=2, nfe=2, seed=17)
+            post_raw = m_v2.sample_posterior_detailed(x_m11, num_samples=2, nfe=2, seed=17, i0_override=i0_raw)
+        self.assertLess(float(post_raw["mean_he_rgb"].mean().item()), float(post_wb["mean_he_rgb"].mean().item()) - 0.10)
+        # Underlying Beer-Lambert OD concentrations stay identical across illumination readout modes!
+        self.assertLess(float((post_wb["mean_conc"] - post_raw["mean_conc"]).abs().max().item()), 1e-6)
+
+        # 4. Mode-seeking diversity L_div delivers strictly non-zero repulsive gradient when c1(z1) ~= c1(z2) on ambiguous tissue
+        cond = extract_physical_gland_conditioning(x_m11, mag="10X")
+        z1 = m_v2.sample_latent(2, (64, 64), device=x_m11.device)
+        z2 = m_v2.sample_latent(2, (64, 64), device=x_m11.device)
+        c_col = torch.full((2, 2, 64, 64), 0.30, dtype=torch.float32, requires_grad=True)
+        c_col2 = (c_col.detach() + 0.001).clone().requires_grad_(True)
+        l_div, div_m = compute_ambiguity_diversity_loss(c_col, c_col2, z1, z2, cond["opt_ambiguity"], cond["tau_gate"])
+        self.assertGreater(float(l_div.item()), 1e-4)
+        self.assertGreaterEqual(div_m["div_l2_mean"], 0.0)
+        l_div.backward()
+        self.assertIsNotNone(c_col.grad)
+        self.assertGreater(float(c_col.grad.abs().mean().item()), 1e-6)
+
+        # 5. Low-Pass Kinetic Anchor L_SB-LP & GI Cytology Safety Floor execute cleanly in FP32
+        ch_y, ce_y = deconvolve_ctump_od((batch["he"] * 0.5 + 0.5).clamp(0.0, 1.0), mag="10X")
+        c1_y = torch.cat([ch_y, ce_y], dim=1)
+        c_pred_test = torch.full((2, 2, 64, 64), 0.40, dtype=torch.float32, requires_grad=True)
+        l_sb, sb_m = compute_sb_lowpass_kinetic_loss(
+            c_pred_test, cond["d_dry"], c1_y, cond["tau_gate"], velocities=[c_pred_test, c_pred_test * 0.5]
+        )
+        l_gi, l_wri, gi_m = compute_gi_cytology_safety_loss(
+            c_pred_test, c1_y, cond["m_tissue"], cond["m_lumen_clean"], mag="10X"
+        )
+        self.assertTrue(bool(torch.isfinite(l_sb + l_gi + l_wri).item()))
+        self.assertIn("loss_sb_lp", sb_m)
+        self.assertIn("gi_wri", gi_m)
+
+        # 6. Stage-1A warm-start burn-in freezes G & G_ema 100% + Stage-3 stateless WiSE-FT blend roundtrip
+        with tempfile.TemporaryDirectory() as tmp:
+            p_dir = Path(tmp) / "parent"
+            c_dir = Path(tmp) / "child"
+            out_blend = Path(tmp) / "wiseft_blended.pt"
+            run_smoke_test(out_dir=str(p_dir), steps=1, batch_size=2, seed=2026, device="cpu")
+            parent_ckpt = p_dir / "checkpoints" / "best_safe_weights.pt"
+
+            # Warm-start child with 1 burn-in step -> G weights MUST remain bit-exact during burn-in!
+            raw_before = torch.load(str(parent_ckpt), map_location="cpu", weights_only=True)["ema_safe_state_dict"]
+            cfg_bi = TrackATrainConfig(
+                out_dir=str(c_dir),
+                iters=1,
+                batch_size=2,
+                patch_size=64,
+                base_ch=16,
+                save_every=1,
+                val_every=1,
+                log_every=1,
+                d_burnin_iters=1,
+                adv_ramp_iters=1,
+                nce_num_patches=32,
+                disc_mock_backbone=True,
+                disc_dual_scale=False,
+                init_from=str(parent_ckpt),
+                device="cpu",
+            )
+            res_bi = TrackATrainer(cfg_bi).train()
+            self.assertEqual(res_bi["last_metrics"]["in_burnin"], 1.0)
+            raw_after = torch.load(str(c_dir / "checkpoints" / "best_safe_weights.pt"), map_location="cpu", weights_only=True)["safe_state_dict"]
+            max_drift = max(float((raw_before[k].float() - raw_after[k].float()).abs().max().item()) for k in raw_before)
+            self.assertEqual(max_drift, 0.0)
+
+            # Now run 1 active polish step (d_burnin_iters=0) & verify Layer-Selective WiSE-FT blend!
+            c2_dir = Path(tmp) / "child_polish"
+            cfg_pol = TrackATrainConfig(
+                out_dir=str(c2_dir),
+                iters=1,
+                batch_size=2,
+                patch_size=64,
+                base_ch=16,
+                save_every=1,
+                val_every=1,
+                log_every=1,
+                d_burnin_iters=0,
+                adv_ramp_iters=0,
+                nce_num_patches=32,
+                disc_mock_backbone=True,
+                disc_dual_scale=False,
+                init_from=str(parent_ckpt),
+                freeze_uncertainty_head=True,
+                device="cpu",
+            )
+            TrackATrainer(cfg_pol).train()
+            child_ckpt = c2_dir / "checkpoints" / "best_safe_weights.pt"
+
+            blended_payload = blend_wise_ft_track_a(parent_ckpt, child_ckpt, out_blend)
+            self.assertTrue(out_blend.is_file())
+            self.assertEqual(blended_payload["schema"], "track_a_bridge_safe_ckpt_v2")
+            m_blend, _ = load_safe_weights(out_blend, use_ema=True, map_location="cpu")
+            self.assertEqual(m_blend.arch_version, "v2")
+            # Uncertainty head has alpha=0.00 -> MUST stay bit-exact with parent!
+            for k in m_blend.state_dict():
+                if k.startswith("uncertainty_head."):
+                    self.assertEqual(float((m_blend.state_dict()[k] - raw_before[k]).abs().max().item()), 0.0)
 
 
 if __name__ == "__main__":

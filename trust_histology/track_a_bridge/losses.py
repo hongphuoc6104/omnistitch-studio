@@ -48,6 +48,9 @@ __all__ = [
     "MultiScaleConvolutionalSWDLoss",
     "compute_anti_worm_morphology_loss",
     "compute_heme_exclusion_loss",
+    "compute_ambiguity_diversity_loss",
+    "compute_sb_lowpass_kinetic_loss",
+    "compute_gi_cytology_safety_loss",
     "compute_shortcut_self_consistency_loss",
     "compute_multiview_overlap_loss",
     "compute_glass_and_stray_light_loss",
@@ -798,6 +801,202 @@ def compute_heme_exclusion_loss(
         ce_min = (2.0 * dh).clamp(0.30, 0.85)
         per_px = w_rbc * (ch.abs() + 0.5 * F.relu(ce_min - ce))
         return per_px.sum() / (w_rbc.sum() + 1.0)
+
+
+def compute_ambiguity_diversity_loss(
+    c1_z1: torch.Tensor,
+    c1_z2: torch.Tensor,
+    z1: torch.Tensor,
+    z2: torch.Tensor,
+    opt_ambiguity: torch.Tensor,
+    tau_gate: torch.Tensor,
+    target_slope: float = 0.14,
+) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """Ambiguity-Modulated Mode-Seeking Diversity Hinge (`L_div`, Mao et al. CVPR 2019).
+
+    Prevents strong Foundation-Projected `R3GAN` + `PatchNCE` from collapsing conditional
+    stochastic spread `mc_var -> 0` on ambiguous tissue regions (folds, low MTF focus, dense
+    parenchyma) while leaving unambiguous crypt walls free to stay crisp.
+    """
+    with _fp32_autocast_off(c1_z1, c1_z2, z1, z2, opt_ambiguity, tau_gate):
+        c1 = c1_z1.float()
+        c2 = c1_z2.float()
+        tau = tau_gate.detach().float().clamp(0.0, 1.0)
+        amb = opt_ambiguity.detach().float().clamp(0.0, 1.0)
+        if tau.ndim == 3:
+            tau = tau.unsqueeze(1)
+        if amb.ndim == 3:
+            amb = amb.unsqueeze(1)
+
+        w_tis = (tau > 0.35).float()
+        bsz, _, h, w = c1.shape
+        # Spatial L2 concentration difference (B, 1, H, W)
+        dc_map = torch.sqrt((c1 - c2).pow(2).sum(dim=1, keepdim=True) + 1e-6)
+        # Upsample normalized latent distance ||z1 - z2||_2 / sqrt(C_z)
+        zf1, zf2 = z1.detach().float(), z2.detach().float()
+        c_z = float(max(1, zf1.shape[1]))
+        dz_low = torch.sqrt((zf1 - zf2).pow(2).sum(dim=1, keepdim=True) / c_z + 1e-6)
+        dz_map = F.interpolate(dz_low, size=(h, w), mode="bilinear", align_corners=False).clamp(min=0.25)
+
+        ratio = dc_map / dz_map
+        margin = float(target_slope) * amb
+        hinge = F.relu(margin - ratio).pow(2) * w_tis
+        denom = w_tis.sum().clamp(min=1.0)
+        loss = hinge.sum() / denom
+        mean_div = float(((dc_map * w_tis).sum() / denom).detach().item())
+        return loss, {
+            "loss_div": round(float(loss.detach().item()), 5),
+            "div_l2_mean": round(mean_div, 5),
+        }
+
+
+def compute_sb_lowpass_kinetic_loss(
+    c1_hat: torch.Tensor,
+    d_dry: torch.Tensor,
+    c1_real_ref: torch.Tensor,
+    tau_gate: torch.Tensor,
+    velocities: Optional[Sequence[torch.Tensor]] = None,
+) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """Wave-5 Low-Pass Kinetic & `16x16` Dry-Mass Transport Anchor (`L_SB-LP`, zero heuristic bias).
+
+    1. Straightens `2-NFE` bridge path via velocity consistency `0.20 * ||v_0 - v_1||_tau^2`.
+    2. Anchors strictly coarse `16x16`-pooled total optical density `(C_H + C_E)` to the
+       monotone quantile-mapped coarse `16x16` dry optical mass `P_16(D_dry)` without imposing
+       any pixelwise `s_nuc` / `DoG` bias on `4-16 px` crypt walls or nuclei.
+    """
+    with _fp32_autocast_off(c1_hat, d_dry, c1_real_ref, tau_gate):
+        tau = tau_gate.detach().float().clamp(0.0, 1.0)
+        if tau.ndim == 3:
+            tau = tau.unsqueeze(1)
+
+        # 1. Velocity kinetic straightness across multi-step trajectory
+        if velocities is not None and len(velocities) >= 2:
+            v0 = velocities[0].float()
+            v1 = velocities[-1].float()
+            kin_denom = (tau.sum() * float(v0.shape[1])).clamp(min=1.0)
+            l_kin = ((v0 - v1).pow(2) * tau).sum() / kin_denom
+        else:
+            l_kin = c1_hat.float().sum() * 0.0
+
+        # 2. Coarse 16x16 low-pass macro optical-mass conservation
+        bsz, _, h, w = c1_hat.shape
+        k_lp = min(16, h, w)
+        if k_lp >= 4:
+            pred_tot = (c1_hat[:, 0:1].float() + c1_hat[:, 1:2].float()) * tau
+            dry_f = d_dry.detach().float() * tau
+            real_tot = (c1_real_ref[:, 0:1].detach().float() + c1_real_ref[:, 1:2].detach().float())
+
+            p_lp = F.avg_pool2d(pred_tot, kernel_size=k_lp, stride=k_lp)
+            d_lp = F.avg_pool2d(dry_f, kernel_size=k_lp, stride=k_lp)
+            t_lp = F.avg_pool2d(tau, kernel_size=k_lp, stride=k_lp)
+            r_lp = F.avg_pool2d(real_tot, kernel_size=k_lp, stride=k_lp)
+
+            sel_x = t_lp > 0.35
+            sel_r = r_lp > 0.12
+            if int(sel_x.sum().item()) >= 8 and int(sel_r.sum().item()) >= 8:
+                # Affine robust matching of coarse dry mass to real coarse H&E total OD
+                dv = d_lp[sel_x]
+                rv = r_lp[sel_r]
+                d_mu, d_sd = dv.mean(), dv.std(unbiased=False).clamp(min=1e-3)
+                r_mu, r_sd = rv.mean(), rv.std(unbiased=False).clamp(min=1e-3)
+                d_tgt = ((d_lp - d_mu) * (r_sd / d_sd).clamp(0.25, 4.0) + r_mu).clamp(0.05, 2.20).detach()
+                w_lp = sel_x.float()
+                l_lp = ((p_lp - d_tgt).pow(2) * w_lp).sum() / w_lp.sum().clamp(min=1.0)
+            else:
+                l_lp = c1_hat.float().sum() * 0.0
+        else:
+            l_lp = c1_hat.float().sum() * 0.0
+
+        total = 0.20 * l_kin + 0.35 * l_lp
+        return total, {
+            "loss_sb_kin": round(float(l_kin.detach().item()), 5),
+            "loss_sb_lp": round(float(l_lp.detach().item()), 5),
+        }
+
+
+def compute_gi_cytology_safety_loss(
+    conc_pred: torch.Tensor,
+    conc_real_ref: torch.Tensor,
+    m_tissue: torch.Tensor,
+    m_lumen_clean: torch.Tensor,
+    mag: str = "10X",
+) -> Tuple[torch.Tensor, torch.Tensor, Dict[str, float]]:
+    """Lightweight Wave-5 GI Cytology & Anti-Worm Safety Floor (`w_gi`, `w_wri`) in FP32.
+
+    1. Soft upper-tail dark-fold OD cap (`Q96..Q99.5` anchored to real H&E, `OPUS-CRIT-03`).
+    2. Pure-Eosin upper-tail preservation (`Q92..Q99` of `relu(C_E - 1.5*C_H)`).
+    3. Goblet mucin vacuole clearing (`eps_E = 0.035`, `eps_H = 0.060`).
+    4. One-sided Frangi anti-worm safety hinge (`ReLU(WRI - 0.10)^2`, zero blur below `0.10`).
+    """
+    with _fp32_autocast_off(conc_pred, conc_real_ref, m_tissue, m_lumen_clean):
+        ch_p = conc_pred[:, 0:1].float()
+        ce_p = conc_pred[:, 1:2].float()
+        ch_r = conc_real_ref[:, 0:1].detach().float()
+        ce_r = conc_real_ref[:, 1:2].detach().float()
+        mt = (m_tissue.detach().float() > 0.5).float()
+        ml = m_lumen_clean.detach().float().clamp(0.0, 1.0)
+        if mt.ndim == 3:
+            mt = mt.unsqueeze(1)
+        if ml.ndim == 3:
+            ml = ml.unsqueeze(1)
+
+        # Eroded interior tissue mask (5x5) so open glass never leaks gradient
+        mt_in = (1.0 - F.max_pool2d(1.0 - mt, kernel_size=5, stride=1, padding=2)).clamp(0.0, 1.0)
+        sel_p = mt_in > 0.5
+        sel_r = (ch_r + ce_r) > 0.10
+
+        def _band_mean(vals: torch.Tensor, q0: float, q1: float) -> torch.Tensor:
+            if vals.numel() > 8192:
+                vals = vals[:: max(1, vals.numel() // 8192)]
+            sv = torch.sort(vals).values
+            n = int(sv.numel())
+            i0 = max(0, min(n - 1, int(math.floor(q0 * n))))
+            i1 = max(i0 + 1, min(n, int(math.ceil(q1 * n))))
+            return sv[i0:i1].mean()
+
+        if int(sel_p.sum().item()) >= 64 and int(sel_r.sum().item()) >= 64:
+            od_p = torch.sqrt(ch_p.pow(2) + ce_p.pow(2) + 1e-6)
+            od_r = torch.sqrt(ch_r.pow(2) + ce_r.pow(2) + 1e-6)
+            fold_cap = _band_mean(od_r[sel_r], 0.96, 0.995).clamp(min=1.05, max=2.10).detach() * 1.05
+            l_fold = (F.relu(od_p - fold_cap).pow(2) * mt_in).sum() / mt_in.sum().clamp(min=1.0)
+
+            eos_p = _band_mean(F.relu(ce_p - 1.5 * ch_p)[sel_p], 0.92, 0.99)
+            eos_r = _band_mean(F.relu(ce_r - 1.5 * ch_r)[sel_r], 0.92, 0.99).clamp(min=0.08).detach()
+            l_eos = F.relu((torch.log(eos_p + 1e-4) - torch.log(eos_r + 1e-4)).abs() - 0.10)
+        else:
+            l_fold = ch_p.sum() * 0.0
+            l_eos = ch_p.sum() * 0.0
+
+        # Goblet mucin vacuole clearing (zero Eosin bleed > 0.035)
+        l_gob = ((F.relu(ce_p - 0.035) + 0.5 * F.relu(ch_p - 0.060)) * ml).sum() / (ml.sum() + 32.0)
+
+        # One-sided Frangi anti-worm safety hinge (active only when WRI > 0.10)
+        sigmas = (1.5, 2.5, 3.5) if normalize_mag(mag) == "10X" else (2.0, 3.2, 4.5)
+        wri_max = torch.zeros_like(ch_p)
+        for sig in sigmas:
+            u_s = _gaussian_blur_2d(ch_p, sigma=sig)
+            lam1, lam2, _, _ = compute_2d_hessian_eigenvalues(u_s, sigma=sig)
+            neg_lam1 = F.relu(-lam1)
+            rb = lam2 / (neg_lam1 + 0.02)
+            aniso = torch.exp(-(rb * rb) / 0.50)
+            s_sq = lam1 * lam1 + lam2 * lam2
+            struct_strength = 1.0 - torch.exp(-s_sq / (2.0 * 0.12 * 0.12))
+            frangi_s = torch.sigmoid((-lam1 - 0.010) / 0.012) * aniso * struct_strength
+            wri_max = torch.maximum(wri_max, frangi_s)
+        tis_sum = mt_in.sum()
+        if float(tis_sum.item()) >= 32.0:
+            wri_mean = (wri_max * mt_in).sum() / tis_sum.clamp(min=1.0)
+            l_wri = F.relu(wri_mean - 0.10).pow(2)
+        else:
+            wri_mean = ch_p.sum() * 0.0
+            l_wri = ch_p.sum() * 0.0
+
+        total = 1.0 * l_fold + 0.6 * l_eos + 0.8 * l_gob
+        return total, l_wri, {
+            "loss_gi_safety": round(float(total.detach().item()), 5),
+            "loss_gi_wri_hinge": round(float(l_wri.detach().item()), 5),
+            "gi_wri": round(float(wri_mean.detach().item()), 5),
+        }
 
 
 class OptionalOpenPFMSWDLoss(nn.Module):

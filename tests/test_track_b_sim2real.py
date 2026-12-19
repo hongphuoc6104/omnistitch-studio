@@ -302,9 +302,16 @@ class TestTrackBSim2Real(unittest.TestCase):
                 degrad_hidden=16,
                 degrad_blocks=2,
                 stage1_iters=2,
-                stage2_iters=2,
-                save_every=2,
+                stage2_iters=3,
+                phase0_burnin_steps=1,
+                phase1_end_step=2,
+                log_every=1,
+                save_every=3,
                 use_amp=False,
+                use_foundation_r3gan=True,
+                mock_foundation_backbone=True,
+                dual_scale_disc=False,
+                nce_num_patches=32,
                 out_dir=tmp,
                 seed=2026,
             )
@@ -321,10 +328,16 @@ class TestTrackBSim2Real(unittest.TestCase):
             loaded = torch.load(ckpt_path, map_location="cpu", weights_only=True)
             self.assertIn("degrad_net", loaded)
             self.assertIn("panoptic_net", loaded)
+            self.assertIn("panoptic_ema", loaded)
             self.assertIn("he_teacher", loaded)
+            self.assertIn("patch_nce_mlp", loaded)
+            self.assertIn("r3gan_bundle", loaded)
+            # Zero new parameter keys inside panoptic_net / degrad_net (strict=True contract!)
+            self.assertEqual(len(loaded["panoptic_net"]), 182)
+            self.assertEqual(len(loaded["degrad_net"]), 23)
 
             metrics_lines = (Path(tmp) / "metrics.jsonl").read_text(encoding="utf-8").strip().splitlines()
-            self.assertGreaterEqual(len(metrics_lines), 4)
+            self.assertGreaterEqual(len(metrics_lines), 5)
             first_rec = json.loads(metrics_lines[0])
             self.assertEqual(first_rec["stage"], 1)
 
@@ -483,6 +496,7 @@ class TestTrackBSim2Real(unittest.TestCase):
                 stage1_iters=1,
                 stage2_iters=1,
                 use_amp=False,
+                use_foundation_r3gan=False,
                 public_gi_root=str(root),
                 real_gi_ratio=0.75,
                 out_dir=str(out_dir),
@@ -506,6 +520,7 @@ class TestTrackBSim2Real(unittest.TestCase):
                 degrad_hidden=16,
                 degrad_blocks=2,
                 use_amp=False,
+                use_foundation_r3gan=False,
                 public_gi_root=str(empty_dir),
                 out_dir=str(Path(tmp) / "run_empty"),
             )
@@ -527,6 +542,7 @@ class TestTrackBSim2Real(unittest.TestCase):
                 degrad_hidden=16,
                 degrad_blocks=2,
                 use_amp=False,
+                use_foundation_r3gan=False,
                 out_dir=tmp,
                 seed=2026,
             )
@@ -977,7 +993,11 @@ class TestTrackBSim2Real(unittest.TestCase):
         self.assertEqual(parsed_cfg.base_ch, 64)
         self.assertEqual(parsed_cfg.degrad_hidden, 64)
         self.assertEqual(parsed_cfg.stage1_iters, 2000)
-        self.assertEqual(parsed_cfg.stage2_iters, 10000)
+        self.assertEqual(parsed_cfg.stage2_iters, 5000)
+        self.assertAlmostEqual(parsed_cfg.target_mpp, 0.85, places=4)
+        self.assertEqual(parsed_cfg.phase0_burnin_steps, 250)
+        self.assertEqual(parsed_cfg.phase1_end_step, 2000)
+        self.assertEqual(parsed_cfg.proj_backbone, "kaiko_vitb8")
         self.assertAlmostEqual(parsed_cfg.real_gi_ratio, 0.75, places=4)
 
         # 2. Build two textured overlapping frames related by a known 3x3 projective homography.
@@ -1405,6 +1425,187 @@ class TestTrackBSim2Real(unittest.TestCase):
                 str(direct_p), str(train_root), [anon_a, anon_b], cache, magnification="10X", patch_size=64, seed=2026
             )
             self.assertEqual(len(s_dir.edges), 1)  # traversal edge rejected, valid train/... edge resolved!
+
+    def test_wave5_scale_alignment_05x_glas_crc_mosaic_and_hv_recomputation(self) -> None:
+        """Verify Wave-5 0.5x scale alignment: 20X watershed -> INTER_AREA/NEAREST -> 10X HV, 0 224->256 upscale."""
+        import cv2
+
+        # 1. DifferentialAiryOTF default target_mpp=0.85 yields physical sigma_px in [0.95, 1.08].
+        otf = DifferentialAiryOTF(source_na=0.75, target_na=0.25)
+        self.assertAlmostEqual(otf.target_mpp, 0.85, places=4)
+        self.assertGreater(otf.nominal_sigma_px, 0.95)
+        self.assertLess(otf.nominal_sigma_px, 1.08)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            glas_dir = root / "GlaS"
+            crc_dir = root / "CRC_VAL_HE_7K"
+            glas_dir.mkdir(parents=True)
+            (crc_dir / "TUM").mkdir(parents=True)
+
+            # Build a realistic 20X (522x522) GlaS H&E image containing known 20X nuclei (radius=8px -> ~200 px^2 at 20X,
+            # which MUST shrink to ~50 px^2 at 10X after 0.5x downsampling!).
+            i0_wb = torch.tensor(CTUMP_WHITE_BALANCED_I0, dtype=torch.float32).view(1, 3, 1, 1)
+            ch_20x = np.zeros((522, 522), dtype=np.float32)
+            ce_20x = np.full((522, 522), 0.45, dtype=np.float32)
+            anno_20x = np.zeros((522, 522), dtype=np.uint8)
+            cv2.circle(anno_20x, (261, 261), 160, 1, -1)
+            for gy in range(80, 460, 48):
+                for gx in range(80, 460, 48):
+                    cv2.circle(ch_20x, (gx, gy), 8, 1.05, -1)
+            he_20x_t, _ = beer_lambert_render_torch(
+                torch.from_numpy(ch_20x)[None, None], torch.from_numpy(ce_20x)[None, None], "10X", i0=i0_wb
+            )
+            he_20x_u8 = np.clip(he_20x_t[0].permute(1, 2, 0).numpy() * 255.0, 0, 255).astype(np.uint8)
+            cv2.imwrite(str(glas_dir / "g20x.bmp"), cv2.cvtColor(he_20x_u8, cv2.COLOR_RGB2BGR))
+            cv2.imwrite(str(glas_dir / "g20x_anno.bmp"), anno_20x)
+
+            # Build 20X (224x224) CRC TUM tiles with identical radius=8px 20X nuclei.
+            crc_tile_u8 = he_20x_u8[60:284, 60:284].copy()
+            for idx in range(4):
+                tifffile.imwrite(str(crc_dir / "TUM" / f"TUM_{idx:03d}.tif"), crc_tile_u8)
+
+            sampler = RealPublicGIPanopticSampler(str(root), magnification="10X", patch_size=256, seed=2026)
+
+            # (a) GlaS 0.5x downsampling -> 10X nuclear areas drop ~4x (from ~200 px^2 -> [25, 95] px^2!)
+            g_out = sampler._sample_glas(np.random.default_rng(17))
+            self.assertEqual(g_out["he_rgb_01"].shape, (3, 256, 256))
+            g_ids = np.unique(g_out["inst_map"])
+            g_ids = g_ids[g_ids > 0]
+            self.assertGreater(g_ids.size, 8)
+            g_areas = np.bincount(g_out["inst_map"].ravel())[g_ids]
+            self.assertGreaterEqual(float(np.median(g_areas)), 20.0)
+            self.assertLessEqual(float(np.median(g_areas)), 95.0)
+            self.assertLess(float(np.abs(g_out["hv_map"] - _compute_hv_maps(g_out["inst_map"])).max()), 1e-5)
+
+            # (b) CRC 224x224 -> seamless 3x3 mosaic -> 0.5x downsample (NO 224->256 upscale!) -> 10X nuclear area <= 95 px^2
+            c_out = sampler._sample_crc(np.random.default_rng(23))
+            self.assertEqual(c_out["he_rgb_01"].shape, (3, 256, 256))
+            c_ids = np.unique(c_out["inst_map"])
+            c_ids = c_ids[c_ids > 0]
+            self.assertGreater(c_ids.size, 8)
+            c_areas = np.bincount(c_out["inst_map"].ravel())[c_ids]
+            self.assertGreaterEqual(float(np.median(c_areas)), 20.0)
+            self.assertLessEqual(float(np.median(c_areas)), 95.0)
+            self.assertLess(float(np.abs(c_out["hv_map"] - _compute_hv_maps(c_out["inst_map"])).max()), 1e-5)
+
+            # (c) Verify 70% GlaS / 30% CRC cohort mix ratio
+            rng_mix = np.random.default_rng(2026)
+            glas_hits = 0
+            for _ in range(25):
+                item = sampler.sample_one(rng_mix)
+                if float(item["gland_mask"][0].mean()) > 0.10:
+                    glas_hits += 1
+            self.assertGreater(glas_hits, 11)
+
+    def test_wave5_foundation_r3gan_burnin_phase_freeze_wiseft_and_return_feats(self) -> None:
+        """Verify Wave-5 return_feats (0 new keys), Phase 0/1/2 freeze schedule, ARB-01 I0, soft chrom, & WiSE-FT."""
+        # 1. BioSim2RealPanopticNet return_feats=True exposes (f2, f4, f8) with ZERO new parameters!
+        net = BioSim2RealPanopticNet(base_ch=16, num_cell_classes=6, magnification="10X", dropout=0.0).eval()
+        self.assertEqual(len(net.state_dict()), 182)
+        x_in = torch.rand((2, 3, 64, 64))
+        with torch.no_grad():
+            o_base = net(x_in, return_feats=False)
+            o_feat = net(x_in, return_feats=True)
+        self.assertNotIn("enc_f2", o_base)
+        self.assertEqual(tuple(o_feat["enc_f2"].shape), (2, 32, 32, 32))
+        self.assertEqual(tuple(o_feat["enc_f4"].shape), (2, 64, 16, 16))
+        self.assertEqual(tuple(o_feat["enc_f8"].shape), (2, 96, 8, 8))
+        self.assertLess(float((o_base["virt_he_01"] - o_feat["virt_he_01"]).abs().max().item()), 1e-6)
+
+        # 2. SoftDeadzoneBeerLambertChromatinLoss has 0.0 glass gradient & penalizes purple flooding (h_dom > 0.34).
+        chrom_loss = _tb_losses.SoftDeadzoneBeerLambertChromatinLoss(magnification="10X", min_tissue_px=32)
+        samp = generate_procedural_gi_sample(patch_size=64, magnification="10X", rng=np.random.default_rng(7))
+        he_r = torch.from_numpy(samp["he_rgb_01"]).unsqueeze(0)
+        tis = torch.from_numpy(samp["tissue_mask"]).unsqueeze(0)
+        gl = (1.0 - tis).clamp(0.0, 1.0)
+        ch_p = torch.full((1, 1, 64, 64), 0.70, requires_grad=True)  # flooded H > E -> h_dom ~ 1.0!
+        ce_p = torch.full((1, 1, 64, 64), 0.10, requires_grad=True)
+        lc, cl_logs = chrom_loss(ch_p, ce_p, tis, he_r, tis, gl)
+        self.assertGreater(float(lc.item()), 0.5)
+        self.assertGreater(cl_logs["chrom_hdom"], 0.80)
+        lc.backward()
+        # Eroded interior tissue mask -> exact 0.000000 gradient on open glass pixels!
+        self.assertEqual(float(ch_p.grad[gl > 0.5].abs().max().item()), 0.0)
+        self.assertGreater(float(ch_p.grad[tis > 0.5].mean().item()), 0.0)  # pushes flooded C_H down
+
+        # 3. Phase 0 (burn-in freezes panoptic_net & EMA bit-for-bit) -> Phase 1 (unfrozen) -> Phase 2 (enc/panoptic frozen!)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = TrackBConfig(
+                magnification="10X",
+                patch_size=64,
+                batch_size=2,
+                base_ch=16,
+                degrad_hidden=16,
+                degrad_blocks=2,
+                stage1_iters=1,
+                stage2_iters=3,
+                phase0_burnin_steps=1,
+                phase1_end_step=2,
+                save_every=3,
+                use_amp=False,
+                use_foundation_r3gan=True,
+                mock_foundation_backbone=True,
+                dual_scale_disc=False,
+                nce_num_patches=32,
+                out_dir=tmp,
+                seed=2026,
+            )
+            tr = TrackBTrainer(cfg, device=torch.device("cpu"))
+            w_init = {k: v.detach().clone() for k, v in tr.panoptic_net.state_dict().items()}
+            ema_init = {k: v.detach().clone() for k, v in tr.panoptic_ema.state_dict().items()}
+
+            # Step 0 (Phase 0 burn-in): panoptic_net & panoptic_ema MUST NOT move!
+            m0 = tr.train_stage2_step(step=0, total_steps=3)
+            self.assertEqual(m0["s2_phase"], 0.0)
+            self.assertGreater(m0["s2_d_loss"], 0.0)
+            for k, v in tr.panoptic_net.state_dict().items():
+                self.assertEqual(float((v - w_init[k]).abs().max().item()), 0.0)
+            for k, v in tr.panoptic_ema.state_dict().items():
+                self.assertEqual(float((v - ema_init[k]).abs().max().item()), 0.0)
+
+            # Step 1 (Phase 1 structural): both enc/panoptic and stain weights update; EMA tracks gently!
+            m1 = tr.train_stage2_step(step=1, total_steps=3)
+            self.assertEqual(m1["s2_phase"], 1.0)
+            self.assertGreater(m1["s2_patch_nce"], 0.0)
+            p1_ckpt = tr.save_checkpoint("p1_struct", stage1_done=True, stage2_step=1)
+            enc_after_p1 = {
+                k: v.detach().clone()
+                for k, v in tr.panoptic_net.state_dict().items()
+                if not k.startswith(("stage8_conv.", "global_attn.", "stain_up4.", "stain_up2.", "stain_refine.", "stain_od_head."))
+            }
+            stain_after_p1 = tr.panoptic_net.state_dict()["stain_od_head.weight"].detach().clone()
+
+            # Step 2 (Phase 2 polish): enc + inst/ct/gland MUST stay frozen bit-for-bit while stain updates!
+            m2 = tr.train_stage2_step(step=2, total_steps=3)
+            self.assertEqual(m2["s2_phase"], 2.0)
+            for k, ref_v in enc_after_p1.items():
+                self.assertEqual(float((tr.panoptic_net.state_dict()[k] - ref_v).abs().max().item()), 0.0)
+            self.assertGreater(
+                float((tr.panoptic_net.state_dict()["stain_od_head.weight"] - stain_after_p1).abs().max().item()),
+                0.0,
+            )
+            p2_ckpt = tr.save_checkpoint("p2_adv", stage1_done=True, stage2_step=2)
+
+            # 4. Stage-selective BN-free WiSE-FT blend preserves enc/panoptic bit-for-bit & blends decoder_stain!
+            blend_p = Path(tmp) / "track_b_wiseft.pt"
+            _tb_trainer.apply_track_b_stage_selective_wiseft(
+                str(p1_ckpt), str(p2_ckpt), str(blend_p), ctx_alpha=0.15, stain_alpha=0.30
+            )
+            p1_sd = torch.load(p1_ckpt, map_location="cpu", weights_only=True)["panoptic_ema"]
+            p2_sd = torch.load(p2_ckpt, map_location="cpu", weights_only=True)["panoptic_ema"]
+            bl_sd = torch.load(blend_p, map_location="cpu", weights_only=True)["panoptic_net"]
+            self.assertEqual(len(bl_sd), 182)
+            # Enc/panoptic alpha == 0.0 -> bit-exact match with Phase-1 parent!
+            self.assertEqual(float((bl_sd["inst_head.weight"] - p1_sd["inst_head.weight"]).abs().max().item()), 0.0)
+            # decoder_stain alpha == 0.30 -> exact linear interpolation!
+            exp_stain = 0.70 * p1_sd["stain_od_head.weight"] + 0.30 * p2_sd["stain_od_head.weight"]
+            self.assertLess(float((bl_sd["stain_od_head.weight"] - exp_stain).abs().max().item()), 1e-6)
+            # strict=True load back into fresh BioSim2RealPanopticNet succeeds with 0 missing/unexpected keys!
+            fresh_check = BioSim2RealPanopticNet(base_ch=16, num_cell_classes=6, magnification="10X")
+            res_bl = fresh_check.load_state_dict(bl_sd, strict=True)
+            self.assertEqual(len(res_bl.missing_keys), 0)
+            self.assertEqual(len(res_bl.unexpected_keys), 0)
 
 
 if __name__ == "__main__":

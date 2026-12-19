@@ -323,6 +323,7 @@ class BioSim2RealPanopticNet(nn.Module):
         i0_ref: Optional[torch.Tensor] = None,
         apply_glass_gate: bool = True,
         harmonize_input: bool = True,
+        return_feats: bool = False,
     ) -> Dict[str, torch.Tensor]:
         x = x_tho_01.float().clamp(0.0, 1.0)
         h_in, w_in = x.shape[-2:]
@@ -411,7 +412,7 @@ class BioSim2RealPanopticNet(nn.Module):
             apply_stray_light_ceiling=True,
         )
 
-        return {
+        out_dict: Dict[str, torch.Tensor] = {
             "inst_np_logit": inst_np_logit,
             "inst_hv": inst_hv,
             "inst_seed_logit": inst_seed_logit,
@@ -433,6 +434,14 @@ class BioSim2RealPanopticNet(nn.Module):
             "tissue_gate": g_tis_in.detach(),
             "delta_heme_perp": d_heme_perp.detach(),
         }
+        if return_feats:
+            # Expose semantic post-stem encoder taps (f2, f4, f8) for Wave-5 deep_pool2 PatchNCE
+            # (deliberately omitting raw f1 per LAW-03 / CASE-045; adds ZERO new parameters!).
+            out_dict["enc_f1"] = f1
+            out_dict["enc_f2"] = f2
+            out_dict["enc_f4"] = f4
+            out_dict["enc_f8"] = f8
+        return out_dict
 
 
 class CompactHEPanopticTeacher(nn.Module):

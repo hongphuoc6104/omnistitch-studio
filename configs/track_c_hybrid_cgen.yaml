@@ -1,0 +1,104 @@
+# =============================================================================
+# Wave-5 Branch 3 (GPU Slot 3): Track C-Hybrid (`DryBridgeLPFTGenNet`)
+# LP-FT Generative Beer-Lambert Heteroscedastic Decoder on Frozen `step 12,000`
+# `DryBridge-MRL` + `REPA` + Frozen `Kaiko` Projected `R3GAN` + `HaarWaveletHF`
+# + BN-Free Layer-Selective `WiSE-FT` + `24`-Fold `LOPO-CRC`
+# =============================================================================
+track: c_hybrid
+name: track_c_hybrid_cgen_10x
+seed: 2026
+
+data:
+  cohort_split: "35/5/6"
+  magnification: "10X"
+  crop_size: 256
+  overlap_edges_train: 3376
+  overlap_edges_val: 428
+  overlap_edges_test: 636
+
+model:
+  architecture: DryBridgeLPFTGenNet
+  variant: base
+  parent_encoder_step: 12000
+  normalization: PixelLayerNorm2d  # Strictly 0 BatchNorm2d, 0 InstanceNorm2d (ARB-04)
+  upsampling: BilinearReflectConv3x3  # Strictly 0 ConvTranspose2d (ARB-02)
+  raw_skip_scales: []  # Strictly 0 1:1 and 0 1/2 skips (LAW-03 / CASE-045)
+  encoder_fusion_scales: [s32, s16, s8, s4]
+  stoch_dim: 32
+  cond_dim: 256
+  frozen_pfm_teachers: ["kaiko_vitb8", "ctranspath"]
+  discriminator_backbone: "kaiko_vitb8"  # Strictly open PFM; Phikon-v2 100% sealed (LAW-04)
+  held_out_external_judge: "phikon_v2"
+  beer_lambert_head:
+    precision: float32
+    i0_training_mode: raw_native  # ARB-01 native-I0 batch matching (eliminates glass shortcut)
+    i0_display_mode: clinical_wb  # Zero-cost clinical white-balanced readout
+    native_b0_10x: [0.706, 0.718, 0.706]
+    wb_i0_ctump: [0.968, 0.966, 0.972]
+    max_angle_tan: 0.10
+    eps_res: 0.15  # Strictly passive non-negative residual absorption
+    rbc_h_veto: 0.92  # Intrinsic Soret/Q-band R_heme erythrocyte zero-Hematoxylin lock
+    stray_light_od_ceiling: [1.860, 1.667, 1.860]
+
+loss:
+  lambda_adv: 1.0
+  lambda_swd: 2.5
+  lambda_xnce: 1.0
+  lambda_od_lsesim: 0.25
+  lambda_repa: 0.50
+  lambda_chrom: 0.40
+  lambda_fold: 0.30
+  lambda_mvo: 0.50
+  mvo_beta_nll: 0.50
+  r3gan_reg_every: 8
+  phase2_lambda_haar_hh: 0.25
+  phase2_haar_rho_max: 0.35
+  phase2_haar_gamma_ll: 0.60
+  phase2_lambda_l2sp: 0.001
+  phase2_lambda_mrl_anchor: 0.50
+  phase2_lambda_enc_equiv: 0.30
+
+training:
+  batch_size: 8
+  total_steps: 5000
+  burn_in_steps: 250      # Phase 0: E + D frozen, warm up D_proj/HaarD/PatchNCE MLPs
+  lp_end_steps: 2500      # Phase 1 (LP): E_phi 100% frozen, train D_psi
+  lr_g_lp: 0.00015
+  lr_g_ft: 0.00010        # Phase 2 (FT): stages.0..1 + mrl_heads frozen; stages.2..3 @ 0.1x LR
+  lr_freq_gate_ft: 0.00005
+  lr_enc_deep_ft: 0.00001
+  lr_d: 0.000075
+  weight_decay: 0.0001
+  ema_decay: 0.995        # Warm-start-safe fixed EMA (HIGH-04)
+  ema_start_step: 500
+  rae_sigma_start: 0.05
+  rae_sigma_end: 0.01
+  amp_dtype: bfloat16
+  log_every: 25
+  save_every: 500
+
+phase3_wiseft_and_conformal:
+  wiseft_alpha_encoder_grid: [0.00, 0.10, 0.20]
+  wiseft_alpha_decoder_grid: [0.00, 0.25, 0.50, 0.75, 1.00]
+  default_alpha_encoder: 0.10
+  default_alpha_decoder: 0.50
+  conformal_method: lopo_cross_conformal
+  eval_alphas: [0.05, 0.10]
+  hybrid_score_weights:
+    w_jsd: 0.00
+    w_orth: 0.45
+    w_disp: 0.20
+    w_od: 0.35
+  cividis_contour_rgb: [253, 234, 69]
+
+gates:
+  chot1_step: 600
+  chot1_max_wb_patch_swd: 0.11
+  chot1_max_wri: 0.060
+  chot1_min_eosin_stroma: 0.45
+  chot1_max_rbc_fp: 0.25
+  chot2_step: 2500
+  chot2_max_wb_patch_swd: 0.068
+  chot2_max_wri: 0.052
+  chot2_max_rbc_fp: 0.12
+  final_target_kid_phikonv2: 0.0075

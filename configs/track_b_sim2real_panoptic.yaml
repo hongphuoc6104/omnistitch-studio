@@ -1,5 +1,6 @@
 # =============================================================================
-# Track B (GPU Slot 2): Physics-Calibrated Anti-Stego Sim2Real + Panoptic Morphometry
+# Track B (GPU Slot 2): Wave-5 Scale-Matched (1.0 um/px) + Foundation-Projected
+#                       Anti-Stego Sim2Real & Panoptic Morphometry
 # =============================================================================
 track: b
 name: track_b_sim2real_panoptic
@@ -10,9 +11,10 @@ data:
   target_magnification: "10X"
   target_na: 0.25
   source_na: 0.75
-  target_mpp: 0.65
+  target_mpp: 0.85
   crop_size: 256
   public_cohorts: ["GlaS", "CRC-VAL-HE-7K"]
+  glas_mix_ratio: 0.70
   real_gi_ratio: 0.75
   negative_controls: ["ghost_crypt", "anucleate_rbc", "defocus_oob"]
   neg_control_prob: 0.15
@@ -36,6 +38,7 @@ model:
   beer_lambert_he_decoder: true
   harmonize_input: true
   white_balanced_i0: [0.969, 0.965, 0.973]
+  raw_native_i0: [0.706, 0.718, 0.706]
 
 loss:
   lambda_s1_gan: 0.25
@@ -49,32 +52,59 @@ loss:
   lambda_closed_loop_teacher: 0.40
   lambda_match_topo: 0.35
   lambda_overlap_mvo: 0.50
-  lambda_real_np_self: 0.45
-  real_np_temperature: 0.75
-  real_np_min_frac: 0.10
-  real_np_max_frac: 0.26
-  lambda_ms_2d_patch_swd: 1.00
-  lambda_two_tone_coupling: 0.85
-  lambda_sharp_od: 0.35
-  lambda_real_closed_loop: 0.15
+  lambda_adv_start: 0.35
+  lambda_adv_end: 0.85
+  lambda_adv_phase2: 1.00
+  lambda_patch_nce: 1.50
+  lambda_kaiko_swd: 1.00
+  lambda_soft_chromatin: 0.15
   lambda_real_glass_lock: 2.50
+  lambda_real_glass_np: 1.00
   lambda_real_glass_vacuity: 0.35
   lambda_ghost_crypt_penalty: 3.00
+
+foundation_r3gan:
+  enabled: true
+  backbone: kaiko_vitb8
+  include_haar_hf: true
+  include_patch_s1: true
+  dual_scale: true
+  shift_jitter: 7
+  proj_ch: 128
+  lr_d: 0.00005
+  lr_nce: 0.0001
+  reg_every: 8
+  r3_burn_in: 500
+  r3_ramp: 2500
+  gamma_pix_range: [0.25, 0.90]
+  gamma_feat_range: [0.15, 0.45]
+  nce_num_patches: 256
+  nce_tissue_frac: 0.85
+  nce_tau: 0.07
 
 training:
   epochs: 1
   stage1_iters: 2000
-  stage2_iters: 10000
-  max_steps: 10000
+  stage2_iters: 5000
+  max_steps: 5000
   stage1_batch_size: 64
   batch_size: 8
   lr_stage1: 0.0002
   lr_stage2: 0.0001
+  enc_panoptic_lr_mult: 0.50
+  phase0_burnin_steps: 250
+  phase1_end_step: 2000
+  phase2_lr_stain: 0.00005
+  phase2_ctx_lr_mult: 0.25
+  ema_decay: 0.995
+  ema_decay_phase2: 0.997
+  wiseft_ctx_alpha: 0.15
+  wiseft_stain_alpha: 0.30
   weight_decay: 0.0001
   amp_dtype: bfloat16
   log_every: 25
-  save_every: 500
-  val_every: 500
+  save_every: 400
+  val_every: 400
 
 evaluation:
   panoptic_iou_thresh: 0.50

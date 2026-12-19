@@ -459,7 +459,7 @@ class DifferentialAiryOTF(nn.Module):
         self,
         source_na: float = 0.75,
         target_na: float = 0.25,
-        target_mpp: float = 0.65,
+        target_mpp: float = 0.85,
         wavelength_um: float = 0.550,
     ) -> None:
         super().__init__()
@@ -522,7 +522,7 @@ class MKTV8ForwardPhysics(nn.Module):
         self,
         magnification: str = "10X",
         source_na: float = 0.75,
-        target_mpp: float = 0.65,
+        target_mpp: float = 0.85,
     ) -> None:
         super().__init__()
         self.magnification = magnification.upper().strip()
