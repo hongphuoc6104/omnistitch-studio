@@ -26,8 +26,8 @@ Thumbs.db
 *.log
 
 # Runtime outputs, training runs & raw image caches
-data/
-uploads/
+/data/
+/uploads/
 runs/
 checkpoints/
 runtime_outputs/
