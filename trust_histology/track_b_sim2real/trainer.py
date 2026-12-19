@@ -992,23 +992,59 @@ def _validate_homography_3x3_np(raw: object) -> Optional[np.ndarray]:
     return normed
 
 
-def _resolve_contained_image_path(root: Path, rel_or_abs: str) -> Optional[Path]:
+def _resolve_contained_image_path(
+    root: Path,
+    rel_or_abs: str,
+    allow_dataset_symlink: bool = False,
+) -> Optional[Path]:
     """Resolve an image path strictly within `root` (AGENTS.md §4 path containment)."""
-    if not rel_or_abs:
+    if not rel_or_abs or "\x00" in rel_or_abs:
         return None
-    cand = Path(rel_or_abs)
-    if not cand.is_absolute():
-        cand = root / cand
+    raw_p = Path(rel_or_abs)
+    if ".." in raw_p.parts:
+        return None
     try:
-        resolved = cand.resolve(strict=True)
         root_res = root.resolve(strict=True)
     except OSError:
         return None
-    if not resolved.is_relative_to(root_res):
+
+    cand = raw_p if raw_p.is_absolute() else (root / raw_p)
+    if not allow_dataset_symlink:
+        try:
+            resolved = cand.resolve(strict=True)
+        except OSError:
+            return None
+        if not resolved.is_relative_to(root_res):
+            return None
+        if not resolved.is_file() or resolved.suffix.lower() not in PUBLIC_GI_IMAGE_EXTS:
+            return None
+        return resolved
+
+    # Dataset-symlink-safe containment: reject `..` & require the link/file itself to reside
+    # strictly inside `root_res`, while permitting valid dataset symlinks to extracted image files.
+    try:
+        parent_res = cand.parent.resolve(strict=True)
+        if not parent_res.is_relative_to(root_res):
+            return None
+        target_res = cand.resolve(strict=True)
+    except OSError:
         return None
-    if not resolved.is_file() or resolved.suffix.lower() not in PUBLIC_GI_IMAGE_EXTS:
+    if not target_res.is_file():
         return None
-    return resolved
+    if cand.suffix.lower() not in PUBLIC_GI_IMAGE_EXTS or target_res.suffix.lower() not in PUBLIC_GI_IMAGE_EXTS:
+        return None
+    return cand
+
+
+def _md5_file(path: Path) -> Optional[str]:
+    try:
+        h = hashlib.md5()
+        with path.open("rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest().lower()
+    except OSError:
+        return None
 
 
 class RealOverlapPairSampler:
@@ -1018,7 +1054,9 @@ class RealOverlapPairSampler:
     - Direct `OverlapGraph` JSON manifests (`edges: [{src_frame_a, src_frame_b, H_b_to_a, ...}]`
       or `{view_a, view_b, H_a_to_b, ...}`), and
     - Grouped spanning-tree `ctup_overlap_manifest_v1.0` (`groups -> components -> frames + chain_edges`),
-      estimating strict 3x3 ORB+RANSAC homographies on demand and caching them in RAM.
+      resolving Colab anonymized hardlink/symlink trees via `.frame_lookup_index.json`, symlink target
+      basenames, direct filename match, or MD5 fallback, and estimating strict 3x3 ORB+RANSAC
+      homographies on demand (cached in RAM).
 
     Extracts native 1:1 uninterpolated `(crop_a, crop_b)` pairs with exact composed crop-to-crop
     3x3 projective homography `H_crop_a_to_b = T(-cx0_b, -cy0_b) @ H_full_a_to_b @ T(+cx0_a, +cy0_a)`.
@@ -1065,6 +1103,33 @@ class RealOverlapPairSampler:
         if self.manifest_edge_count == 0 and self.edges:
             self.manifest_edge_count = len(self.edges)
 
+    @staticmethod
+    def _load_frame_lookup_index(root_dir: Path) -> Tuple[Optional[Path], Dict[str, str]]:
+        """Load `.frame_lookup_index.json` from `root_dir` or `root_dir.parent` if present."""
+        cands = [root_dir / ".frame_lookup_index.json"]
+        if root_dir.parent != root_dir:
+            cands.append(root_dir.parent / ".frame_lookup_index.json")
+        for cand in cands:
+            if cand.is_file():
+                try:
+                    raw = json.loads(cand.read_text(encoding="utf-8"))
+                    if isinstance(raw, dict):
+                        return cand.parent, {str(k).lower(): str(v) for k, v in raw.items()}
+                except (OSError, ValueError):
+                    continue
+        return None, {}
+
+    def _resolve_direct_edge_path(self, root_dir: Path, raw_rel: str) -> Optional[Path]:
+        """Resolve a direct manifest frame path under `root_dir` (or `root_dir.parent` if prefixed with `root_dir.name/`)."""
+        pa = _resolve_contained_image_path(root_dir, raw_rel, allow_dataset_symlink=True)
+        if pa is not None:
+            return pa
+        norm_rel = str(raw_rel).replace("\\", "/").lstrip("./")
+        prefix = f"{root_dir.name}/"
+        if norm_rel.startswith(prefix) and root_dir.parent != root_dir and root_dir.parent.is_dir():
+            return _resolve_contained_image_path(root_dir.parent, norm_rel, allow_dataset_symlink=True)
+        return None
+
     def _index_manifest(self, odata: Dict[str, object], root_dir: Path, tho_paths: Sequence[Path]) -> None:
         # 1. Direct edge list format (`OverlapGraph` JSON or direct `view_a`/`view_b` list).
         raw_edges = odata.get("edges") if isinstance(odata, dict) else None
@@ -1083,8 +1148,8 @@ class RealOverlapPairSampler:
                     continue
                 raw_a = str(rec.get("src_frame_a") or rec.get("view_a") or "")
                 raw_b = str(rec.get("src_frame_b") or rec.get("view_b") or "")
-                pa = _resolve_contained_image_path(root_dir, raw_a)
-                pb = _resolve_contained_image_path(root_dir, raw_b)
+                pa = self._resolve_direct_edge_path(root_dir, raw_a)
+                pb = self._resolve_direct_edge_path(root_dir, raw_b)
                 if pa is None or pb is None:
                     continue
                 H_a2b: Optional[np.ndarray] = None
@@ -1102,76 +1167,132 @@ class RealOverlapPairSampler:
         if not isinstance(groups, list):
             return
 
+        idx_root, lookup_idx = self._load_frame_lookup_index(root_dir)
+
         by_hash_file: Dict[Tuple[str, str], Path] = {}
         by_file_only: Dict[str, Path] = {}
+        contained_tho: List[Path] = []
         root_res = root_dir.resolve()
         for p in tho_paths:
             try:
-                pr = p.resolve()
-                if not pr.is_relative_to(root_res):
+                if not p.parent.resolve(strict=True).is_relative_to(root_res):
+                    continue
+                target_res = p.resolve(strict=True)
+                if not target_res.is_file():
                     continue
             except OSError:
                 continue
-            fname = pr.name.lower()
-            by_file_only.setdefault(fname, pr)
-            for part in pr.parts:
-                tok = part.strip()
-                if not tok:
-                    continue
-                by_hash_file.setdefault((tok.lower(), fname), pr)
-                h12 = hashlib.sha256(tok.encode("utf-8")).hexdigest()[:12]
-                by_hash_file.setdefault((h12, fname), pr)
-                head = tok.split("_")[0].split(" ")[0].strip()
-                if head:
-                    h_head = hashlib.sha256(head.encode("utf-8")).hexdigest()[:12]
-                    by_hash_file.setdefault((h_head, fname), pr)
+            contained_tho.append(p)
+            cand_names = {p.name.lower(), target_res.name.lower()}
+            # Collect patient hash/folder tokens from both logical path (e.g. `.../10X/THO/{ph}/{PAT_XX}/...`)
+            # and resolved target path (e.g. symlink target inside raw extraction).
+            all_parts = list(p.parts) + list(target_res.parts)
+            for fname in cand_names:
+                by_file_only.setdefault(fname, p)
+                for part in all_parts:
+                    tok = part.strip()
+                    if not tok:
+                        continue
+                    by_hash_file.setdefault((tok.lower(), fname), p)
+                    h12 = hashlib.sha256(tok.encode("utf-8")).hexdigest()[:12]
+                    by_hash_file.setdefault((h12, fname), p)
+                    head = tok.split("_")[0].split(" ")[0].strip()
+                    if head:
+                        h_head = hashlib.sha256(head.encode("utf-8")).hexdigest()[:12]
+                        by_hash_file.setdefault((h_head, fname), p)
 
-        for grp in groups:
-            if not isinstance(grp, dict):
-                continue
-            sp = str(grp.get("split", "")).strip().lower()
-            if sp and sp != self.split:
-                continue
-            mag = str(grp.get("magnification", self.magnification)).upper().strip()
-            if mag != self.magnification:
-                continue
-            stain = str(grp.get("stain", "")).upper().strip()
-            if stain and stain not in ("THO", "UNSTAINED"):
-                continue
-            pat_h = str(grp.get("patient_hash") or "").strip().lower()
-            for comp in grp.get("components", []):
-                if not isinstance(comp, dict):
+        def _collect_group_edges(by_hash_md5: Dict[Tuple[str, str], Path], by_md5_only: Dict[str, Path]) -> List[Dict[str, object]]:
+            out_edges: List[Dict[str, object]] = []
+            for grp in groups:
+                if not isinstance(grp, dict):
                     continue
-                sid_map: Dict[str, Path] = {}
-                for fr in comp.get("frames", []):
-                    if not isinstance(fr, dict):
+                sp = str(grp.get("split", "")).strip().lower()
+                if sp and sp != self.split:
+                    continue
+                mag = str(grp.get("magnification", self.magnification)).upper().strip()
+                if mag != self.magnification:
+                    continue
+                stain = str(grp.get("stain", "")).upper().strip()
+                if stain and stain not in ("THO", "UNSTAINED"):
+                    continue
+                pat_h = str(grp.get("patient_hash") or "").strip().lower()
+                stain_key = "tho" if stain in ("", "THO", "UNSTAINED") else stain.lower()
+                for comp in grp.get("components", []):
+                    if not isinstance(comp, dict):
                         continue
-                    sid = str(fr.get("source_id", ""))
-                    fname = str(fr.get("file", "")).strip()
-                    if not sid or not fname:
+                    sid_map: Dict[str, Path] = {}
+                    for fr in comp.get("frames", []):
+                        if not isinstance(fr, dict):
+                            continue
+                        sid = str(fr.get("source_id", ""))
+                        fname = str(fr.get("file", "")).strip()
+                        f_md5 = str(fr.get("md5", "")).strip().lower()
+                        if not sid or (not fname and not f_md5):
+                            continue
+                        resolved: Optional[Path] = None
+                        # (a) Fast O(1) `.frame_lookup_index.json` lookup (matches Colab anonymized tree!)
+                        if idx_root is not None and lookup_idx and fname:
+                            lkey = f"{pat_h}|{mag.lower()}|{stain_key}|{fname.lower()}"
+                            rel_hit = lookup_idx.get(lkey)
+                            if rel_hit:
+                                resolved = _resolve_contained_image_path(
+                                    idx_root, rel_hit, allow_dataset_symlink=True
+                                )
+                        # (b) Indexed logical/symlink filename match
+                        if resolved is None and fname:
+                            resolved = (
+                                by_hash_file.get((pat_h, fname.lower()))
+                                or _resolve_contained_image_path(root_dir, fname, allow_dataset_symlink=True)
+                                or by_file_only.get(fname.lower())
+                            )
+                        # (c) Content MD5 fallback (resolves anonymized hardlinks even without lookup JSON)
+                        if resolved is None and f_md5:
+                            resolved = by_hash_md5.get((pat_h, f_md5)) or by_md5_only.get(f_md5)
+                        if resolved is not None and resolved.is_file():
+                            sid_map[sid] = resolved
+                    for pair in comp.get("chain_edges", []):
+                        H_a2b = None
+                        if isinstance(pair, dict):
+                            pa = sid_map.get(str(pair.get("src_a", "")))
+                            pb = sid_map.get(str(pair.get("src_b", "")))
+                            H_b2a = _validate_homography_3x3_np(pair.get("H_b_to_a"))
+                            if H_b2a is not None:
+                                H_a2b = _validate_homography_3x3_np(np.linalg.inv(H_b2a))
+                        elif isinstance(pair, (list, tuple)) and len(pair) == 2:
+                            pa = sid_map.get(str(pair[0]))
+                            pb = sid_map.get(str(pair[1]))
+                        else:
+                            continue
+                        if pa is not None and pb is not None and pa != pb:
+                            out_edges.append({"path_a": pa, "path_b": pb, "H_a_to_b": H_a2b})
+            return out_edges
+
+        self.edges = _collect_group_edges({}, {})
+        if not self.edges and contained_tho and len(contained_tho) <= 4500:
+            # Check if manifest provides MD5 hashes before spending I/O hashing local files.
+            has_md5 = any(
+                isinstance(fr, dict) and bool(fr.get("md5"))
+                for grp in groups
+                if isinstance(grp, dict)
+                for comp in grp.get("components", [])
+                if isinstance(comp, dict)
+                for fr in comp.get("frames", [])
+            )
+            if has_md5:
+                n_w = min(16, max(2, os.cpu_count() or 4))
+                with concurrent.futures.ThreadPoolExecutor(max_workers=n_w) as ex:
+                    digests = list(ex.map(_md5_file, contained_tho))
+                by_hash_md5: Dict[Tuple[str, str], Path] = {}
+                by_md5_only: Dict[str, Path] = {}
+                for p, dig in zip(contained_tho, digests):
+                    if not dig:
                         continue
-                    resolved = (
-                        by_hash_file.get((pat_h, fname.lower()))
-                        or _resolve_contained_image_path(root_dir, fname)
-                        or by_file_only.get(fname.lower())
-                    )
-                    if resolved is not None and resolved.is_file():
-                        sid_map[sid] = resolved
-                for pair in comp.get("chain_edges", []):
-                    H_a2b = None
-                    if isinstance(pair, dict):
-                        pa = sid_map.get(str(pair.get("src_a", "")))
-                        pb = sid_map.get(str(pair.get("src_b", "")))
-                        H_b2a = _validate_homography_3x3_np(pair.get("H_b_to_a"))
-                        if H_b2a is not None:
-                            H_a2b = _validate_homography_3x3_np(np.linalg.inv(H_b2a))
-                    elif isinstance(pair, (list, tuple)) and len(pair) == 2:
-                        pa = sid_map.get(str(pair[0]))
-                        pb = sid_map.get(str(pair[1]))
-                    else:
-                        continue
-                    if pa is not None and pb is not None:
-                        self.edges.append({"path_a": pa, "path_b": pb, "H_a_to_b": H_a2b})
+                    by_md5_only.setdefault(dig, p)
+                    for part in p.parts:
+                        tok = part.strip().lower()
+                        if tok:
+                            by_hash_md5.setdefault((tok, dig), p)
+                self.edges = _collect_group_edges(by_hash_md5, by_md5_only)
 
     @property
     def has_real_edges(self) -> bool:
@@ -1192,21 +1313,50 @@ class RealOverlapPairSampler:
                 return self._h_cache[key]
 
         # Estimate strict 3x3 H_a_to_b via ORB + RANSAC (never 2x3 affine!).
+        # Downscale 4K frames (max_dim > 1024) by 0.25x for fast feature detection, then lift
+        # strictly in homogeneous 3x3 coordinates `S_inv @ H_small @ S`.
         gray_a = cv2.cvtColor(img_a, cv2.COLOR_RGB2GRAY)
         gray_b = cv2.cvtColor(img_b, cv2.COLOR_RGB2GRAY)
+        ha, wa = gray_a.shape[:2]
+        hb, wb = gray_b.shape[:2]
+        scale = 0.25 if max(ha, wa, hb, wb) > 1024 else 1.0
+        if scale < 0.99:
+            ga_s = cv2.resize(gray_a, (max(64, int(round(wa * scale))), max(64, int(round(ha * scale)))), interpolation=cv2.INTER_AREA)
+            gb_s = cv2.resize(gray_b, (max(64, int(round(wb * scale))), max(64, int(round(hb * scale)))), interpolation=cv2.INTER_AREA)
+        else:
+            ga_s, gb_s = gray_a, gray_b
+
         orb = cv2.ORB_create(nfeatures=1000)
-        kp_a, des_a = orb.detectAndCompute(gray_a, None)
-        kp_b, des_b = orb.detectAndCompute(gray_b, None)
+        kp_a, des_a = orb.detectAndCompute(ga_s, None)
+        kp_b, des_b = orb.detectAndCompute(gb_s, None)
         H_valid: Optional[np.ndarray] = None
-        if des_a is not None and des_b is not None and len(kp_a) >= 8 and len(kp_b) >= 8:
+        min_inliers = 12 if scale < 0.99 else 8
+        if des_a is not None and des_b is not None and len(kp_a) >= min_inliers and len(kp_b) >= min_inliers:
             matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
             matches = sorted(matcher.match(des_a, des_b), key=lambda m: m.distance)[:250]
-            if len(matches) >= 8:
+            if len(matches) >= min_inliers:
                 pts_a = np.float32([kp_a[m.queryIdx].pt for m in matches]).reshape(-1, 1, 2)
                 pts_b = np.float32([kp_b[m.trainIdx].pt for m in matches]).reshape(-1, 1, 2)
                 H_est, mask = cv2.findHomography(pts_a, pts_b, method=cv2.RANSAC, ransacReprojThreshold=3.0)
-                if H_est is not None and mask is not None and int(mask.sum()) >= 8:
-                    H_valid = _validate_homography_3x3_np(H_est)
+                if H_est is not None and mask is not None and int(mask.sum()) >= min_inliers:
+                    if scale < 0.99:
+                        S = np.diag([scale, scale, 1.0]).astype(np.float64)
+                        S_inv = np.diag([1.0 / scale, 1.0 / scale, 1.0]).astype(np.float64)
+                        H_cand = _validate_homography_3x3_np(S_inv @ H_est.astype(np.float64) @ S)
+                    else:
+                        H_cand = _validate_homography_3x3_np(H_est)
+                    if H_cand is not None:
+                        sv = np.linalg.svd(H_cand[:2, :2], compute_uv=False)
+                        if 0.75 <= float(sv[1]) and float(sv[0]) <= 1.25:
+                            inliers = mask.ravel().astype(bool)
+                            pa_in = pts_a.reshape(-1, 2)[inliers] / scale
+                            pb_in = pts_b.reshape(-1, 2)[inliers] / scale
+                            hom = np.concatenate([pa_in, np.ones((pa_in.shape[0], 1), dtype=np.float64)], axis=1)
+                            proj = (H_cand @ hom.T).T
+                            if bool(np.all(np.abs(proj[:, 2]) > 1e-6)):
+                                reproj = float(np.mean(np.linalg.norm(proj[:, :2] / proj[:, 2:3] - pb_in, axis=1)))
+                                if reproj <= 8.0:
+                                    H_valid = H_cand
         with self._h_lock:
             self._h_cache[key] = H_valid
         return H_valid
@@ -1424,7 +1574,9 @@ class TrackBTrainer:
             patch_sizes=(3, 7, 15), num_projections=48, num_samples=192, grad_weight=1.5, marginal_weight=0.5
         )
         self.two_tone_loss = PanopticTwoToneChromaticCouplingLoss()
-        self.real_np_self_loss = RealDomainNuclearSelfTrainingLoss(temperature=0.50, min_nuclear_frac=0.11)
+        self.real_np_self_loss = RealDomainNuclearSelfTrainingLoss(
+            temperature=0.75, min_nuclear_frac=0.10, max_nuclear_frac=0.26
+        )
         self.od_loss = HeteroscedasticBeerLambertODLoss(magnification=cfg.magnification)
         self.inst_loss = HoVerNeXtInstanceLoss(phantom_weight=3.0)
         self.edl_loss = EvidentialDirichletLoss(num_classes=6, kl_weight=0.15, uncertain_weight=1.5)
@@ -1481,6 +1633,7 @@ class TrackBTrainer:
             f"[TrackB] device={self.device} stage1_bs={self.effective_stage1_batch_size} "
             f"stage2_bs={self.cfg.batch_size} base_ch={self.cfg.base_ch} degrad_hidden={self.cfg.degrad_hidden} "
             f"ctump_tho={len(self.real_sampler.tho_paths)} ctump_he={len(self.real_sampler.he_paths)} "
+            f"overlap_resolved={self.overlap_resolved_count}/{self.overlap_edge_count} "
             f"public_gi_glas={pgi['glas_pairs']} public_gi_crc={pgi['crc_patches']} "
             f"real_gi_ratio={self.cfg.real_gi_ratio if self.public_gi_sampler.has_real_data else 0.0:.2f} "
             f"ram_cache_gib={self.real_sampler._cache.max_bytes / (1024 ** 3):.1f} "
@@ -1837,10 +1990,13 @@ class TrackBTrainer:
                 delta_heme_perp=d_heme_a,
             )
             # Frozen H&E teacher round-trip morphometric consistency on white-balanced real virt_he_01
+            # Gate `l_real_loop_np` strictly OFF whenever `p_tis_mean > 0.30` so teacher never amplifies purple clay!
             t_real_virt = self.he_teacher(out_real_a1["virt_he_01"])
             m_self_a = l_np_self["m_self"]
             y_tilde_a = l_np_self["y_tilde"]
-            l_real_loop_np = (
+            p_tis_mean_val = float(l_np_self["p_tis_mean"].item())
+            loop_np_gate = 1.0 if p_tis_mean_val <= 0.30 else 0.0
+            l_real_loop_np = loop_np_gate * (
                 F.binary_cross_entropy_with_logits(
                     t_real_virt["inst_np_logit"].float(), y_tilde_a, reduction="none"
                 )
@@ -1852,22 +2008,23 @@ class TrackBTrainer:
             )
             l_real_loop = l_real_loop_np + 0.5 * l_real_loop_gl
 
-            # Clean-glass zero-OD + high-vacuity lock on real CTUMP open glass
-            g_den = m_real_glass_a.sum().clamp(min=1.0)
+            # Clean-glass zero-OD (including glass-tissue rim via `m_glass^0.5`) + high-vacuity lock
+            m_glass_rim = m_real_glass_a.clamp(0.0, 1.0).pow(0.5)
+            g_den = m_glass_rim.sum().clamp(min=1.0)
             l_real_glass = (
                 (out_real_a1["stain_mu_ch"].float().pow(2) + out_real_a1["stain_mu_ce"].float().pow(2))
-                * m_real_glass_a
+                * m_glass_rim
             ).sum() / g_den
-            l_real_glass_vac = ((1.0 - out_real_a1["ct_vacuity"].float()).pow(2) * m_real_glass_a).sum() / g_den
+            l_real_glass_vac = ((1.0 - out_real_a1["ct_vacuity"].float()).pow(2) * m_real_glass_a).sum() / m_real_glass_a.sum().clamp(min=1.0)
 
             loss_real_tail = (
                 0.50 * l_mvo["mvo_total"]
                 + 0.45 * l_np_self["total"]
-                + 0.85 * l_ms_swd["swd_total"]
-                + 0.65 * l_2tone["two_tone_total"]
+                + 1.00 * l_ms_swd["swd_total"]
+                + 0.85 * l_2tone["two_tone_total"]
                 + 0.35 * l_2tone["sharp_od"]
-                + 0.25 * l_real_loop
-                + 2.0 * l_real_glass
+                + 0.15 * l_real_loop
+                + 2.50 * l_real_glass
                 + 0.35 * l_real_glass_vac
             )
         s2_mvo = float(l_mvo["mvo_total"].detach().item())
@@ -1876,6 +2033,9 @@ class TrackBTrainer:
         s2_two_tone = float(l_2tone["two_tone_total"].detach().item())
         s2_sharp_od = float(l_2tone["sharp_od"].detach().item())
         s2_np_self = float(l_np_self["total"].detach().item())
+        s2_np_tis_mean = float(l_np_self["p_tis_mean"].detach().item())
+        s2_np_ceil = float(l_np_self["upper_ceiling"].detach().item())
+        s2_glass_np = float(l_np_self["glass_np"].detach().item())
         s2_real_loop = float(l_real_loop.detach().item())
         loss_real_tail_val = float(loss_real_tail.detach().item())
         loss_real_tail.backward()
@@ -1889,6 +2049,7 @@ class TrackBTrainer:
             l_2tone,
             l_real_loop,
             m_real_glass_a,
+            m_glass_rim,
             m_real_tis_a,
             l_real_glass,
             l_real_glass_vac,
@@ -1916,6 +2077,9 @@ class TrackBTrainer:
             "s2_two_tone": s2_two_tone,
             "s2_sharp_od": s2_sharp_od,
             "s2_np_self": s2_np_self,
+            "s2_np_tis_mean": s2_np_tis_mean,
+            "s2_np_ceil": s2_np_ceil,
+            "s2_glass_np": s2_glass_np,
             "s2_real_loop": s2_real_loop,
             "s2_real_overlap_hits": float(n_real_ov),
             "s2_mean_vacuity": s2_mean_vacuity,
@@ -2056,7 +2220,9 @@ class TrackBTrainer:
                         f"[TrackB S2] step={step + 1}/{self.cfg.stage2_iters} bs={self.cfg.batch_size} "
                         f"tot={last_s2['s2_total']:.4f} od={last_s2['s2_od']:.3f} inst={last_s2['s2_inst']:.3f} "
                         f"edl={last_s2['s2_edl']:.3f} gl={last_s2['s2_gland']:.3f} "
-                        f"mvo={last_s2['s2_mvo']:.3f} real_gi={last_s2['s2_real_gi_frac']:.2f} t={rec['elapsed_sec']}s",
+                        f"mvo={last_s2['s2_mvo']:.3f} np_tis={last_s2['s2_np_tis_mean']:.3f} "
+                        f"ov={last_s2['s2_real_overlap_hits']:.0f} real_gi={last_s2['s2_real_gi_frac']:.2f} "
+                        f"t={rec['elapsed_sec']}s",
                         flush=True,
                     )
                 if (step + 1) % max(1, self.cfg.save_every) == 0:

@@ -141,10 +141,10 @@ class TrackATrainConfig:
     bridge_sigma: float = 0.06
     ot_eps: float = 0.04
     ot_tau: float = 0.30
-    w_vel: float = 0.85
+    w_vel: float = 1.10
     w_shortcut: float = 0.60
-    w_od_dist: float = 3.00
-    w_morph: float = 0.75
+    w_od_dist: float = 2.80
+    w_morph: float = 1.60
     w_heme: float = 1.50
     w_macro: float = 1.00
     w_glass_stray: float = 2.00

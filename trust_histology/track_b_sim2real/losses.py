@@ -326,16 +326,34 @@ class PanopticTwoToneChromaticCouplingLoss(nn.Module):
 
         with torch.no_grad():
             t_norm, d_l, s_nuc_opt = self._optical_chromatin_prior(x_tho_01)
+            dog_od = apply_gaussian_blur(d_l, 1.0) - apply_gaussian_blur(d_l, 4.0)
+            opt_peak = dog_od + 0.25 * d_l
             p_np = torch.sigmoid(inst_np_logit.float())
             p_gland_int = torch.sigmoid(gland_logits[:, 0:1].float())
             p_gland_lum = torch.sigmoid(gland_logits[:, 1:2].float())
             p_gland_wall = torch.sigmoid(gland_logits[:, 2:3].float())
 
-            # Margin-gate sigmoid probabilities (`<=0.15 -> 0.0`, `>=0.50 -> 1.0`) and use a strict
-            # zero-baseline transmittance ramp so low background sigmoid tails (~0.02-0.08 across 10x
-            # more stromal pixels) never leak nuclear `C_H` or lumen zero-OD penalties onto pink stroma!
-            p_np_gate = ((p_np - 0.15) / 0.35).clamp(0.0, 1.0)
-            p_lum_gate = ((p_gland_lum - 0.15) / 0.35).clamp(0.0, 1.0)
+            # Decouple `m_stroma` from `NP` saturation by intersecting `m_nuc` with local optical
+            # chromatin dark-peak quantiles (`top 28%` of `m_tis`) AND quantile-gating `p_np`:
+            # `m_nuc` is strictly bounded to `<= 28%` of tissue and `m_stroma` is guaranteed `>= 60%`
+            # even if `p_np` drifts toward 1.0!
+            sel_tis = m_tis > 0.35
+            if int(sel_tis.sum().item()) >= 32:
+                q72_opt = _safe_quantile_1d(opt_peak[sel_tis], torch.tensor(0.72, device=ch.device))
+                q92_opt = _safe_quantile_1d(opt_peak[sel_tis], torch.tensor(0.92, device=ch.device))
+                opt_span = q92_opt - q72_opt
+                if float(opt_span.item()) > 1e-4:
+                    m_opt_top28 = ((opt_peak - q72_opt) / (0.35 * opt_span).clamp(min=0.005)).clamp(0.0, 1.0)
+                else:
+                    m_opt_top28 = torch.ones_like(m_tis)
+                q72_np = _safe_quantile_1d(p_np[sel_tis], torch.tensor(0.72, device=ch.device))
+            else:
+                m_opt_top28 = torch.ones_like(m_tis)
+                q72_np = torch.tensor(0.25, device=ch.device, dtype=torch.float32)
+
+            thr_np_lo = torch.maximum(torch.tensor(0.25, device=ch.device), q72_np)
+            p_np_gate = ((p_np - thr_np_lo) / (1.0 - thr_np_lo).clamp(min=0.05)).clamp(0.0, 1.0)
+            p_lum_gate = ((p_gland_lum - 0.30) / 0.35).clamp(0.0, 1.0)
             p_int_gate = ((p_gland_int - 0.25) / 0.40).clamp(0.0, 1.0)
             bright_vac = torch.tanh(18.0 * F.relu(t_norm - 0.94))
             m_lum = (torch.maximum(p_lum_gate, bright_vac * p_int_gate) * m_tis).clamp(0.0, 1.0)
@@ -343,22 +361,27 @@ class PanopticTwoToneChromaticCouplingLoss(nn.Module):
                 m_heme = (delta_heme_perp.float() >= 0.05).float() * m_tis
             else:
                 m_heme = torch.zeros_like(m_tis)
-            # Adaptive collapse-gated optical prior: bootstrap nuclear coupling with `s_nuc_opt`
-            # ONLY when `p_np` is under-activated (<10% tissue coverage), and trust `HoVer-NeXt`
-            # `p_np_gate` directly once active so dark eosinophilic crypt walls are never stained purple.
+
+            # Use `HoVer-NeXt` `p_np_gate` in the healthy density regime; blend optical chromatin peaks
+            # if `p_np` collapses (<10%) OR saturates (>35%), ALWAYS intersected with `m_opt_top28`.
             p_np_tis_mean = (p_np * m_tis).sum() / m_tis.sum().clamp(min=1.0)
-            w_opt = ((0.10 - p_np_tis_mean) / 0.10).clamp(0.0, 1.0) * 0.65
+            w_opt_low = ((0.10 - p_np_tis_mean) / 0.10).clamp(0.0, 1.0) * 0.65
+            w_opt_sat = ((p_np_tis_mean - 0.35) / 0.25).clamp(0.0, 1.0) * 0.85
+            w_opt = torch.maximum(w_opt_low, w_opt_sat)
             m_nuc = (
-                torch.maximum(p_np_gate, w_opt * s_nuc_opt) * m_tis * (1.0 - m_lum) * (1.0 - m_heme)
+                torch.maximum(p_np_gate, w_opt * s_nuc_opt) * m_opt_top28 * m_tis * (1.0 - m_lum) * (1.0 - m_heme)
             ).clamp(0.0, 1.0)
             m_stroma = (m_tis * (1.0 - m_lum) * (1.0 - m_nuc)).clamp(0.0, 1.0)
+            tis_den = m_tis.sum().clamp(min=1.0)
+            m_stroma_frac = m_stroma.sum() / tis_den
+            m_nuc_frac = m_nuc.sum() / tis_den
 
             sel_t = m_tgt > 0.35
             tgt_ch_v = target_ch.float()[sel_t] if int(sel_t.sum().item()) >= 16 else target_ch.float().reshape(-1)
             tgt_ce_v = target_ce.float()[sel_t] if int(sel_t.sum().item()) >= 16 else target_ce.float().reshape(-1)
-            q_e_med = _safe_quantile_1d(tgt_ce_v, torch.tensor(0.50, device=ch.device))
+            q_e_60 = _safe_quantile_1d(tgt_ce_v, torch.tensor(0.60, device=ch.device))
             q_h_82 = _safe_quantile_1d(tgt_ch_v, torch.tensor(0.82, device=ch.device))
-            q_e_floor = (0.70 * q_e_med).clamp(0.26, 0.52)
+            q_e_floor = (0.95 * q_e_60).clamp(0.32, 0.60)
             q_h_nuc = q_h_82.clamp(0.48, 1.10)
 
             m_bnd = (
@@ -370,11 +393,15 @@ class PanopticTwoToneChromaticCouplingLoss(nn.Module):
             ).clamp(0.0, 1.0)
             grad_dl = _sobel_grad_mag_torch(d_l)
 
-        # (a) Strip muddy Hematoxylin haze from eosinophilic stroma/cytoplasm
-        l_stroma_h = (F.relu(ch - 0.10).pow(2) * m_stroma).sum() / (m_stroma.sum() + 1.0)
-        # (b) Restore translucent rose-pink Eosin on stroma/cytoplasm
-        l_stroma_e = (F.relu(q_e_floor - ce).pow(2) * m_stroma).sum() / (m_stroma.sum() + 1.0)
-        # (c) Crisp dark-plum Hematoxylin dominance on nuclei
+        # (a) Strip muddy Hematoxylin haze from eosinophilic stroma/cytoplasm + enforce rose-pink polarity (`C_E > 2*C_H`)
+        stroma_den = m_stroma.sum() + 1.0
+        l_stroma_h = (
+            1.5 * (F.relu(ch - 0.08).pow(2) * m_stroma).sum()
+            + 1.0 * (F.relu(ch - 0.50 * ce).pow(2) * m_stroma).sum()
+        ) / stroma_den
+        # (b) Restore translucent rose-pink Eosin on stroma/cytoplasm (matching real 10X H&E `C_E ~ 0.52-0.58`)
+        l_stroma_e = 1.8 * (F.relu(q_e_floor - ce).pow(2) * m_stroma).sum() / stroma_den
+        # (c) Crisp dark-plum Hematoxylin dominance on compact nuclei
         l_nuc = (
             (F.relu(q_h_nuc - ch).pow(2) + F.relu(ce - 0.95 * ch).pow(2)) * m_nuc
         ).sum() / (m_nuc.sum() + 1.0)
@@ -417,21 +444,35 @@ class PanopticTwoToneChromaticCouplingLoss(nn.Module):
             "l_lum": l_lum,
             "l_heme": l_heme,
             "l_lap": l_lap,
+            "m_stroma_frac": m_stroma_frac.detach(),
+            "m_nuc_frac": m_nuc_frac.detach(),
         }
 
 
 class RealDomainNuclearSelfTrainingLoss(nn.Module):
-    """Confidence-gated sharpened 3x3 multi-view `NP` self-training + MATCH anti-collapse anchor.
+    """Balanced, saturation-proof 3x3 multi-view `NP` self-training + dual-bounded area control.
 
-    Eliminates the trivial `NP(x_real) == 0` fixed point of unlabeled `MATCH` + `MVO` losses via
-    temperature-sharpened cross-view consensus (`HoVer-NeXt ST++` / `CAPL-Net`), conditional entropy
-    minimization, and an optical chromatin birth-persistence floor strictly gated off open glass & RBCs.
+    Prevents BOTH collapse (`NP -> 0`) and positive self-training runaway (`NP -> 1`):
+    1. Asymmetric-safe quantile gates: at most the top `<= 14%` (`p_bar >= max(q86, 0.48)`, NO `0.55`
+       upper cap, milder `temperature = 0.75`) receive positive targets (automatically suspended
+       whenever `p_tis_mean > max_nuclear_frac`), while at least the bottom `68%` (`p_bar <= q68`)
+       plus low local chromatin optical contrast stroma receive strict `0.0` negative supervision.
+    2. Dual physiological nuclear-area bounds `[min_nuclear_frac, max_nuclear_frac]` (`[0.10, 0.26]`):
+       rescues collapsed tissue (`< 0.10`) via collapse-gated optical birth-persistence AND strongly
+       pulls over-saturated predictions (`> 0.26`) back down via quadratic ceiling hinge.
+    3. Explicit zero-NP lock on open slide glass (`1 - m_tis`) and extravasated RBCs (`m_heme`).
     """
 
-    def __init__(self, temperature: float = 0.50, min_nuclear_frac: float = 0.11) -> None:
+    def __init__(
+        self,
+        temperature: float = 0.75,
+        min_nuclear_frac: float = 0.10,
+        max_nuclear_frac: float = 0.26,
+    ) -> None:
         super().__init__()
         self.temperature = float(temperature)
         self.min_nuclear_frac = float(min_nuclear_frac)
+        self.max_nuclear_frac = float(max_nuclear_frac)
 
     def forward(
         self,
@@ -448,52 +489,104 @@ class RealDomainNuclearSelfTrainingLoss(nn.Module):
         p_b_w, valid = warp_feature_homography_3x3(p_b, H_a_to_b)
 
         m_tis = tissue_mask_a.float().clamp(0.0, 1.0).detach()
+        m_glass = (1.0 - m_tis).clamp(0.0, 1.0)
         if delta_heme_perp_a is not None:
-            m_non_heme = (delta_heme_perp_a.float() < 0.05).float().detach()
+            m_heme = (delta_heme_perp_a.float() >= 0.05).float().detach()
+            m_non_heme = (1.0 - m_heme).clamp(0.0, 1.0)
         else:
+            m_heme = torch.zeros_like(m_tis)
             m_non_heme = torch.ones_like(m_tis)
         m_valid = (valid.detach() * m_tis * m_non_heme).clamp(0.0, 1.0)
+
+        p_tis_mean = (p_a * m_valid).sum() / (m_valid.sum() + 1.0)
+        p_tis_mean_det = float(p_tis_mean.detach().item())
 
         with torch.no_grad():
             p_bar = (0.5 * (p_a.detach() + p_b_w.detach())).clamp(1e-5, 1.0 - 1e-5)
             inv_t = 1.0 / max(self.temperature, 0.1)
             p_pow = p_bar.pow(inv_t)
-            y_tilde = p_pow / (p_pow + (1.0 - p_bar).pow(inv_t) + 1e-8)
-
-            sel = m_valid > 0.5
-            if int(sel.sum().item()) >= 32:
-                q86 = _safe_quantile_1d(p_bar[sel], torch.tensor(0.86, device=z_np_a.device))
-                tau_pos = q86.clamp(0.22, 0.55)
-            else:
-                tau_pos = torch.tensor(0.35, device=z_np_a.device, dtype=torch.float32)
-            tau_neg = 0.08
-            m_self = m_valid * ((p_bar >= tau_pos) | (p_bar <= tau_neg)).float()
+            y_sharp = p_pow / (p_pow + (1.0 - p_bar).pow(inv_t) + 1e-8)
 
             _, _, s_nuc_opt = PanopticTwoToneChromaticCouplingLoss._optical_chromatin_prior(x_tho_a_01)
             p_lum = torch.sigmoid(out_a["gland_logits"][:, 1:2].float().detach())
             s_nuc_opt = s_nuc_opt * m_valid * (1.0 - p_lum)
             birth_mask = (s_nuc_opt > 0.70).float() * m_valid
 
-        bce_map = F.binary_cross_entropy_with_logits(z_np_a, y_tilde, reduction="none")
-        l_self_bce = (bce_map * m_self).sum() / (m_self.sum() + 1.0)
+            sel = m_valid > 0.5
+            if int(sel.sum().item()) >= 32:
+                q86 = _safe_quantile_1d(p_bar[sel], torch.tensor(0.86, device=z_np_a.device))
+                q68 = _safe_quantile_1d(p_bar[sel], torch.tensor(0.68, device=z_np_a.device))
+                # Never cap tau_pos below q86 (eliminates positive-feedback avalanche!);
+                # bottom 68% (`p_bar <= q68`) always receives explicit negative stroma supervision.
+                tau_pos = torch.maximum(q86, torch.tensor(0.48, device=z_np_a.device))
+                tau_neg = q68
+            else:
+                tau_pos = torch.tensor(0.55, device=z_np_a.device, dtype=torch.float32)
+                tau_neg = torch.tensor(0.15, device=z_np_a.device, dtype=torch.float32)
 
-        # Conditional entropy minimization on confident nuclear/background pixels.
+            # Smoothly taper positive self-training to 0 above `max_nuclear_frac` (zero cliff overshoot!)
+            pos_gate = max(0.0, min(1.0, (self.max_nuclear_frac + 0.04 - p_tis_mean_det) / 0.06))
+            pos_bool = (p_bar >= tau_pos) & (pos_gate > 0.0)
+            low_chromatin_stroma = (s_nuc_opt < 0.05) & (p_bar < 0.35)
+            neg_bool = ((p_bar <= tau_neg) | low_chromatin_stroma) & (~pos_bool)
+            if p_tis_mean_det < self.min_nuclear_frac:
+                # Preserve optical chromatin birth candidates during collapse rescue.
+                neg_bool = neg_bool & (birth_mask < 0.5)
+
+            pos_mask = m_valid * pos_bool.float()
+            neg_mask = m_valid * neg_bool.float()
+            # Strict 0.0 negative target on stroma; mildly sharpened target on top <=14% nuclear peaks.
+            y_tilde = torch.where(pos_mask > 0.5, y_sharp, torch.zeros_like(y_sharp))
+            m_self = (pos_mask + neg_mask).clamp(0.0, 1.0)
+
+        # Class-balanced positive/negative BCE prevents 5:1 stroma area dominance from collapsing NP -> 0,
+        # while smoothly suspending `l_pos_bce` when `p_tis_mean > max_nuclear_frac` prevents runaway -> 1!
+        bce_map = F.binary_cross_entropy_with_logits(z_np_a, y_tilde, reduction="none")
+        pos_sum = pos_mask.sum()
+        neg_sum = neg_mask.sum()
+        l_pos_bce = (bce_map * pos_mask).sum() / (pos_sum + 1.0) if float(pos_sum.item()) > 0.5 else torch.tensor(0.0, device=z_np_a.device)
+        l_neg_bce = (bce_map * neg_mask).sum() / (neg_sum + 1.0) if float(neg_sum.item()) > 0.5 else torch.tensor(0.0, device=z_np_a.device)
+        if pos_gate > 0.0 and float(pos_sum.item()) > 0.5:
+            base_wp = 0.65 if p_tis_mean_det < 0.15 else 0.58
+            w_p = base_wp * pos_gate
+            l_self_bce = w_p * l_pos_bce + (1.0 - w_p) * l_neg_bce
+        else:
+            l_self_bce = l_neg_bce
+
+        # Mild entropy minimization strictly when nuclear area is inside the safe physiological band.
         p_c = p_a.clamp(1e-5, 1.0 - 1e-5)
         ent_map = -(p_c * torch.log(p_c) + (1.0 - p_c) * torch.log(1.0 - p_c))
-        l_ent = 0.15 * (ent_map * m_self).sum() / (m_self.sum() + 1.0)
+        ent_gate = 0.04 if self.min_nuclear_frac <= p_tis_mean_det <= self.max_nuclear_frac else 0.0
+        l_ent = ent_gate * (ent_map * m_self).sum() / (m_self.sum() + 1.0)
 
-        # MATCH optical chromatin birth-persistence anti-collapse anchor (inactive on pure glass/RBC tiles).
+        # Explicit zero-NP lock on real open slide glass & extravasated RBCs (prevents glass halo leakage!).
+        m_zero_np = ((m_glass > 0.5).float() + m_heme * m_tis).clamp(0.0, 1.0)
+        if float(m_zero_np.sum().item()) > 0.5:
+            bce_zero = F.binary_cross_entropy_with_logits(z_np_a, torch.zeros_like(z_np_a), reduction="none")
+            l_glass_np = (bce_zero * m_zero_np).sum() / (m_zero_np.sum() + 1.0)
+        else:
+            l_glass_np = torch.tensor(0.0, device=z_np_a.device, dtype=torch.float32)
+
+        # Symmetric dual-wall physiological area control `[min_nuclear_frac, max_nuclear_frac]`:
+        # - Lower floor + collapse-gated birth-persistence (holds equilibrium solidly above `0.10`)
+        # - Strong upper ceiling quadratic hinge (prevents positive self-training avalanche `> 0.26`!)
         has_tis = (m_valid.sum() >= 32.0).float()
-        p_tis_mean = (p_a * m_valid).sum() / (m_valid.sum() + 1.0)
-        l_floor = has_tis * F.relu(self.min_nuclear_frac - p_tis_mean).pow(2)
-        l_birth = 0.5 * (F.relu(0.55 - p_a).pow(2) * birth_mask).sum() / (birth_mask.sum() + 1.0)
+        floor_target = max(self.min_nuclear_frac, 0.14)
+        l_floor = has_tis * 20.0 * F.relu(floor_target - p_tis_mean).pow(2)
+        collapse_gate = max(0.0, min(1.0, (0.16 - p_tis_mean_det) / 0.06))
+        l_birth = 0.65 * collapse_gate * (F.relu(0.65 - p_a).pow(2) * birth_mask).sum() / (birth_mask.sum() + 1.0)
+        l_ceil = has_tis * 20.0 * F.relu(p_tis_mean - self.max_nuclear_frac).pow(2)
         l_anti = l_floor + l_birth
+        l_bounds = l_anti + l_ceil + 0.35 * l_glass_np
 
         return {
-            "total": l_self_bce + l_ent + l_anti,
+            "total": l_self_bce + l_ent + l_bounds,
             "self_bce": l_self_bce,
             "entropy": l_ent,
             "anti_collapse": l_anti,
+            "upper_ceiling": l_ceil,
+            "glass_np": l_glass_np,
+            "p_tis_mean": p_tis_mean.detach(),
             "m_self": m_self.detach(),
             "y_tilde": y_tilde.detach(),
         }

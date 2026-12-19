@@ -683,12 +683,14 @@ def compute_anti_worm_morphology_loss(
     s_nuc: Optional[torch.Tensor] = None,
     mag: str = "10X",
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
-    """Explicit 2D Hessian blob isotropy & stromal Eosin continuity loss (`L_morph`) in FP32.
+    """Smooth multiscale differentiable Frangi 1D-ridge & stromal Eosin continuity loss (`L_morph`).
 
-    1. Penalizes 1D Turing worm-ridges on top-30% Hematoxylin crests where concave Hessian
-       blobness `4 * relu(-lam1) * relu(-lam2) / (tr^2 + 1e-5)` falls below `0.28`.
-    2. Penalizes bleached white troughs inside continuous non-nuclear lamina propria stroma
-       (`tau_gate > 0.65` and bottom-50% `s_nuc`) whenever `C_E` drops below real H&E floor.
+    1. Replaces dead-ReLU `det_concave` (which had zero gradient on `lam1 < 0, lam2 >= 0` ridges)
+       with a smooth, strictly-nonzero-gradient multiscale Frangi vesselness / 1D-ridge anisotropy
+       penalty across `sigma in {1.5, 2.5, 3.5}` (`10X`) directly penalizing Turing worm-ridges
+       (`lam1 < 0, |lam2| << |lam1|`) while sparing compact circular/oval nuclei (`lam2 ~ lam1 < 0`).
+    2. Enforces continuous rose-pink eosinophilic lamina propria (`C_E` pixel floor + stromal
+       mean anchor) so non-nuclear tissue never bleaches into white voids.
     """
     with _fp32_autocast_off(conc_pred, conc_target, tau_gate, s_nuc):
         ch_p = conc_pred[:, 0:1].float()
@@ -699,37 +701,48 @@ def compute_anti_worm_morphology_loss(
         if tau.ndim == 3:
             tau = tau.unsqueeze(1)
 
-        sigma = 2.0 if normalize_mag(mag) == "10X" else 2.6
-        u_h = _gaussian_blur_2d(ch_p, sigma=sigma)
-        lam1, lam2, tr, _ = compute_2d_hessian_eigenvalues(u_h, sigma=sigma)
-        det_concave = F.relu(-lam1) * F.relu(-lam2)
-        iso_blob = (4.0 * det_concave / (tr.pow(2) + 1e-5)).clamp(0.0, 1.0)
+        sigmas = (1.5, 2.5, 3.5) if normalize_mag(mag) == "10X" else (2.0, 3.2, 4.5)
+        wri_max = torch.zeros_like(ch_p)
+        ridge_mag_acc = torch.zeros_like(ch_p)
+        for sig in sigmas:
+            u_s = _gaussian_blur_2d(ch_p, sigma=sig)
+            lam1, lam2, _, _ = compute_2d_hessian_eigenvalues(u_s, sigma=sig)
+            neg_lam1 = F.relu(-lam1)
+            # Smooth anisotropy ratio: ~1.0 on 1D ridges (lam2 ~= 0), ~0.13 on round nuclei (lam2 ~= lam1)
+            rb = lam2 / (neg_lam1 + 0.02)
+            aniso = torch.exp(-(rb * rb) / 0.50)
+            s_sq = lam1 * lam1 + lam2 * lam2
+            struct_strength = 1.0 - torch.exp(-s_sq / (2.0 * 0.12 * 0.12))
+            frangi_s = torch.sigmoid((-lam1 - 0.010) / 0.012) * aniso * struct_strength
+            wri_max = torch.maximum(wri_max, frangi_s)
+            ridge_mag_acc = ridge_mag_acc + neg_lam1 * aniso
+        ridge_mag = ridge_mag_acc / float(len(sigmas))
 
-        tis_mask = tau > 0.50
-        if int(tis_mask.sum().item()) >= 64:
-            ch_vals = ch_p.detach()[tis_mask]
-            if ch_vals.numel() > 8192:
-                ch_vals = ch_vals[:: max(1, ch_vals.numel() // 8192)]
-            q70_h = torch.quantile(ch_vals, 0.70)
-            top30_mask = tis_mask & (ch_p.detach() >= q70_h)
-            if int(top30_mask.sum().item()) >= 16:
-                l_ridge = F.relu(0.28 - iso_blob[top30_mask]).mean()
-            else:
-                l_ridge = ch_p.sum() * 0.0
+        tis_w = (tau > 0.25).float()
+        tis_sum = tis_w.sum()
+        if float(tis_sum.item()) >= 32.0:
+            wri_mean = (wri_max * tis_w).sum() / tis_sum.clamp(min=1.0)
+            rmag_mean = (ridge_mag * tis_w).sum() / tis_sum.clamp(min=1.0)
+            # Excess hinge above real 10X H&E baseline (WRI ~ 0.041-0.050): zero blur on round nuclei,
+            # strong strictly-nonzero gradient on every 1D worm ridge!
+            l_ridge = 2.50 * F.relu(wri_mean - 0.048) + 0.65 * F.relu(rmag_mean - 0.025)
         else:
+            wri_mean = ch_p.sum() * 0.0
             l_ridge = ch_p.sum() * 0.0
 
-        # Continuous stromal Eosin floor (prevents bleached white troughs inside lamina propria)
+        # Continuous rose-pink stromal Eosin floor + sheet mean anchor
         tis_y = (ch_t + ce_t) > 0.08
         if int(tis_y.sum().item()) >= 32:
             ce_y_vals = ce_t[tis_y]
             if ce_y_vals.numel() > 8192:
                 ce_y_vals = ce_y_vals[:: max(1, ce_y_vals.numel() // 8192)]
-            ce_floor = float(torch.quantile(ce_y_vals, 0.18).clamp(0.12, 0.24).item())
+            ce_floor = float(torch.quantile(ce_y_vals, 0.22).clamp(0.16, 0.28).item())
+            ce_ref_mean = float(ce_y_vals.mean().clamp(0.32, 0.72).item())
         else:
-            ce_floor = 0.16
+            ce_floor = 0.20
+            ce_ref_mean = 0.50
 
-        stroma_base = tau > 0.65
+        stroma_base = tau > 0.60
         if s_nuc is not None and int(stroma_base.sum().item()) >= 32:
             sn = s_nuc.detach().float()
             if sn.ndim == 3:
@@ -737,19 +750,24 @@ def compute_anti_worm_morphology_loss(
             sn_vals = sn[stroma_base]
             if sn_vals.numel() > 8192:
                 sn_vals = sn_vals[:: max(1, sn_vals.numel() // 8192)]
-            q50_sn = torch.quantile(sn_vals, 0.50)
-            stroma_mask = stroma_base & (sn <= q50_sn)
+            q55_sn = torch.quantile(sn_vals, 0.55)
+            stroma_mask = stroma_base & (sn <= q55_sn)
         else:
             stroma_mask = stroma_base
 
         if int(stroma_mask.sum().item()) >= 16:
-            l_stroma = F.relu(ce_floor - ce_p[stroma_mask]).pow(2).mean()
+            ce_stroma = ce_p[stroma_mask]
+            l_stroma = (
+                F.relu(ce_floor - ce_stroma).pow(2).mean()
+                + 0.75 * F.relu(0.75 * ce_ref_mean - ce_stroma.mean())
+            )
         else:
             l_stroma = ce_p.sum() * 0.0
 
-        total = l_ridge + 1.5 * l_stroma
+        total = l_ridge + 1.50 * l_stroma
         return total, {
             "loss_morph_ridge": round(float(l_ridge.detach().item()), 5),
+            "loss_morph_wri": round(float(wri_mean.detach().item()), 5),
             "loss_morph_stroma": round(float(l_stroma.detach().item()), 5),
         }
 
@@ -1084,11 +1102,11 @@ class TrackABridgeLossSuite(nn.Module):
         ot_tau: float = 0.30,
         ot_queue_size: int = 128,
         num_swd_projections: int = 32,
-        w_vel: float = 0.85,
+        w_vel: float = 1.10,
         w_shortcut: float = 0.60,
         w_mvo: float = 0.85,
-        w_od_dist: float = 3.00,
-        w_morph: float = 0.75,
+        w_od_dist: float = 2.80,
+        w_morph: float = 1.60,
         w_heme: float = 1.50,
         w_macro: float = 1.00,
         w_glass_stray: float = 2.00,
@@ -1183,7 +1201,15 @@ class TrackABridgeLossSuite(nn.Module):
             proj_p = pts_p @ theta  # (N_p, 16)
             proj_t = pts_t @ theta  # (N_t, 16)
             l_2d_swd = (_q32_cols(proj_p) - _q32_cols(proj_t)).abs().mean()
-            return l_h + 1.15 * l_e + 1.35 * l_2d_swd
+
+            # Whole-tissue rose-pink Eosin mean anchor (prevents white gaps from diluting C_E)
+            all_tis_p = m_tissue.detach().float() > 0.5
+            l_ce_sheet = (
+                (ce_p[all_tis_p].mean() - ce_t[sel_t].mean()).abs()
+                if int(all_tis_p.sum().item()) >= 32
+                else ch_p.sum() * 0.0
+            )
+            return l_h + 1.25 * l_e + 1.35 * l_2d_swd + 0.65 * l_ce_sheet
         return (ch_p.mean() - ch_t.mean()).abs() + (ce_p.mean() - ce_t.mean()).abs()
 
     @staticmethod
@@ -1231,19 +1257,28 @@ class TrackABridgeLossSuite(nn.Module):
         if int(mp_bin.sum().item()) < 64 or int(mt_bin.sum().item()) < 64:
             return ch_p.sum() * 0.0
 
-        # 3x3-eroded interior masks so tissue-to-glass step edges don't dominate Laplacian RMS
-        mp_in = (1.0 - F.max_pool2d(1.0 - mp_bin, 3, stride=1, padding=1)).clamp(0.0, 1.0)
+        # 3x3-eroded interior masks so tissue-to-glass step edges don't dominate Laplacian RMS,
+        # while measuring prediction over full interior tissue so vacuole-rim cliffs cannot bypass
+        # the upper LapVar ceiling (<= 1.35x real H&E LapVar -> <= 1.16x RMS).
+        mp_full = (m_tissue.detach().float() > 0.5).float()
+        mp_full_in = (1.0 - F.max_pool2d(1.0 - mp_full, 3, stride=1, padding=1)).clamp(0.0, 1.0)
         mt_in = (1.0 - F.max_pool2d(1.0 - mt_bin, 3, stride=1, padding=1)).clamp(0.0, 1.0)
-        if float(mp_in.sum().item()) < 32.0:
-            mp_in = mp_bin
+        if float(mp_full_in.sum().item()) < 32.0:
+            mp_full_in = mp_full
         if float(mt_in.sum().item()) < 32.0:
             mt_in = mt_bin
 
         lap_k = self._lap_k.to(device=ch_p.device, dtype=torch.float32)
+
         lap_p = F.conv2d(F.pad(ch_p, (1, 1, 1, 1), mode="reflect"), lap_k)
         lap_t = F.conv2d(F.pad(ch_t, (1, 1, 1, 1), mode="reflect"), lap_k)
-        lap_rms_p = torch.sqrt((lap_p.pow(2) * mp_in).sum() / mp_in.sum().clamp(min=1.0) + 1e-6)
+        lap_rms_p = torch.sqrt((lap_p.pow(2) * mp_full_in).sum() / mp_full_in.sum().clamp(min=1.0) + 1e-6)
         lap_rms_t = torch.sqrt((lap_t.pow(2) * mt_in).sum() / mt_in.sum().clamp(min=1.0) + 1e-6).detach()
+
+        lap_tot_p_m = F.conv2d(F.pad(ch_p + ce_p, (1, 1, 1, 1), mode="reflect"), lap_k)
+        lap_tot_t_m = F.conv2d(F.pad(ch_t + ce_t, (1, 1, 1, 1), mode="reflect"), lap_k)
+        lap_tot_rms_p = torch.sqrt((lap_tot_p_m.pow(2) * mp_full_in).sum() / mp_full_in.sum().clamp(min=1.0) + 1e-6)
+        lap_tot_rms_t = torch.sqrt((lap_tot_t_m.pow(2) * mt_in).sum() / mt_in.sum().clamp(min=1.0) + 1e-6).detach()
 
         def _gap_and_std(vals: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
             if vals.numel() > 8192:
@@ -1266,13 +1301,19 @@ class TrackABridgeLossSuite(nn.Module):
         hdom_p = torch.sigmoid((ch_p[sel_p] - ce_p[sel_p]) * 6.0).mean()
         hdom_t = torch.sigmoid((ch_t[sel_t] - ce_t[sel_t]) * 6.0).mean().detach()
 
-        dz = 0.08
-        l_lap = F.relu((torch.log(lap_rms_p + 1e-4) - torch.log(lap_rms_t + 1e-4)).abs() - dz)
-        l_gap = F.relu((torch.log(gap_hp + 1e-4) - torch.log(gap_ht.detach() + 1e-4)).abs() - 0.05)
-        l_std_h = F.relu((torch.log(std_hp + 1e-4) - torch.log(std_ht.detach() + 1e-4)).abs() - 0.05)
-        l_std_e = F.relu((torch.log(std_ep + 1e-4) - torch.log(std_et.detach() + 1e-4)).abs() - 0.05)
-        l_hdom = F.relu((hdom_p - hdom_t).abs() - 0.03)
-        return 0.45 * l_lap + 0.75 * l_gap + 0.50 * l_std_h + 0.45 * l_std_e + 1.30 * l_hdom
+        # Two-sided asymmetric LapVar ceiling: gently lifts blur below 0.85x RMS while strongly
+        # penalizing over-sharpened violet rims above 1.16x RMS (= 1.35x LapVar)!
+        log_r_h = torch.log(lap_rms_p + 1e-4) - torch.log(lap_rms_t + 1e-4)
+        log_r_tot = torch.log(lap_tot_rms_p + 1e-4) - torch.log(lap_tot_rms_t + 1e-4)
+        l_lap_lo = 0.45 * F.relu(-log_r_h - 0.15)
+        l_lap_hi = 2.20 * F.relu(log_r_h - 0.14) + 4.00 * F.relu(log_r_h - 0.22).pow(2)
+        l_lap_tot_hi = 1.80 * F.relu(log_r_tot - 0.15) + 3.00 * F.relu(log_r_tot - 0.24).pow(2)
+
+        l_gap = F.relu((torch.log(gap_hp + 1e-4) - torch.log(gap_ht.detach() + 1e-4)).abs() - 0.08)
+        l_std_h = F.relu((torch.log(std_hp + 1e-4) - torch.log(std_ht.detach() + 1e-4)).abs() - 0.08)
+        l_std_e = F.relu((torch.log(std_ep + 1e-4) - torch.log(std_et.detach() + 1e-4)).abs() - 0.08)
+        l_hdom = F.relu((hdom_p - hdom_t).abs() - 0.05)
+        return l_lap_lo + l_lap_hi + l_lap_tot_hi + 0.55 * l_gap + 0.40 * l_std_h + 0.45 * l_std_e + 0.65 * l_hdom
 
     def compute_bridge_step_loss(
         self,
@@ -1343,7 +1384,7 @@ class TrackABridgeLossSuite(nn.Module):
             l_mscsw = self.ms_csw(c_dist, c1_target, m_tissue_pred=mt_non_lumen)
             l_od_qm = self._tissue_od_quantile_loss(c_dist, c1_target, mt_dist, ml_dist)
             l_od_sharp = self._od_contrast_sharpness_loss(c_dist, c1_target, mt_dist, ml_dist)
-            l_od_dist = 0.85 * l_mscsw + 0.65 * l_od_qm + 0.35 * l_od_sharp
+            l_od_dist = 0.95 * l_mscsw + 0.70 * l_od_qm + 0.30 * l_od_sharp
 
             # Anti-worm 2D Hessian blob isotropy & continuous rose-pink stromal Eosin floor
             l_morph, morph_metrics = compute_anti_worm_morphology_loss(
@@ -1423,6 +1464,7 @@ class TrackABridgeLossSuite(nn.Module):
                 "loss_od_sharp": round(float(l_od_sharp.detach().item()), 5),
                 "loss_morph": round(float(l_morph.detach().item()), 5),
                 "loss_morph_ridge": morph_metrics["loss_morph_ridge"],
+                "loss_morph_wri": morph_metrics["loss_morph_wri"],
                 "loss_morph_stroma": morph_metrics["loss_morph_stroma"],
                 "loss_heme": round(float(l_heme.detach().item()), 5),
                 "loss_macro_env": round(float(l_macro.detach().item()), 5),

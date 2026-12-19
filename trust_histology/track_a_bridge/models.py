@@ -149,9 +149,9 @@ def compute_adaptive_tissue_glass_masks(
         lum_min3 = -F.max_pool2d(F.pad(-lum, (1, 1, 1, 1), mode="replicate"), kernel_size=3, stride=1)
         local_range3 = lum_max3 - lum_min3
 
-        lum_mean9 = _replicate_avg_pool2d(lum, kernel_size=9)
-        lum_sq9 = _replicate_avg_pool2d(lum * lum, kernel_size=9)
-        local_std9 = torch.sqrt((lum_sq9 - lum_mean9 * lum_mean9).clamp(min=0.0) + 1e-8)
+        lum_mean5 = _replicate_avg_pool2d(lum, kernel_size=5)
+        lum_sq5 = _replicate_avg_pool2d(lum * lum, kernel_size=5)
+        local_std5 = torch.sqrt((lum_sq5 - lum_mean5 * lum_mean5).clamp(min=0.0) + 1e-8)
 
         lum_mean31 = _replicate_avg_pool2d(lum, kernel_size=31)
         lum_sq31 = _replicate_avg_pool2d(lum * lum, kernel_size=31)
@@ -165,12 +165,12 @@ def compute_adaptive_tissue_glass_masks(
             & (local_std31 < 0.032)
             & (chroma < 0.075)
         )
-        # Edge-adjacent open slide glass (eliminates 15-px local_std31 skirt outside tissue borders)
+        # Edge-adjacent open slide glass via 5x5 local std (eliminates 15-px skirt outside tissue borders)
         near_edge_glass = (
-            (lum_3x3 > 0.58)
-            & (lum_mean9 > 0.56)
-            & (local_range3 < 0.050)
-            & (local_std9 < 0.022)
+            (lum_3x3 > 0.56)
+            & (lum_mean5 > 0.55)
+            & (local_range3 < 0.045)
+            & (local_std5 < 0.020)
             & (chroma < 0.065)
         )
         raw_glass = (bright_glass | flat_vignetted_glass | near_edge_glass).float()
@@ -545,52 +545,46 @@ def extract_physical_gland_conditioning(
         grad_1_8 = F.interpolate(grad_8, size=(h, w), mode="bilinear", align_corners=False)
         grad_1_8 = (grad_1_8 / grad_1_8.amax(dim=(2, 3), keepdim=True).clamp(min=0.10)).clamp(0.0, 1.0)
 
-        # 4. Open bright crypt lumen & intratissue goblet-vacuole zero-OD gate (zero exterior halo)
-        mt_bin = (mt > 0.45).float()
+        # 4. Strictly enclosed intratissue goblet-vacuole & open crypt lumen gate (~2-6% area, soft margins)
+        mt_bin = (mt > 0.50).float()
         mt_dil = F.max_pool2d(F.pad(mt_bin, (8, 8, 8, 8), mode="replicate"), kernel_size=17, stride=1)
         mt_closed = -F.max_pool2d(F.pad(-mt_dil, (8, 8, 8, 8), mode="replicate"), kernel_size=17, stride=1)
-        # Mild erosion keeps interior_env strictly inside tissue so outer tissue-glass border never halos
-        mt_eroded_env = -F.max_pool2d(F.pad(-mt_closed, (2, 2, 2, 2), mode="replicate"), kernel_size=5, stride=1)
-        interior_env = (mt_eroded_env * (1.0 - mg)).clamp(0.0, 1.0)
+        # Erode interior tissue & dilate EXTERIOR glass only (mt_closed < 0.5) by 6 px so open glass
+        # borders never trigger m_lumen_clean while enclosed interior goblet vacuoles stay preserved
+        mt_eroded_env = -F.max_pool2d(F.pad(-mt_closed, (3, 3, 3, 3), mode="replicate"), kernel_size=7, stride=1)
+        ext_glass = ((mg > 0.25) & (mt_closed < 0.50)).float()
+        mg_dil_excl = F.max_pool2d(F.pad(ext_glass, (6, 6, 6, 6), mode="replicate"), kernel_size=13, stride=1)
+        interior_env = (mt_eroded_env * (1.0 - mg_dil_excl)).clamp(0.0, 1.0)
 
         lum_orig = _luminance(x_01)
+        chroma_deg = x_01_degrit.max(dim=1, keepdim=True).values - x_01_degrit.min(dim=1, keepdim=True).values
         mu_5 = _replicate_avg_pool2d(lum_orig, kernel_size=5)
         var_5 = (_replicate_avg_pool2d(lum_orig * lum_orig, kernel_size=5) - mu_5 * mu_5).clamp(min=0.0)
-        mu_15 = _replicate_avg_pool2d(lum_ff, kernel_size=15)
-        mu_31 = _replicate_avg_pool2d(lum_ff, kernel_size=31)
+        mu_19 = _replicate_avg_pool2d(lum_ff, kernel_size=19)
         lum_orig_p = F.pad(lum_orig, (1, 1, 1, 1), mode="replicate")
         grad_3 = torch.sqrt(
             F.conv2d(lum_orig_p, sx * 0.125).pow(2) + F.conv2d(lum_orig_p, sy * 0.125).pow(2) + 1e-8
         )
 
-        # Macro open crypt lumens (smooth bright cavities)
-        p90_slide = torch.quantile(lum_ff.flatten(1), 0.90, dim=1).view(bsz, 1, 1, 1).clamp(0.86, 0.98)
-        bright_global = torch.sigmoid((lum_ff - (p90_slide - 0.065)) / 0.018)
-        bright_crypt_hole = (
-            torch.sigmoid((lum_ff - mu_31 - 0.105) / 0.022)
-            * torch.sigmoid((lum_orig - (0.50 if mag_key == "4X" else 0.56)) / 0.025)
+        # Require genuine bright clear cavity transmittance (L_ff > 0.88, D_dry < 0.052, raw lum > 0.61)
+        # so pale yellowish cytoplasm/lamina propria is NEVER punched into Swiss-cheese white holes!
+        bright_clear = (
+            torch.sigmoid((lum_ff - 0.88) / 0.020)
+            * torch.sigmoid((0.052 - d_dry) / 0.014)
+            * torch.sigmoid((lum_orig - (0.55 if mag_key == "4X" else 0.61)) / 0.024)
         )
-        low_var_macro = (
-            torch.sigmoid((0.00090 - var_5) / 0.00025)
-            * torch.sigmoid((0.028 - grad_3) / 0.008)
+        smooth_cavity = (
+            torch.sigmoid((0.00055 - var_5) / 0.00018)
+            * torch.sigmoid((0.022 - grad_3) / 0.006)
         )
-        m_lumen_macro = interior_env * torch.maximum(bright_global, bright_crypt_hole) * low_var_macro
-
-        # Convex intratissue goblet-cell mucin vacuoles (local transmittance peaks with low dry OD)
-        lap_k = torch.tensor([[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]], device=xf.device).view(1, 1, 3, 3)
-        l_sm = _gaussian_blur_2d(lum_ff, sigma=1.2)
-        neg_lap = -F.conv2d(F.pad(l_sm, (1, 1, 1, 1), mode="replicate"), lap_k)
-        m_goblet_raw = (
-            interior_env
-            * torch.sigmoid((lum_ff - mu_15 - 0.075) / 0.018)
-            * torch.sigmoid((lum_ff - 0.78) / 0.026)
-            * torch.sigmoid((0.090 - d_dry) / 0.020)
-            * torch.sigmoid((neg_lap + 0.001) / 0.0035)
+        local_goblet = (
+            torch.sigmoid((lum_ff - mu_19 - 0.085) / 0.020)
+            * torch.sigmoid((0.18 - chroma_deg) / 0.035)
         )
-        m_goblet_open = _morphological_open(m_goblet_raw, kernel_size=3)
-        m_lumen_clean = _gaussian_blur_2d(
-            torch.maximum(m_lumen_macro, m_goblet_open), sigma=0.9
-        ).clamp(0.0, 1.0)
+        m_lumen_raw = interior_env * bright_clear * torch.maximum(smooth_cavity, local_goblet)
+        m_lumen_open = _morphological_open(m_lumen_raw, kernel_size=3)
+        # Soft feathering (sigma=1.4) prevents sharp step-cliff violet halo rims around goblet vacuoles
+        m_lumen_clean = _gaussian_blur_2d(m_lumen_open, sigma=1.4).clamp(0.0, 1.0)
 
         # Preserve interior debris texture without creating exterior glass halos
         m_debris = (
@@ -664,6 +658,7 @@ def extract_physical_gland_conditioning(
         )
 
         # 8. Slide-relative MTF focus gate (smoothed at 1/4 so 1:1 edges never leak)
+        lap_k = torch.tensor([[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]], device=xf.device).view(1, 1, 3, 3)
         lap_resp = F.conv2d(F.pad(lum_orig * 255.0, (1, 1, 1, 1), mode="replicate"), lap_k)
         lap_var_15 = _replicate_avg_pool2d(lap_resp * lap_resp, kernel_size=15)
         floor_v = 12.0 if mag_key == "4X" else 6.0

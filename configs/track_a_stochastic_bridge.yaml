@@ -30,10 +30,10 @@ model:
 loss:
   uot_sinkhorn_eps: 0.04
   uot_sinkhorn_tau: 0.30
-  w_vel: 0.85
+  w_vel: 1.10
   w_shortcut: 0.60
-  w_od_dist: 3.00
-  w_morph: 0.75
+  w_od_dist: 2.80
+  w_morph: 1.60
   w_heme: 1.50
   w_macro: 1.00
   w_glass_stray: 2.00
@@ -43,7 +43,7 @@ loss:
   mvo_mc_floor_weight: 0.40
   mvo_base_dom_weight: 0.50
   heme_aug_prob: 0.25
-  lambda_cfm: 0.85
+  lambda_cfm: 1.10
   lambda_shortcut: 0.60
   lambda_overlap_equivariance: 0.85
   lambda_variance_calibration: 0.40

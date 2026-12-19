@@ -819,9 +819,9 @@ class TestTrackABridge(unittest.TestCase):
         self.assertIsNotNone(build_arg_parser())
         cfg_yaml = parse_args(["--config", str(yaml_p), "--lr", "0.00012"])
         self.assertEqual(cfg_yaml.base_ch, 48)
-        self.assertAlmostEqual(cfg_yaml.w_vel, 0.85, places=6)
-        self.assertAlmostEqual(cfg_yaml.w_od_dist, 3.00, places=6)
-        self.assertAlmostEqual(cfg_yaml.w_morph, 0.75, places=6)
+        self.assertAlmostEqual(cfg_yaml.w_vel, 1.10, places=6)
+        self.assertAlmostEqual(cfg_yaml.w_od_dist, 2.80, places=6)
+        self.assertAlmostEqual(cfg_yaml.w_morph, 1.60, places=6)
         self.assertAlmostEqual(cfg_yaml.w_heme, 1.50, places=6)
         self.assertAlmostEqual(cfg_yaml.w_mvo, 0.85, places=6)
         self.assertAlmostEqual(cfg_yaml.lr, 0.00012, places=6)
@@ -889,6 +889,99 @@ class TestTrackABridge(unittest.TestCase):
         rbc_t = torch.from_numpy(rbc_mask).unsqueeze(0).unsqueeze(0)
         self.assertLess(float(post["mean_conc"][:, 0:1][rbc_t].mean().item()), 0.05)
         self.assertGreater(float(post["mean_conc"][:, 1:2][rbc_t].mean().item()), 0.35)
+
+        # Also verify strict=True reload of Wave-4 step 400 checkpoint when present alongside step 5000
+        ckpt_s400 = ckpt_path.parent / "safe_weights_step_000400.pt"
+        if ckpt_s400.is_file():
+            model_400, raw_400 = load_safe_weights(ckpt_s400, use_ema=True, map_location="cpu")
+            self.assertEqual(int(raw_400["step"]), 400)
+            self.assertEqual(len(model_400.state_dict()), 184)
+
+    def test_wave41_multistep_gd_frangi_ridge_reduction_and_lapvar_ceiling(self) -> None:
+        # 1. Wave-4.1 Root Cause #1: Strictly non-zero gradient on pure 1D ridges (lam1 < 0, lam2 == 0)
+        #    AND 25-step multi-step dynamical Adam GD monotonically driving Frangi WRI < 0.080!
+        sz = 64
+        yy, xx = torch.meshgrid(
+            torch.arange(sz, dtype=torch.float32), torch.arange(sz, dtype=torch.float32), indexing="ij"
+        )
+        worms_init = (0.45 + 0.35 * torch.sin(2.0 * np.pi * xx / 14.0)).view(1, 1, sz, sz)
+        ce_const = torch.full((1, 1, sz, sz), 0.45, dtype=torch.float32)
+        tau_ones = torch.ones((1, 1, sz, sz), dtype=torch.float32)
+
+        # Compact circular nuclei reference (lam1 ~ lam2 < 0) must stay below WRI threshold
+        blobs_ref = torch.full((1, 1, sz, sz), 0.12, dtype=torch.float32)
+        for by in (16.0, 32.0, 48.0):
+            for bx in (16.0, 32.0, 48.0):
+                blobs_ref = blobs_ref + 0.65 * torch.exp(
+                    -((yy - by) ** 2 + (xx - bx) ** 2) / (2.0 * 3.0 ** 2)
+                ).view(1, 1, sz, sz)
+        c_blobs = torch.cat([blobs_ref, ce_const], dim=1)
+        _, m_blobs = compute_anti_worm_morphology_loss(c_blobs, c_blobs, tau_ones, mag="10X")
+        self.assertLess(m_blobs["loss_morph_wri"], 0.085)
+
+        ch_param = worms_init.clone().detach().requires_grad_(True)
+        opt = torch.optim.Adam([ch_param], lr=0.05)
+        wri_trace = []
+        first_grad_abs = 0.0
+        for step_i in range(25):
+            opt.zero_grad(set_to_none=True)
+            c_cur = torch.cat([ch_param, ce_const], dim=1)
+            loss_m, m_cur = compute_anti_worm_morphology_loss(c_cur, c_blobs, tau_ones, mag="10X")
+            wri_trace.append(float(m_cur["loss_morph_wri"]))
+            loss_m.backward()
+            self.assertIsNotNone(ch_param.grad)
+            self.assertTrue(bool(torch.isfinite(ch_param.grad).all().item()))
+            if step_i == 0:
+                first_grad_abs = float(ch_param.grad.abs().mean().item())
+            opt.step()
+            with torch.no_grad():
+                ch_param.clamp_(0.0, 2.0)
+
+        # Measure post-step-25 Frangi WRI
+        with torch.no_grad():
+            _, m_final = compute_anti_worm_morphology_loss(
+                torch.cat([ch_param, ce_const], dim=1), c_blobs, tau_ones, mag="10X"
+            )
+        wri_init = wri_trace[0]
+        wri_mid = wri_trace[10]
+        wri_final = float(m_final["loss_morph_wri"])
+        self.assertGreater(first_grad_abs, 1e-5)
+        self.assertGreater(wri_init, 0.20)
+        self.assertLess(wri_mid, wri_init)
+        self.assertLess(wri_final, 0.080)
+        self.assertLess(wri_final, 0.35 * wri_init)
+
+        # 2. Wave-4.1 Root Cause #3: Asymmetric upper LapVar ceiling (> 1.35x) strongly penalizes oversharpening
+        suite = TrackABridgeLossSuite(mag="10X")
+        m_lum_zero = torch.zeros((1, 1, sz, sz), dtype=torch.float32)
+        c_matched = c_blobs.clone().detach().requires_grad_(True)
+        # Add sharp high-frequency violet rim artifacts (~3x LapVar)
+        hi_freq = (0.14 * torch.sin(2.0 * np.pi * xx / 4.0) * torch.cos(2.0 * np.pi * yy / 4.0)).view(1, 1, sz, sz)
+        c_oversharp = torch.cat([(blobs_ref + hi_freq).clamp(min=0.0), ce_const], dim=1).detach().requires_grad_(True)
+        l_match = suite._od_contrast_sharpness_loss(c_matched, c_blobs, tau_ones, m_lum_zero)
+        l_over = suite._od_contrast_sharpness_loss(c_oversharp, c_blobs, tau_ones, m_lum_zero)
+        self.assertGreater(float(l_over.item()), float(l_match.item()) + 0.50)
+        l_over.backward()
+        self.assertIsNotNone(c_oversharp.grad)
+        self.assertTrue(bool(torch.isfinite(c_oversharp.grad).all().item()))
+        self.assertGreater(float(c_oversharp.grad.abs().mean().item()), 1e-5)
+
+        # 3. Wave-4.1 Root Cause #2: Tightened m_lumen_clean spares pale yellowish stroma (<0.05) while keeping clear vacuole (>0.50)
+        sz_p = 128
+        yy_p, xx_p = np.mgrid[0:sz_p, 0:sz_p].astype(np.float32)
+        rad_p = np.sqrt((yy_p - 64.0) ** 2 + (xx_p - 64.0) ** 2)
+        img_p = np.full((sz_p, sz_p, 3), 0.75, dtype=np.float32)
+        tis_disk = rad_p <= 56.0
+        # Pale continuous yellowish brightfield stroma (typical CTUMP 10X lamina propria)
+        img_p[tis_disk] = np.array([0.60, 0.58, 0.44], dtype=np.float32)
+        vac_center = rad_p <= 9.0
+        img_p[vac_center] = np.array([0.74, 0.74, 0.74], dtype=np.float32)
+        x_p = torch.from_numpy(img_p).permute(2, 0, 1).unsqueeze(0) * 2.0 - 1.0
+        cond_p = extract_physical_gland_conditioning(x_p, mag="10X")
+        stroma_p = torch.from_numpy(tis_disk & (rad_p >= 14.0)).unsqueeze(0).unsqueeze(0)
+        vac_p = torch.from_numpy(vac_center).unsqueeze(0).unsqueeze(0)
+        self.assertLess(float(cond_p["m_lumen_clean"][stroma_p].mean().item()), 0.05)
+        self.assertGreater(float(cond_p["m_lumen_clean"][vac_p].mean().item()), 0.50)
 
 
 if __name__ == "__main__":

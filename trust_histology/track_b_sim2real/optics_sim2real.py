@@ -140,10 +140,10 @@ def compute_local_clean_glass_mask(
 
     bright_glass = (l3 > 0.86) & (chroma < 0.075) & (l_range3 < 0.095)
     flat_glass = (
-        (l3 > 0.44)
-        & (l_mean15 > 0.46)
-        & (l_range3 < 0.060)
-        & (l_std15 < 0.030)
+        (l3 > 0.50)
+        & (l_mean15 > 0.52)
+        & (l_range3 < 0.058)
+        & (l_std15 < 0.028)
         & (chroma < 0.075)
     )
     raw_glass = (bright_glass | flat_glass).float()

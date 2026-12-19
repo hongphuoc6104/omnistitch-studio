@@ -50,11 +50,14 @@ loss:
   lambda_match_topo: 0.35
   lambda_overlap_mvo: 0.50
   lambda_real_np_self: 0.45
-  lambda_ms_2d_patch_swd: 0.85
-  lambda_two_tone_coupling: 0.65
+  real_np_temperature: 0.75
+  real_np_min_frac: 0.10
+  real_np_max_frac: 0.26
+  lambda_ms_2d_patch_swd: 1.00
+  lambda_two_tone_coupling: 0.85
   lambda_sharp_od: 0.35
-  lambda_real_closed_loop: 0.25
-  lambda_real_glass_lock: 2.00
+  lambda_real_closed_loop: 0.15
+  lambda_real_glass_lock: 2.50
   lambda_real_glass_vacuity: 0.35
   lambda_ghost_crypt_penalty: 3.00
 

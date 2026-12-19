@@ -756,7 +756,7 @@ class TestTrackBSim2Real(unittest.TestCase):
         eval_net = fresh_net
         eval_deg = fresh_deg
         if tb_dir is not None:
-            for ckpt_name in ("track_b_stage1_done.pt", "track_b_step_2000.pt"):
+            for ckpt_name in ("track_b_stage1_done.pt", "track_b_step_2000.pt", "track_b_step_3500.pt"):
                 cp = tb_dir / ckpt_name
                 if not cp.is_file():
                     continue
@@ -1090,6 +1090,321 @@ class TestTrackBSim2Real(unittest.TestCase):
             _, _, H_fb, hits_fb = missing_sampler.sample_batch(2, torch.rand((2, 3, 64, 64)), np.random.default_rng(11))
             self.assertEqual(hits_fb, 0)
             self.assertEqual(tuple(H_fb.shape), (2, 3, 3))
+
+    def test_wave41_30step_real_micro_pass2_no_np_runaway_and_eosin_recovery(self) -> None:
+        """Mandatory 30-step real-domain Micro-Pass 2 test: NP stays in [0.08, 0.32] & eosin_frac increases."""
+        import torch.nn.functional as F
+
+        torch.manual_seed(2026)
+        rng = np.random.default_rng(2026)
+        # 1. Realistic dry 10X GI tissue + open glass strip + rich 2-tone H&E target (C_E ~ 0.56 on stroma).
+        samp = generate_procedural_gi_sample(patch_size=64, magnification="10X", rng=np.random.default_rng(77))
+        tis = torch.from_numpy(samp["tissue_mask"]).unsqueeze(0)
+        np_gt = torch.from_numpy(samp["np_mask"]).unsqueeze(0)
+        gl_gt = torch.from_numpy(samp["gland_mask"]).unsqueeze(0)
+        i0_wb = torch.tensor(CTUMP_WHITE_BALANCED_I0, dtype=torch.float32).view(1, 3, 1, 1)
+
+        ch_tgt = torch.where(np_gt > 0.5, torch.full_like(tis, 0.90), torch.full_like(tis, 0.04)) * tis
+        ce_tgt = torch.where((tis > 0.5) & (gl_gt[:, 1:2] < 0.5), torch.full_like(tis, 0.56), torch.zeros_like(tis))
+        he_tgt_wb, _ = beer_lambert_render_torch(ch_tgt, ce_tgt, magnification="10X", i0=i0_wb)
+        phys = MKTV8ForwardPhysics("10X")(he_tgt_wb, tis, randomize_optics=False)
+        x_tho = phys["tho_phys_01"].clone()
+        x_tho[:, :, :, :16] = torch.tensor([0.745, 0.750, 0.748]).view(1, 3, 1, 1)
+        mg_obs, g_tis_obs = compute_local_clean_glass_mask(x_tho)
+        mt_obs = (1.0 - mg_obs).clamp(0.0, 1.0)
+        ch_tgt_u, ce_tgt_u, _ = beer_lambert_unmix_torch(he_tgt_wb, magnification="10X", i0=i0_wb)
+
+        # 2. Initialize optimizable Micro-Pass 2 prediction fields + shared decoder bias right at
+        #    p_np ~ 0.25 on tissue and muddy purple collapse (C_H ~ 0.39, C_E ~ 0.17 -> eosin_frac = 0.0).
+        np_init = F.max_pool2d(np_gt, kernel_size=3, stride=1, padding=1) * mt_obs
+        z_np_field = torch.where(np_init > 0.5, torch.full_like(tis, 1.8), torch.full_like(tis, -1.8))
+        z_np_field = (z_np_field + 0.30 * torch.randn_like(z_np_field)).detach().clone().requires_grad_(True)
+        z_np_bias = torch.zeros((1, 1, 1, 1), dtype=torch.float32, requires_grad=True)
+        raw_ch = torch.full_like(tis, -0.75).detach().clone().requires_grad_(True)
+        raw_ce = torch.full_like(tis, -1.65).detach().clone().requires_grad_(True)
+        gl_logits = torch.where(gl_gt > 0.5, torch.full_like(gl_gt, 2.0), torch.full_like(gl_gt, -3.0))
+        hv_z = torch.zeros((1, 2, 64, 64))
+        bnd_z = torch.full((1, 1, 64, 64), -2.0)
+        ct_p = torch.full((1, 6, 64, 64), 1.0 / 6.0)
+        ale_s = torch.full((1, 1, 64, 64), 0.1)
+
+        teacher = CompactHEPanopticTeacher(base_ch=16, num_cell_classes=6).eval()
+        for p in teacher.parameters():
+            p.requires_grad_(False)
+
+        def _measure() -> tuple[float, float, float, float]:
+            with torch.no_grad():
+                mu_ch = F.softplus(raw_ch) * g_tis_obs
+                mu_ce = F.softplus(raw_ce) * g_tis_obs
+                virt_he, _ = beer_lambert_render_torch(mu_ch, mu_ce, magnification="10X", i0=i0_wb)
+                p = torch.sigmoid(z_np_field + z_np_bias)
+                t_sel = mt_obs > 0.5
+                g_sel = mg_obs > 0.85
+                np_gt05 = float((p[t_sel] > 0.5).float().mean().item())
+                gl_np = float((p[g_sel] > 0.5).float().mean().item())
+                ch_v = mu_ch[t_sel]
+                ce_v = mu_ce[t_sel]
+                eosin_f = float(((ce_v > ch_v + 0.05) & (ce_v > 0.15)).float().mean().item())
+                gl_leak = float(
+                    F.relu(-torch.log10((virt_he / i0_wb).clamp(1e-4, 1.0)))[g_sel.expand(-1, 3, -1, -1)].mean().item()
+                )
+            return np_gt05, gl_np, eosin_f, gl_leak
+
+        np0, gl_np0, eosin0, leak0 = _measure()
+        self.assertGreaterEqual(np0, 0.18)
+        self.assertLessEqual(np0, 0.30)
+        self.assertLess(eosin0, 0.10)
+        self.assertLess(leak0, 0.005)
+
+        # 3. Run 30 real-domain Micro-Pass 2 gradient steps (exact Wave-4.1 trainer loss structure).
+        ms_swd = MultiScale2DChromaticPatchSWDLoss(patch_sizes=(3, 7, 15), num_projections=32, num_samples=128)
+        two_tone = PanopticTwoToneChromaticCouplingLoss()
+        np_self = RealDomainNuclearSelfTrainingLoss(temperature=0.75, min_nuclear_frac=0.10, max_nuclear_frac=0.26)
+        mvo_loss = MultiViewOverlapEquivarianceLoss()
+        opt = torch.optim.Adam([z_np_field, z_np_bias, raw_ch, raw_ce], lr=0.07)
+
+        np_hist: list[float] = []
+        for _ in range(30):
+            opt.zero_grad(set_to_none=True)
+            _, _, H_ab = _tb_trainer._sample_projective_pair_3x3(x_tho, rng)
+            H_ba = torch.linalg.inv(H_ab)
+            z_np = z_np_field + z_np_bias
+            mu_ch = F.softplus(raw_ch) * g_tis_obs
+            mu_ce = F.softplus(raw_ce) * g_tis_obs
+            virt_he, _ = beer_lambert_render_torch(mu_ch, mu_ce, magnification="10X", i0=i0_wb)
+            out_a = {
+                "inst_np_logit": z_np,
+                "inst_hv": hv_z,
+                "inst_bnd_logit": bnd_z,
+                "gland_logits": gl_logits,
+                "stain_mu_ch": mu_ch,
+                "stain_mu_ce": mu_ce,
+                "virt_he_01": virt_he,
+                "ct_prob": ct_p,
+                "stain_aleatoric_std": ale_s,
+            }
+            z_np_b, _ = warp_feature_homography_3x3(z_np.detach(), H_ba)
+            ch_b, _ = warp_feature_homography_3x3(mu_ch.detach(), H_ba)
+            ce_b, _ = warp_feature_homography_3x3(mu_ce.detach(), H_ba)
+            out_b = {
+                "inst_np_logit": z_np_b,
+                "inst_hv": hv_z,
+                "gland_logits": gl_logits,
+                "stain_mu_ch": ch_b,
+                "stain_mu_ce": ce_b,
+                "ct_prob": ct_p,
+                "stain_aleatoric_std": ale_s,
+            }
+            l_mvo = mvo_loss(out_a, out_b, H_ab)
+            l_np = np_self(out_a, out_b, H_ab, x_tho, mt_obs)
+            l_swd = ms_swd(mu_ch, mu_ce, ch_tgt_u, ce_tgt_u, pred_mask=mt_obs, target_mask=tis)
+            l_tt = two_tone(
+                mu_ch, mu_ce, virt_he, z_np, bnd_z, gl_logits, x_tho, ch_tgt_u, ce_tgt_u, he_tgt_wb, mt_obs, tis
+            )
+            t_rv = teacher(virt_he)
+            loop_gate = 1.0 if float(l_np["p_tis_mean"].item()) <= 0.30 else 0.0
+            l_loop_np = loop_gate * (
+                F.binary_cross_entropy_with_logits(t_rv["inst_np_logit"].float(), l_np["y_tilde"], reduction="none")
+                * l_np["m_self"]
+            ).sum() / (l_np["m_self"].sum() + 1.0)
+            m_gr = mg_obs.clamp(0.0, 1.0).pow(0.5)
+            l_gl = ((mu_ch.pow(2) + mu_ce.pow(2)) * m_gr).sum() / m_gr.sum().clamp(min=1.0)
+            loss = (
+                0.50 * l_mvo["mvo_total"]
+                + 0.45 * l_np["total"]
+                + 1.00 * l_swd["swd_total"]
+                + 0.85 * l_tt["two_tone_total"]
+                + 0.35 * l_tt["sharp_od"]
+                + 0.15 * l_loop_np
+                + 2.50 * l_gl
+            )
+            loss.backward()
+            opt.step()
+            cur_np, _, _, _ = _measure()
+            np_hist.append(cur_np)
+
+        np30, gl_np30, eosin30, leak30 = _measure()
+        # Prove NP > 0.5 NEVER runs away or collapses across all 30 steps!
+        self.assertGreaterEqual(min(np_hist), 0.08, msg=f"NP collapsed below 0.08: min={min(np_hist):.4f}")
+        self.assertLessEqual(max(np_hist), 0.32, msg=f"NP ran away above 0.32: max={max(np_hist):.4f}")
+        self.assertGreaterEqual(np30, 0.08)
+        self.assertLessEqual(np30, 0.32)
+        self.assertLessEqual(gl_np30, 0.02)
+        self.assertLess(leak30, 0.005)
+        # Prove eosin_stroma_fraction strongly increases rather than collapsing!
+        self.assertGreater(eosin30, eosin0 + 0.35)
+        self.assertGreaterEqual(eosin30, 0.45)
+
+        # 4. Adversarial NP=0.99 saturation tests on both RealDomainNuclearSelfTrainingLoss & TwoTone loss.
+        z_sat = torch.full((1, 1, 64, 64), 4.5, requires_grad=True)
+        out_sat = {"inst_np_logit": z_sat, "gland_logits": torch.full((1, 3, 64, 64), -4.0)}
+        res_sat = np_self(
+            out_sat,
+            {"inst_np_logit": z_sat.detach(), "gland_logits": out_sat["gland_logits"]},
+            torch.eye(3).unsqueeze(0),
+            x_tho,
+            tis,
+        )
+        self.assertGreater(float(res_sat["upper_ceiling"].item()), 1.0)
+        self.assertGreater(float(res_sat["glass_np"].item()), 1.0)
+        res_sat["total"].backward()
+        # Positive dL/dz pushes saturated logits strictly DOWN on both tissue & glass!
+        self.assertGreater(float(z_sat.grad[tis > 0.5].mean().item()), 1e-5)
+        self.assertGreater(float(z_sat.grad[tis < 0.5].mean().item()), 1e-5)
+
+        ch_m = torch.full((1, 1, 64, 64), 0.35, requires_grad=True)
+        ce_m = torch.full((1, 1, 64, 64), 0.18, requires_grad=True)
+        he_m, _ = beer_lambert_render_torch(ch_m, ce_m, magnification="10X", i0=i0_wb)
+        tt_sat = two_tone(
+            ch_m, ce_m, he_m, torch.full((1, 1, 64, 64), 5.0), torch.zeros((1, 1, 64, 64)),
+            torch.full((1, 3, 64, 64), -4.0), x_tho, ch_tgt, ce_tgt, he_tgt_wb, tis, tis,
+        )
+        # Top-28% optical chromatin quantile intersection guarantees m_stroma >= 60% even at NP=0.993!
+        self.assertGreaterEqual(float(tt_sat["m_stroma_frac"].item()), 0.60)
+        tt_sat["two_tone_total"].backward()
+        self.assertGreater(float(ch_m.grad[tis > 0.5].mean().item()), 1e-6)  # strip muddy C_H down
+        self.assertLess(float(ce_m.grad[tis > 0.5].mean().item()), -1e-6)    # drive rose-pink C_E up
+
+    def test_wave41_overlap_sampler_colab_anonymized_lookup_symlink_and_md5(self) -> None:
+        """Verify RealOverlapPairSampler resolves Colab /content/data/ctup_10x/train anonymized trees."""
+        import cv2
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            raw_dir = tmp_p / "raw_extract" / "10X"
+            raw_dir.mkdir(parents=True)
+            cohort_root = tmp_p / "ctup_10x"
+            train_root = cohort_root / "train"
+            pat_hash = "a1b2c3d4e5f6"
+            pat_dir = train_root / "10X" / "THO" / pat_hash / "PAT_01"
+            pat_dir.mkdir(parents=True)
+
+            rng = np.random.default_rng(2026)
+            img_a = np.full((160, 160, 3), 192, dtype=np.uint8)
+            for _ in range(60):
+                cx, cy = int(rng.integers(14, 146)), int(rng.integers(14, 146))
+                rad = int(rng.integers(3, 10))
+                col = tuple(int(v) for v in rng.integers(35, 145, size=3))
+                cv2.circle(img_a, (cx, cy), rad, col, -1)
+            H_b_to_a = np.array([[1.0, 0.0, 10.0], [0.0, 1.0, -6.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+            img_b = cv2.warpPerspective(
+                img_a, np.linalg.inv(H_b_to_a), dsize=(160, 160), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101
+            )
+            raw_a = raw_dir / "0310.tif"
+            raw_b = raw_dir / "0311.tif"
+            tifffile.imwrite(str(raw_a), img_a)
+            tifffile.imwrite(str(raw_b), img_b)
+            md5_a = hashlib.md5(raw_a.read_bytes()).hexdigest()
+            md5_b = hashlib.md5(raw_b.read_bytes()).hexdigest()
+
+            # Anonymized filenames matching lvtn_colab_runtime.py (`10x_{fhash}.tif`)
+            anon_a = pat_dir / "10x_11111aaaaa.tif"
+            anon_b = pat_dir / "10x_22222bbbbb.tif"
+            os.symlink(raw_a.resolve(), anon_a)
+            os.symlink(raw_b.resolve(), anon_b)
+
+            manifest_p = tmp_p / "ctup_overlap_manifest.json"
+            manifest_p.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "ctup_overlap_manifest_v1.0",
+                        "split_summary": {"train": {"spanning_edges": 1}},
+                        "groups": [
+                            {
+                                "split": "train",
+                                "magnification": "10X",
+                                "stain": "THO",
+                                "patient_hash": pat_hash,
+                                "components": [
+                                    {
+                                        "frames": [
+                                            {"source_id": "0001", "md5": md5_a, "file": "0310.tif"},
+                                            {"source_id": "0002", "md5": md5_b, "file": "0311.tif"},
+                                        ],
+                                        "chain_edges": [["0001", "0002"]],
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cache = _BoundedUInt8FrameCache(max_bytes=16 * 1024 * 1024)
+            fallback = torch.zeros((2, 3, 64, 64))
+
+            # (a) Parent `.frame_lookup_index.json` (exact Colab `/content/data/ctup_10x/.frame_lookup_index.json` layout)
+            idx_p = cohort_root / ".frame_lookup_index.json"
+            idx_p.write_text(
+                json.dumps(
+                    {
+                        f"{pat_hash}|10X|THO|0310.tif": f"train/10X/THO/{pat_hash}/PAT_01/{anon_a.name}",
+                        f"{pat_hash}|10X|THO|0311.tif": f"train/10X/THO/{pat_hash}/PAT_01/{anon_b.name}",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            s_idx = RealOverlapPairSampler(
+                str(manifest_p), str(train_root), [anon_a, anon_b], cache, magnification="10X", patch_size=64, seed=2026
+            )
+            self.assertEqual(len(s_idx.edges), 1)
+            _, _, H1, hits1 = s_idx.sample_batch(2, fallback, np.random.default_rng(7))
+            self.assertEqual(hits1, 2)
+            self.assertEqual(tuple(H1.shape), (2, 3, 3))
+
+            # (b) Symlink target basename resolution WITHOUT `.frame_lookup_index.json`
+            idx_p.unlink()
+            s_sym = RealOverlapPairSampler(
+                str(manifest_p), str(train_root), [anon_a, anon_b], cache, magnification="10X", patch_size=64, seed=2026
+            )
+            self.assertEqual(len(s_sym.edges), 1)
+            _, _, _, hits2 = s_sym.sample_batch(1, fallback[:1], np.random.default_rng(9))
+            self.assertEqual(hits2, 1)
+
+            # (c) Hard-linked / copied anonymized files WITHOUT `.frame_lookup_index.json` -> MD5 fallback!
+            anon_a.unlink()
+            anon_b.unlink()
+            os.link(raw_a, anon_a)
+            os.link(raw_b, anon_b)
+            s_md5 = RealOverlapPairSampler(
+                str(manifest_p), str(train_root), [anon_a, anon_b], cache, magnification="10X", patch_size=64, seed=2026
+            )
+            self.assertEqual(len(s_md5.edges), 1)
+            _, _, _, hits3 = s_md5.sample_batch(1, fallback[:1], np.random.default_rng(11))
+            self.assertEqual(hits3, 1)
+
+            # (d) Direct `edges` manifest with `train/...` prefix relative to `cohort_root`, while blocking `../`!
+            direct_p = tmp_p / "direct_train_prefix.json"
+            direct_p.write_text(
+                json.dumps(
+                    {
+                        "edges": [
+                            {
+                                "split": "train",
+                                "magnification": "10X",
+                                "stain": "THO",
+                                "view_a": f"train/10X/THO/{pat_hash}/PAT_01/{anon_a.name}",
+                                "view_b": f"train/10X/THO/{pat_hash}/PAT_01/{anon_b.name}",
+                                "H_a_to_b": np.linalg.inv(H_b_to_a).tolist(),
+                            },
+                            {
+                                "split": "train",
+                                "magnification": "10X",
+                                "stain": "THO",
+                                "view_a": "../raw_extract/10X/0310.tif",
+                                "view_b": f"train/10X/THO/{pat_hash}/PAT_01/{anon_b.name}",
+                                "H_a_to_b": np.linalg.inv(H_b_to_a).tolist(),
+                            },
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            s_dir = RealOverlapPairSampler(
+                str(direct_p), str(train_root), [anon_a, anon_b], cache, magnification="10X", patch_size=64, seed=2026
+            )
+            self.assertEqual(len(s_dir.edges), 1)  # traversal edge rejected, valid train/... edge resolved!
 
 
 if __name__ == "__main__":
