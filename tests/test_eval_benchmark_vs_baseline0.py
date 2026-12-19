@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 import warnings
 
 import numpy as np
@@ -34,8 +36,11 @@ from trust_histology.eval import (
 )
 from trust_histology.eval.benchmark_vs_baseline0 import (
     WAVE5_SIX_COLUMN_TITLES,
+    _pick_best_track_a_ckpt,
+    _pick_latest_track_a_val_panel,
     _run_stainer_batch,
     _synthesize_realistic_canvas,
+    _white_balance_u8_native,
     compute_sealed_phikonv2_feature_metrics,
     load_track_a_10x,
     load_track_b_10x,
@@ -476,7 +481,10 @@ class TestEvalBenchmarkVsBaseline0(unittest.TestCase):
 
     # ------------------------------------------------------------------ Wave-5 additions
     def test_11_track_c_hybrid_loader_synthetic_and_checkpoint_roundtrip(self) -> None:
-        model, meta = load_track_c_hybrid_10x(None, device="cpu")
+        with self.assertRaises(FileNotFoundError):
+            load_track_c_hybrid_10x(None, device="cpu", synthetic=False)
+
+        model, meta = load_track_c_hybrid_10x(None, device="cpu", synthetic=True)
         self.assertEqual(meta["checkpoint"], "synthetic_smoke")
         self.assertEqual(meta["variant"], "tiny")
         self.assertFalse(model.training)
@@ -605,7 +613,7 @@ class TestEvalBenchmarkVsBaseline0(unittest.TestCase):
             self.assertTrue(str(found["track_c_hybrid_ckpt"]).endswith("checkpoint_wiseft_final.pt"))
 
     def test_14_hybrid_runner_outputs_calibrated_uncertainty_map(self) -> None:
-        model, _ = load_track_c_hybrid_10x(None)
+        model, _ = load_track_c_hybrid_10x(None, synthetic=True)
         rng = np.random.default_rng(5)
         crops = [rng.integers(60, 220, size=(48, 48, 3), dtype=np.uint8) for _ in range(2)]
         dev = torch.device("cpu")
@@ -774,6 +782,295 @@ class TestEvalBenchmarkVsBaseline0(unittest.TestCase):
             self.assertNotIn("track_c_hybrid", legacy["axis1_optical_stain_fidelity"]["models"])
             self.assertNotIn("axis5_sealed_phikonv2_feature_metrics", legacy)
             self.assertFalse(legacy["evaluation_protocol"]["track_c_hybrid_included"])
+
+    def test_18_discover_track_c_hybrid_cgen_track_a_subdirs_and_newest_val_panel(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="discover_p0p1_") as tmp:
+            w_root = Path(tmp)
+            lvtn = w_root / "lvtn_trust_calibrated_2026"
+
+            # 1. discover_default_eval_assets must search track_c_hybrid_cgen_10x BEFORE track_c_hybrid_lpft_10x
+            cgen_dir = lvtn / "track_c_hybrid_cgen_10x"
+            lpft_dir = lvtn / "track_c_hybrid_lpft_10x"
+            cgen_dir.mkdir(parents=True)
+            lpft_dir.mkdir(parents=True)
+            (lpft_dir / "checkpoint_wiseft_final.pt").write_bytes(b"lpft")
+            (cgen_dir / "checkpoint_wiseft_final.pt").write_bytes(b"cgen")
+
+            # 2. _pick_best_track_a_ckpt must search both track_a_dir and track_a_dir/checkpoints
+            ta_dir = lvtn / "track_a_stochastic_bridge_10x"
+            ta_ck_dir = ta_dir / "checkpoints"
+            ta_ck_dir.mkdir(parents=True)
+            (ta_ck_dir / "best_safe_weights.pt").write_bytes(b"best")
+            self.assertEqual(_pick_best_track_a_ckpt(ta_dir), ta_ck_dir / "best_safe_weights.pt")
+            (ta_ck_dir / "last.pt").write_bytes(b"last")
+            self.assertEqual(_pick_best_track_a_ckpt(ta_dir), ta_ck_dir / "last.pt")
+            (ta_ck_dir / "safe_weights_step_001400.pt").write_bytes(b"s1400")
+            self.assertEqual(_pick_best_track_a_ckpt(ta_dir), ta_ck_dir / "safe_weights_step_001400.pt")
+            (ta_ck_dir / "wiseft_track_a_final.pt").write_bytes(b"wiseft")
+            self.assertEqual(_pick_best_track_a_ckpt(ta_dir), ta_ck_dir / "wiseft_track_a_final.pt")
+
+            # 3. _pick_latest_track_a_val_panel must check both val_panels/ and top-level, preferring newest mtime
+            vp_dir = ta_dir / "val_panels"
+            vp_dir.mkdir(parents=True)
+            stale_w4 = vp_dir / "step_005000.png"
+            fresh_w5 = ta_dir / "step_001400.png"
+            stale_w4.write_bytes(b"w4")
+            fresh_w5.write_bytes(b"w5")
+            os.utime(stale_w4, (1_700_000_000, 1_700_000_000))
+            os.utime(fresh_w5, (1_700_005_000, 1_700_005_000))
+            self.assertEqual(_pick_latest_track_a_val_panel(ta_dir), fresh_w5)
+
+            # Equal mtime breaks ties by higher step number
+            os.utime(stale_w4, (1_700_005_000, 1_700_005_000))
+            self.assertEqual(_pick_latest_track_a_val_panel(ta_dir), stale_w4)
+
+            # Re-set fresh_w5 newer and verify discover_default_eval_assets picks cgen + checkpoints/wiseft + fresh panel
+            os.utime(fresh_w5, (1_700_009_000, 1_700_009_000))
+            found = discover_default_eval_assets(weights_root=w_root)
+            self.assertEqual(found["track_c_hybrid_ckpt"], str(cgen_dir / "checkpoint_wiseft_final.pt"))
+            self.assertEqual(found["track_a_ckpt"], str(ta_ck_dir / "wiseft_track_a_final.pt"))
+            self.assertEqual(found["tho_images"], (str(fresh_w5),))
+            self.assertEqual(found["input_resolution_status"], "native_10x_verified")
+
+    def test_19_track_c_hybrid_missing_ckpt_raises_and_auto_populates_from_discovery(self) -> None:
+        import cv2
+
+        with tempfile.TemporaryDirectory(prefix="hybrid_strict_") as tmp:
+            root = Path(tmp)
+            missing_pt = root / "does_not_exist.pt"
+            with self.assertRaises(FileNotFoundError):
+                load_track_c_hybrid_10x(missing_pt, device="cpu", synthetic=False)
+            with self.assertRaises(FileNotFoundError):
+                load_track_c_hybrid_10x(None, device="cpu", synthetic=False)
+
+            # Create real native PNGs on disk so run_head_to_head_benchmark runs with use_synthetic=False
+            rng = np.random.default_rng(123)
+            tho_p = root / "native_10x_tho_0.png"
+            he_p = root / "real_10x_he_grid.png"
+            tho_img = _synthesize_realistic_canvas(160, rng, domain="unstained")
+            he_grid = _synthesize_realistic_canvas(256, rng, domain="he")
+            cv2.imwrite(str(tho_p), cv2.cvtColor(tho_img, cv2.COLOR_RGB2BGR))
+            cv2.imwrite(str(he_p), cv2.cvtColor(he_grid, cv2.COLOR_RGB2BGR))
+
+            # Build a real serialized Track C-Hybrid tiny checkpoint under track_c_hybrid_cgen_10x/
+            syn_hy, _ = load_track_c_hybrid_10x(None, device="cpu", synthetic=True)
+            hy_dir = root / "lvtn_trust_calibrated_2026" / "track_c_hybrid_cgen_10x"
+            hy_dir.mkdir(parents=True)
+            hy_ckpt = hy_dir / "checkpoint_wiseft_final.pt"
+            torch.save(
+                {
+                    "step": 4500,
+                    "model_state_dict": {k: v.detach().cpu() for k, v in syn_hy.state_dict().items()},
+                    "config_json": json.dumps({"variant": "tiny", "mag": "10X"}),
+                },
+                hy_ckpt,
+            )
+
+            # Case A: include_track_c_hybrid=True with no discovered checkpoint on real data MUST raise FileNotFoundError
+            with mock.patch(
+                "trust_histology.eval.benchmark_vs_baseline0.discover_default_eval_assets",
+                return_value={
+                    "baseline0_ckpt": None,
+                    "track_a_ckpt": None,
+                    "track_b_ckpt": None,
+                    "track_c_ckpt": None,
+                    "track_c_hybrid_ckpt": None,
+                    "tho_images": (str(tho_p),),
+                    "input_resolution_status": "native_10x_verified",
+                    "he_ref_image": str(he_p),
+                    "output_json": None,
+                },
+            ):
+                with self.assertRaises(FileNotFoundError):
+                    run_head_to_head_benchmark(
+                        BenchmarkConfig(
+                            synthetic=False,
+                            include_track_c_hybrid=True,
+                            track_c_hybrid_ckpt=None,
+                            n_stain_pairs=1,
+                            n_repr_pairs=1,
+                            crop_size=64,
+                            neg_control_size=64,
+                            bigr_core_size=32,
+                            bigr_frame_size=64,
+                            track_a_k=2,
+                            track_a_nfe=1,
+                        )
+                    )
+
+            # Case B: include_track_c_hybrid=True with cfg.track_c_hybrid_ckpt=None auto-populates from discovery
+            with mock.patch(
+                "trust_histology.eval.benchmark_vs_baseline0.discover_default_eval_assets",
+                return_value={
+                    "baseline0_ckpt": None,
+                    "track_a_ckpt": None,
+                    "track_b_ckpt": None,
+                    "track_c_ckpt": None,
+                    "track_c_hybrid_ckpt": str(hy_ckpt),
+                    "tho_images": (str(tho_p),),
+                    "input_resolution_status": "native_10x_verified",
+                    "he_ref_image": str(he_p),
+                    "output_json": None,
+                },
+            ):
+                res = run_head_to_head_benchmark(
+                    BenchmarkConfig(
+                        synthetic=False,
+                        include_track_c_hybrid=True,
+                        track_c_hybrid_ckpt=None,
+                        n_stain_pairs=1,
+                        n_repr_pairs=1,
+                        crop_size=64,
+                        neg_control_size=64,
+                        bigr_core_size=32,
+                        bigr_frame_size=64,
+                        track_a_k=2,
+                        track_a_nfe=1,
+                    )
+                )
+            self.assertEqual(res["models_loaded"]["track_c_hybrid"]["checkpoint"], "checkpoint_wiseft_final.pt")
+            self.assertEqual(res["models_loaded"]["track_c_hybrid"]["step"], 4500)
+            self.assertTrue(res["models_loaded"]["track_c_hybrid"]["decoder_trained"])
+
+    def test_20_wave5_defaults_phikonv2_flags_require_real_and_axis5_white_balance(self) -> None:
+        # 1. Verify Wave-5 defaults on BenchmarkConfig
+        default_cfg = BenchmarkConfig()
+        self.assertEqual(default_cfg.track_a_k, 4)
+        self.assertEqual(default_cfg.track_a_nfe, 2)
+        self.assertFalse(default_cfg.allow_phikonv2_download)
+        self.assertFalse(default_cfg.require_real_phikonv2)
+
+        # 2. Verify CLI flags wire defaults and new Phikon-v2 options into BenchmarkConfig
+        captured_cfgs = []
+
+        def _fake_run(cfg: BenchmarkConfig) -> dict:
+            captured_cfgs.append(cfg)
+            return {}
+
+        with mock.patch(
+            "trust_histology.eval.benchmark_vs_baseline0.run_head_to_head_benchmark",
+            side_effect=_fake_run,
+        ), mock.patch(
+            "trust_histology.eval.benchmark_vs_baseline0.format_head_to_head_table",
+            return_value="ok",
+        ):
+            rc = benchmark_cli_main(
+                ["--synthetic", "--allow-phikonv2-download", "--require-real-phikonv2"]
+            )
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(captured_cfgs), 1)
+        cli_cfg = captured_cfgs[0]
+        self.assertEqual(cli_cfg.track_a_k, 4)
+        self.assertEqual(cli_cfg.track_a_nfe, 2)
+        self.assertTrue(cli_cfg.include_sealed_phikonv2)
+        self.assertTrue(cli_cfg.allow_phikonv2_download)
+        self.assertTrue(cli_cfg.require_real_phikonv2)
+
+        # 3. Verify Axis 5 receives white-balanced he_ref_crops & preds_all + allow_download propagation
+        a5_calls = []
+        real_compute = compute_sealed_phikonv2_feature_metrics
+
+        def _spy_axis5(real_crops, model_crops, **kwargs):
+            a5_calls.append((real_crops, model_crops, kwargs))
+            return real_compute(real_crops, model_crops, **kwargs)
+
+        with mock.patch(
+            "trust_histology.eval.benchmark_vs_baseline0.compute_sealed_phikonv2_feature_metrics",
+            side_effect=_spy_axis5,
+        ):
+            res = run_head_to_head_benchmark(
+                BenchmarkConfig(
+                    synthetic=True,
+                    n_stain_pairs=1,
+                    n_repr_pairs=1,
+                    crop_size=64,
+                    neg_control_size=64,
+                    bigr_core_size=32,
+                    bigr_frame_size=64,
+                    track_a_k=2,
+                    track_a_nfe=1,
+                    include_sealed_phikonv2=True,
+                    allow_phikonv2_download=True,
+                    require_real_phikonv2=False,
+                )
+            )
+        self.assertEqual(len(a5_calls), 1)
+        passed_real, passed_models, passed_kwargs = a5_calls[0]
+        self.assertTrue(passed_kwargs["allow_download"])
+        self.assertTrue(res["axis5_sealed_phikonv2_feature_metrics"]["inputs_white_balanced"])
+        # Synthetic gray-glass H&E has raw background ~188; after _white_balance_u8_native its 95th percentile >= 230
+        self.assertGreaterEqual(float(np.percentile(passed_real[0], 95)), 230.0)
+        for mk, crops_list in passed_models.items():
+            self.assertGreater(len(crops_list), 0, f"Empty crops for {mk}")
+            re_wb = _white_balance_u8_native(crops_list[0])
+            self.assertLess(
+                float(np.mean(np.abs(crops_list[0].astype(np.float32) - re_wb.astype(np.float32)))),
+                8.0,
+            )
+
+        # 4. Verify require_real_phikonv2=True raises RuntimeError when Axis 5 returns is_mock=True
+        with mock.patch(
+            "trust_histology.eval.benchmark_vs_baseline0.compute_sealed_phikonv2_feature_metrics",
+            return_value={
+                "backend": "mock_deterministic_offline",
+                "is_mock": True,
+                "fallback_reason": "offline",
+                "law04_sealed_judge_isolated": True,
+                "feature_dim": 64,
+                "n_real_he": 4,
+                "models": {},
+            },
+        ):
+            with self.assertRaises(RuntimeError):
+                run_head_to_head_benchmark(
+                    BenchmarkConfig(
+                        synthetic=True,
+                        n_stain_pairs=1,
+                        n_repr_pairs=1,
+                        crop_size=64,
+                        neg_control_size=64,
+                        bigr_core_size=32,
+                        bigr_frame_size=64,
+                        track_a_k=2,
+                        track_a_nfe=1,
+                        include_sealed_phikonv2=True,
+                        require_real_phikonv2=True,
+                    )
+                )
+
+        # 5. Verify require_real_phikonv2=True succeeds when real 1024-D features (is_mock=False) are returned
+        def _fake_real_extract(pool, *, device, allow_download):
+            self.assertTrue(allow_download)
+            rng_f = np.random.default_rng(77)
+            feats = rng_f.normal(0.0, 1.0, size=(len(pool), 1024)).astype(np.float64)
+            feats /= np.linalg.norm(feats, axis=1, keepdims=True)
+            return feats, "owkin/phikon-v2@transformers"
+
+        with mock.patch(
+            "trust_histology.eval.benchmark_vs_baseline0._try_extract_phikonv2_features",
+            side_effect=_fake_real_extract,
+        ):
+            res_real = run_head_to_head_benchmark(
+                BenchmarkConfig(
+                    synthetic=True,
+                    n_stain_pairs=1,
+                    n_repr_pairs=1,
+                    crop_size=64,
+                    neg_control_size=64,
+                    bigr_core_size=32,
+                    bigr_frame_size=64,
+                    track_a_k=2,
+                    track_a_nfe=1,
+                    include_sealed_phikonv2=True,
+                    allow_phikonv2_download=True,
+                    require_real_phikonv2=True,
+                )
+            )
+        a5_real = res_real["axis5_sealed_phikonv2_feature_metrics"]
+        self.assertFalse(a5_real["is_mock"])
+        self.assertEqual(a5_real["backend"], "owkin/phikon-v2@transformers")
+        self.assertEqual(a5_real["feature_dim"], 1024)
+        self.assertTrue(a5_real["inputs_white_balanced"])
 
 
 if __name__ == "__main__":

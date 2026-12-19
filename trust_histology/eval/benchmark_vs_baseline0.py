@@ -113,8 +113,8 @@ class BenchmarkConfig:
     n_repr_pairs: int = 4
     crop_size: int = 256
     max_he_ref_crops: int = 8
-    track_a_k: int = 2
-    track_a_nfe: int = 1
+    track_a_k: int = 4
+    track_a_nfe: int = 2
     neg_control_size: int = 96
     bigr_core_size: int = 64
     bigr_frame_size: int = 128
@@ -127,6 +127,8 @@ class BenchmarkConfig:
     include_track_c_hybrid: Optional[bool] = None
     track_c_hybrid_k: int = 2
     include_sealed_phikonv2: bool = False
+    allow_phikonv2_download: bool = False
+    require_real_phikonv2: bool = False
     wave5_panel_path: Optional[str] = None
 
 
@@ -138,25 +140,31 @@ def _default_weights_archive_root() -> Path:
 
 
 def _pick_best_track_a_ckpt(track_a_dir: Path) -> Optional[Path]:
-    """Select the newest Track A checkpoint (preferring step-tagged / last.pt over stale best)."""
+    """Select the newest Track A checkpoint (checking both root and `checkpoints/`)."""
     if not track_a_dir.is_dir():
         return None
-    wiseft_p = track_a_dir / "wiseft_track_a_final.pt"  # Wave-5 WiSE-FT blended v2 checkpoint
-    if wiseft_p.is_file():
-        return wiseft_p
+    search_dirs = (track_a_dir, track_a_dir / "checkpoints")
+    for sub in search_dirs:
+        wiseft_p = sub / "wiseft_track_a_final.pt"  # Wave-5 WiSE-FT blended v2 checkpoint
+        if wiseft_p.is_file():
+            return wiseft_p
     step_ckpts: List[Tuple[int, Path]] = []
-    for p in track_a_dir.glob("safe_weights_step_*.pt"):
-        m = _TRACK_A_STEP_RE.match(p.name)
-        if m:
-            step_ckpts.append((int(m.group(1)), p))
+    for sub in search_dirs:
+        if not sub.is_dir():
+            continue
+        for p in sub.glob("safe_weights_step_*.pt"):
+            m = _TRACK_A_STEP_RE.match(p.name)
+            if m:
+                step_ckpts.append((int(m.group(1)), p))
     if step_ckpts:
         step_ckpts.sort(key=lambda item: item[0], reverse=True)
         return step_ckpts[0][1]
-    last_p = track_a_dir / "last.pt"
-    if last_p.is_file():
-        return last_p
-    best_p = track_a_dir / "best_safe_weights.pt"
-    return best_p if best_p.is_file() else None
+    for fallback_name in ("last.pt", "best_safe_weights.pt"):
+        for sub in search_dirs:
+            cand = sub / fallback_name
+            if cand.is_file():
+                return cand
+    return None
 
 
 def _pick_best_track_b_ckpt(track_b_dir: Path) -> Optional[Path]:
@@ -180,19 +188,21 @@ def _pick_best_track_b_ckpt(track_b_dir: Path) -> Optional[Path]:
 
 
 def _pick_latest_track_a_val_panel(track_a_dir: Path) -> Optional[Path]:
-    """Select the highest-step lossless 10X validation panel (`val_panels/step_*.png`)."""
-    vp_dir = track_a_dir / "val_panels"
-    if not vp_dir.is_dir():
+    """Select the newest lossless 10X validation panel across `val_panels/step_*.png` and top-level `step_*.png`."""
+    if not track_a_dir.is_dir():
         return None
-    panels: List[Tuple[int, Path]] = []
-    for p in vp_dir.glob("step_*.png"):
-        m = _VAL_PANEL_STEP_RE.match(p.name)
-        if m:
-            panels.append((int(m.group(1)), p))
+    panels: List[Tuple[float, int, Path]] = []
+    for search_d in (track_a_dir / "val_panels", track_a_dir):
+        if not search_d.is_dir():
+            continue
+        for p in search_d.glob("step_*.png"):
+            m = _VAL_PANEL_STEP_RE.match(p.name)
+            if m:
+                panels.append((p.stat().st_mtime, int(m.group(1)), p))
     if not panels:
         return None
-    panels.sort(key=lambda item: item[0], reverse=True)
-    return panels[0][1]
+    panels.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return panels[0][2]
 
 
 def discover_default_eval_assets(
@@ -218,6 +228,7 @@ def discover_default_eval_assets(
     tc_ckpt = tc_cand if tc_cand.is_file() else None
     hy_ckpt: Optional[Path] = None
     for hy_dir_name, hy_names in (
+        ("track_c_hybrid_cgen_10x", ("checkpoint_wiseft_final.pt", "checkpoint_latest.pt")),
         ("track_c_hybrid_lpft_10x", ("checkpoint_wiseft_final.pt", "checkpoint_latest.pt")),
         ("track_c_foundation_conformal_10x", ("checkpoint_wiseft_final.pt",)),
     ):
@@ -542,12 +553,18 @@ def load_track_c_hybrid_10x(
     Accepts ``checkpoint_wiseft_final.pt`` / ``checkpoint_latest.pt`` carrying ``model_state_dict``
     (or an initialized ``ema_state_dict["shadow"]`` when ``use_ema=True``). A pure
     ``DryBridgeMRLStudent`` parent checkpoint (``student_state_dict`` / ``encoder_state_dict``)
-    loads encoder-only (``decoder_trained=False``). When ``ckpt_path`` is ``None`` / missing
-    (or ``synthetic=True``) a deterministic ``variant="tiny"`` ``synthetic_smoke`` model is built.
+    loads encoder-only (``decoder_trained=False``). When ``synthetic=True`` a deterministic
+    ``variant="tiny"`` ``synthetic_smoke`` model is built; when ``synthetic=False`` and
+    ``ckpt_path`` is ``None`` or missing, ``FileNotFoundError`` is raised to prevent silent
+    evaluation of random weights on real data.
     """
     dev = torch.device(device)
     cp = Path(ckpt_path) if ckpt_path is not None else None
-    if synthetic or cp is None or not cp.is_file():
+    if not synthetic and (cp is None or not cp.is_file()):
+        raise FileNotFoundError(
+            f"Track C-Hybrid checkpoint missing for non-synthetic eval: {ckpt_path!r}"
+        )
+    if synthetic:
         torch.manual_seed(2030)
         model = DryBridgeLPFTGenNet(variant="tiny", mag="10X").to(dev).eval()
         for p in model.parameters():
@@ -563,6 +580,8 @@ def load_track_c_hybrid_10x(
             "deterministic": False,
             "num_params": int(sum(p.numel() for p in model.parameters())),
         }
+
+    assert cp is not None
 
     payload = _torch_load_safe(cp)
     if not isinstance(payload, Mapping):
@@ -1515,8 +1534,8 @@ def _run_stainer_batch(
     crops_u8: Sequence[np.ndarray],
     *,
     device: torch.device,
-    track_a_k: int = 2,
-    track_a_nfe: int = 1,
+    track_a_k: int = 4,
+    track_a_nfe: int = 2,
     seed: int = 2026,
     deterministic_track_a: bool = False,
     track_c_k: int = 2,
@@ -1605,13 +1624,22 @@ def _run_stainer_batch(
                 "panoptic_np_prob": None,
             }
         rng_state = torch.random.get_rng_state()
+        cuda_rng_state = (
+            torch.cuda.get_rng_state(device)
+            if device.type == "cuda" and torch.cuda.is_available()
+            else None
+        )
         torch.manual_seed(int(seed))
+        if cuda_rng_state is not None:
+            torch.cuda.manual_seed(int(seed))
         try:
             res = model.sample_posterior(  # type: ignore[operator]
                 x01, num_samples=max(2, int(track_c_k)), i0_mode="clinical_wb"
             )
         finally:
             torch.random.set_rng_state(rng_state)
+            if cuda_rng_state is not None:
+                torch.cuda.set_rng_state(cuda_rng_state, device)
         rgb01 = res["mean_he_01"].float().clamp(0.0, 1.0).cpu()
         unc_t = torch.sqrt(res["total_var_map"][:, 0].float().clamp_min(0.0) + 1e-10)
         return {
@@ -3062,6 +3090,8 @@ def run_head_to_head_benchmark(config: Optional[BenchmarkConfig] = None) -> Dict
     )
     if run_hybrid:
         ts = time.perf_counter()
+        if not use_synthetic and cfg.track_c_hybrid_ckpt is None and hy_ckpt is None:
+            hy_ckpt = discovered.get("track_c_hybrid_ckpt")
         hy_use_syn = bool(use_synthetic and cfg.track_c_hybrid_ckpt is None)
         hy_model, hy_meta = load_track_c_hybrid_10x(
             None if hy_use_syn else hy_ckpt,
@@ -3144,13 +3174,30 @@ def run_head_to_head_benchmark(config: Optional[BenchmarkConfig] = None) -> Dict
     }
     axis5: Optional[Dict[str, Any]] = None
     if bool(cfg.include_sealed_phikonv2):
+        wb_he_ref = [_white_balance_u8_native(c) for c in he_ref_crops]
+        wb_preds_all = {
+            k: [_white_balance_u8_native(c) for c in v["rgb_u8"]]
+            for k, v in preds_all.items()
+        }
+        a5_backend = (
+            "phikonv2"
+            if bool(cfg.require_real_phikonv2)
+            else ("mock" if use_synthetic else "auto")
+        )
         axis5 = compute_sealed_phikonv2_feature_metrics(
-            he_ref_crops,
-            {k: list(v["rgb_u8"]) for k, v in preds_all.items()},
-            backend="mock" if use_synthetic else "auto",
+            wb_he_ref,
+            wb_preds_all,
+            backend=a5_backend,
             device=dev,
+            allow_download=bool(cfg.allow_phikonv2_download),
             seed=int(cfg.seed),
         )
+        axis5["inputs_white_balanced"] = True
+        if bool(cfg.require_real_phikonv2) and bool(axis5.get("is_mock")):
+            raise RuntimeError(
+                "Real owkin/phikon-v2 required (--require-real-phikonv2) but Axis 5 fell back to mock "
+                f"(backend={axis5.get('backend')!r}, reason={axis5.get('fallback_reason')!r})"
+            )
     if cfg.wave5_panel_path:
         n_pan = min(4, len(crops_a))
         render_wave5_six_column_panel(
@@ -3423,11 +3470,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--n-stain-pairs", type=int, default=4, help="Overlap pairs for pixel stainers (default: 4)")
     ap.add_argument("--n-repr-pairs", type=int, default=4, help="Overlap pairs for Axis 4 (default: 4)")
     ap.add_argument("--crop-size", type=int, default=256, help="Native 1:1 crop size (default: 256)")
-    ap.add_argument("--track-a-k", type=int, default=2, help="Track A posterior MC samples K (default: 2)")
-    ap.add_argument("--track-a-nfe", type=int, default=1, help="Track A Shortcut NFE steps (default: 1)")
+    ap.add_argument("--track-a-k", type=int, default=4, help="Track A posterior MC samples K (default: 4)")
+    ap.add_argument("--track-a-nfe", type=int, default=2, help="Track A Shortcut NFE steps (default: 2)")
     ap.add_argument("--track-c-hybrid-ckpt", default=None, help="Path to Track C-Hybrid checkpoint_wiseft_final.pt")
     ap.add_argument("--with-track-c-hybrid", action="store_true", help="Include Wave-5 Track C-Hybrid in Axes 1-3")
     ap.add_argument("--with-sealed-phikonv2", action="store_true", help="Add sealed Phikon-v2 feature scoring (Axis 5)")
+    ap.add_argument(
+        "--allow-phikonv2-download",
+        action="store_true",
+        help="Allow HF Hub download of open owkin/phikon-v2 at eval time",
+    )
+    ap.add_argument(
+        "--require-real-phikonv2",
+        action="store_true",
+        help="Fail with RuntimeError if Axis 5 falls back to offline mock instead of real owkin/phikon-v2",
+    )
     ap.add_argument("--panel-out", default=None, help="Write the Wave-5 six-column comparison panel PNG")
     ap.add_argument("--device", default="cpu", help="Torch device (default: cpu)")
     ap.add_argument("--seed", type=int, default=2026, help="Deterministic RNG seed")
@@ -3452,7 +3509,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         synthetic=bool(args.synthetic),
         track_c_hybrid_ckpt=args.track_c_hybrid_ckpt,
         include_track_c_hybrid=True if (args.with_track_c_hybrid or args.track_c_hybrid_ckpt) else None,
-        include_sealed_phikonv2=bool(args.with_sealed_phikonv2),
+        include_sealed_phikonv2=bool(args.with_sealed_phikonv2 or args.require_real_phikonv2),
+        allow_phikonv2_download=bool(args.allow_phikonv2_download),
+        require_real_phikonv2=bool(args.require_real_phikonv2),
         wave5_panel_path=args.panel_out,
     )
     results = run_head_to_head_benchmark(cfg)

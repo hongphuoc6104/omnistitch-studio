@@ -396,6 +396,34 @@ class TestTrackCHybridCGen(unittest.TestCase):
             self.assertIn("mrl_replay_cos", lines[2])
             self.assertTrue(all(np.isfinite(float(r["loss_g_total"])) for r in lines))
 
+    def test_e2e_crop256_kaiko_center_crop_all_phases_no_shape_mismatch(self) -> None:
+        """Regression test (Red->Green) for crop_size=256 (>224) Kaiko [16:240] tap crop vs full-patch OD LSeSim."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tr = DryBridgeCGenTrainer(
+                DryBridgeCGenConfig(
+                    out_dir=tmpdir,
+                    variant="tiny",
+                    smoke_test=True,
+                    pretrained_teachers=False,
+                    mock_disc_backbone=True,
+                    crop_size=256,
+                    batch_size=2,
+                    burn_in_steps=1,
+                    lp_end_steps=2,
+                    total_steps=3,
+                    log_every=1,
+                    seed=2026,
+                ),
+                device=torch.device("cpu"),
+            )
+            res = tr.train()
+            self.assertEqual(int(res["final_step"]), 3)
+            metrics_p = Path(tmpdir) / "metrics.jsonl"
+            lines = [json.loads(l) for l in metrics_p.read_text(encoding="utf-8").splitlines() if l.strip()]
+            self.assertEqual([int(r["phase_id"]) for r in lines], [0, 1, 2])
+            self.assertGreater(float(lines[1]["loss_od_lsesim"]), 0.0)
+            self.assertTrue(all(np.isfinite(float(r["loss_g_total"])) for r in lines))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -424,6 +424,8 @@ class CGenCrossModalPatchNCELoss(nn.Module):
         d_src = d_dry.detach().float()
         d_dst = od_total_pred.float()
         mt = m_tissue.detach().float().clamp(0.0, 1.0)
+        if mt.shape[-2:] != d_dst.shape[-2:]:
+            mt = F.interpolate(mt, size=d_dst.shape[-2:], mode="bilinear", align_corners=False)
         for s in scales:
             sp = max(2, int(s))
             src_s = F.avg_pool2d(d_src, kernel_size=sp, stride=sp)
@@ -459,6 +461,7 @@ class CGenCrossModalPatchNCELoss(nn.Module):
         enc_feat_list: Sequence[torch.Tensor],
         *,
         m_tissue: Optional[torch.Tensor] = None,
+        m_tissue_od: Optional[torch.Tensor] = None,
         d_dry: Optional[torch.Tensor] = None,
         od_total_pred: Optional[torch.Tensor] = None,
         detach_keys: bool = True,
@@ -537,8 +540,9 @@ class CGenCrossModalPatchNCELoss(nn.Module):
 
         nce_val = torch.stack(nce_losses).mean() if nce_losses else aligned_q[0].new_tensor(0.0)
         ssim_val = aligned_q[0].new_tensor(0.0)
-        if d_dry is not None and od_total_pred is not None and m_tissue is not None and self.w_od_ssim > 0.0:
-            ssim_val = self._od_lsesim_loss(d_dry, od_total_pred, m_tissue)
+        mt_od = m_tissue_od if m_tissue_od is not None else m_tissue
+        if d_dry is not None and od_total_pred is not None and mt_od is not None and self.w_od_ssim > 0.0:
+            ssim_val = self._od_lsesim_loss(d_dry, od_total_pred, mt_od)
         total = nce_val + self.w_od_ssim * ssim_val
         return total, {
             "loss_xnce": float(nce_val.detach().item()),
@@ -1298,6 +1302,7 @@ class DryBridgeCGenTrainer:
                 pfm_taps,
                 enc_k_xnce,
                 m_tissue=m_tis_xnce,
+                m_tissue_od=m_tis_fake,
                 d_dry=out_a["d_dry"],
                 od_total_pred=(out_a["c_h"] + out_a["c_e"]),
                 detach_keys=(phase == "phase1_lp"),
