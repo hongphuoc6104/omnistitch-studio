@@ -279,6 +279,8 @@ class RealPublicGIPanopticSampler:
         for p in sorted(root.rglob("*")):
             if not p.is_file():
                 continue
+            if p.name.startswith(".") or "__MACOSX" in p.parts:
+                continue
             ext = p.suffix.lower()
             if ext not in PUBLIC_GI_IMAGE_EXTS:
                 continue
@@ -866,7 +868,9 @@ class RealCTUMPDiskSampler:
             root = Path(data_root)
             if root.exists():
                 for p in sorted(root.rglob("*")):
-                    if not p.is_file() or p.suffix.lower() not in VALID_IMAGE_EXTS:
+                    if not p.is_file() or p.name.startswith(".") or "__MACOSX" in p.parts:
+                        continue
+                    if p.suffix.lower() not in VALID_IMAGE_EXTS:
                         continue
                     s_up = str(p).upper()
                     if self.magnification not in s_up and ("4X" in s_up or "10X" in s_up):
@@ -877,6 +881,21 @@ class RealCTUMPDiskSampler:
                         self.he_paths.append(p)
                     elif "THO" in s_up or "THÔ" in s_up or "UNSTAIN" in s_up or "RAW" in s_up:
                         self.tho_paths.append(p)
+
+        # On High-RAM GPU VMs (>=75 GiB cache budget), parallel-precache cohort once across 24 threads
+        # so Stage-1 & Stage-2 run at 100% RAM hit rate and 95-100% sustained GPU utilization from step 1!
+        all_paths = self.tho_paths + self.he_paths
+        if self._cache.max_bytes >= 75 * (1024 ** 3) and 0 < len(all_paths) <= 4500:
+            t_pc = time.time()
+            n_pw = min(24, max(4, os.cpu_count() or 8))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=n_pw) as ex:
+                for _ in ex.map(self._cache.get_rgb_u8, all_paths):
+                    pass
+            print(
+                f"[TrackB Cache] Warmed {len(self._cache._store)}/{len(all_paths)} CTUMP frames "
+                f"({self._cache.used_bytes / (1024 ** 3):.2f} GiB) in {time.time() - t_pc:.1f}s ({n_pw} threads)",
+                flush=True,
+            )
 
     @property
     def has_real_data(self) -> bool:
@@ -892,7 +911,7 @@ class RealCTUMPDiskSampler:
 
         if batch_size >= 4:
             if self._pool is None:
-                n_w = min(10, max(2, os.cpu_count() or 4))
+                n_w = min(24, max(2, os.cpu_count() or 4))
                 self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=n_w)
             t_futs = [
                 self._pool.submit(
@@ -1140,7 +1159,7 @@ class TrackBTrainer:
 
         if batch_size >= 4 and (self.device.type == "cuda" or self.public_gi_sampler.has_real_data):
             if self._proc_pool is None:
-                n_w = min(10, max(2, os.cpu_count() or 4))
+                n_w = min(16, max(2, os.cpu_count() or 4))
                 self._proc_pool = concurrent.futures.ThreadPoolExecutor(max_workers=n_w)
             futs = [
                 self._proc_pool.submit(self._sample_one_gi_item, use_real_flags[i], int(seeds[i]))

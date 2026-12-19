@@ -412,6 +412,13 @@ class TestTrackBSim2Real(unittest.TestCase):
             anno_u8 = (sample["gland_mask"][0] > 0.5).astype(np.uint8)
             cv2.imwrite(str(glas_dir / "train_1.bmp"), cv2.cvtColor(he_u8, cv2.COLOR_RGB2BGR))
             cv2.imwrite(str(glas_dir / "train_1_anno.bmp"), anno_u8)
+            # Inject macOS AppleDouble `__MACOSX/._*.bmp` junk to verify strict filtering!
+            macosx_dir = glas_dir / "__MACOSX"
+            macosx_dir.mkdir(parents=True)
+            (macosx_dir / "._train_1.bmp").write_bytes(b"\x00\x05\x16\x07junk")
+            (macosx_dir / "._train_1_anno.bmp").write_bytes(b"\x00\x05\x16\x07junk")
+            (glas_dir / "._orphan.bmp").write_bytes(b"\x00\x05\x16\x07junk")
+            (glas_dir / "._orphan_anno.bmp").write_bytes(b"\x00\x05\x16\x07junk")
 
             # Populate all 9 CRC-VAL-HE-7K folders (BACK = bright glass, others = H&E tissue).
             blank_u8 = np.full((64, 64, 3), 240, dtype=np.uint8)

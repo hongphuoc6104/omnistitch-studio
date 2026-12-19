@@ -355,16 +355,23 @@ def apply_stray_light_od_ceiling(
 
 def apply_nuclear_cytoplasmic_steric_exclusion(
     conc_2ch: torch.Tensor,
-    beta_excl: float = 2.4,
+    beta_excl: float = 0.35,
 ) -> torch.Tensor:
-    """FP32 nuclear-cytoplasmic steric exclusion preserving pure Hematoxylin & Eosin peaks."""
+    """FP32 chromophore bounding & pale-stroma de-hazing preserving CTUMP H&E stroma/nuclei RGB.
+
+    In CTUMP 10X `(v_h, v_e)` OD space, translucent rose-pink stroma has `(C_H ~ 0.06, C_E ~ 0.17)`
+    (`RGB ~ [203, 150, 224]`) whereas deep dark plum nuclei have co-localized `(C_H ~ 0.45, C_E ~ 0.80)`
+    (`RGB ~ [88, 19, 156]`). Suppressing `C_E` at `C_H > 0.24` previously forced quantile losses to
+    dump excess `C_E` onto stroma (causing electric violet wash). Here we suppress only trace `<0.075`
+    Hematoxylin haze on pale stroma and damp `C_E` only above extreme `C_H > 1.05` folds.
+    """
     with torch.amp.autocast(device_type=_device_type(conc_2ch), enabled=False):
         ch = F.relu(conc_2ch[:, 0:1].float())
         ce = F.relu(conc_2ch[:, 1:2].float())
-        ch = 2.20 * torch.tanh(ch / 2.20)
-        ce = 1.55 * torch.tanh(ce / 1.55)
-        ch_eff = ch * torch.sigmoid((ch - 0.14) / 0.045)
-        ce_eff = ce * torch.exp(-float(beta_excl) * F.relu(ch_eff - 0.24))
+        ch = 2.10 * torch.tanh(ch / 2.10)
+        ce = 1.45 * torch.tanh(ce / 1.45)
+        ch_eff = ch * torch.sigmoid((ch - 0.075) / 0.030)
+        ce_eff = ce * torch.exp(-float(beta_excl) * F.relu(ch_eff - 1.05))
         return torch.cat([ch_eff, ce_eff], dim=1)
 
 
@@ -523,7 +530,8 @@ def extract_physical_gland_conditioning(
         z_smooth = _gaussian_blur_2d(z_local, sigma=1.6)
         z_pos = F.relu(z_smooth - 0.25)
         c0_h = (2.8 * F.relu(dog_ridge - 0.020) + 0.22 * z_pos).clamp(0.0, 1.35) * tau_gate
-        c0_e = (0.68 * ll3_up * mt_eff + 0.12 * mt_eff + 0.12 * m_debris).clamp(0.0, 1.15) * tau_gate
+        # Initialize Eosin dry-mass prior at physiological translucent rose-pink stroma scale (~0.16-0.28)
+        c0_e = (0.28 * ll3_up * mt_eff + 0.06 * mt_eff + 0.08 * m_debris).clamp(0.0, 0.75) * tau_gate
         c0_dry = torch.cat([c0_h, c0_e], dim=1)
 
         # 7. Slide-relative MTF focus gate (smoothed at 1/4 so 1:1 edges never leak)
@@ -1202,7 +1210,8 @@ class OverlapStochasticBridgeNet(nn.Module):
                     c_next = c_next + diff_amp * (0.5 + sigma_lat.float()) * eps_k * tau
                 c_t = F.relu(c_next) * tau
 
-        c_eff = apply_nuclear_cytoplasmic_steric_exclusion(c_t) * tau
+        mg_lock = (1.0 - cond["m_glass"].float().clamp(0.0, 1.0)).clamp(0.0, 1.0)
+        c_eff = apply_nuclear_cytoplasmic_steric_exclusion(c_t) * tau * mg_lock
         return c_eff, sigma_lat, base_var_od
 
     def sample_posterior_detailed(

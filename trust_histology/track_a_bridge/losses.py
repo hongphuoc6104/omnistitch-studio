@@ -283,10 +283,10 @@ def build_ot_aligned_od_target(
                 out[b] = c0_f[b] * tau_b.unsqueeze(0)
                 continue
 
-            # Sort real H&E tissue pixels jointly primarily by Hematoxylin C_H (tie-broken by H-E
-            # contrast) so pure pink eosinophilic stroma sits at low quantiles and dense dark
-            # blue-violet nuclei sit at high quantiles.
-            s_y = vy_h + 0.15 * (vy_h - vy_e)
+            # Sort real H&E tissue pixels jointly along the physical stroma->nucleus optical density
+            # axis (vy_h + 0.45 * vy_e): translucent pale rose-pink stroma (C_H~0.07, C_E~0.17) sits
+            # at low quantiles and deep dark plum nuclei (C_H~0.45, C_E~0.80) sit at high quantiles.
+            s_y = vy_h + 0.45 * vy_e
             ord_y = torch.argsort(s_y)
             if n_y > 4096:
                 st = max(1, n_y // 4096)
@@ -851,7 +851,8 @@ class TrackABridgeLossSuite(nn.Module):
             l_h = (_q32(ch_p[sel_p]) - _q32(ch_t[sel_t])).abs().mean()
             l_e = (_q32(ce_p[sel_p]) - _q32(ce_t[sel_t])).abs().mean()
             l_diff = (_q32((ch_p - ce_p)[sel_p]) - _q32((ch_t - ce_t)[sel_t])).abs().mean()
-            return l_h + l_e + 0.8 * l_diff
+            l_sum = (_q32((ch_p + ce_p)[sel_p]) - _q32((ch_t + ce_t)[sel_t])).abs().mean()
+            return l_h + 1.15 * l_e + 0.7 * l_diff + 0.6 * l_sum
         return (ch_p.mean() - ch_t.mean()).abs() + (ce_p.mean() - ce_t.mean()).abs()
 
     @staticmethod
