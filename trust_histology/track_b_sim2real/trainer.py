@@ -1924,6 +1924,11 @@ class TrackBTrainer:
         self.gland_loss = DifferentiableBettiGlandLoss(topo_weight=0.25, enclosure_weight=0.50)
         self.match_loss = MATCHTopoConsistencyLoss()
         self.mvo_loss = MultiViewOverlapEquivarianceLoss()
+        self.real_np_self_loss = RealDomainNuclearSelfTrainingLoss(
+            temperature=0.75,
+            min_nuclear_frac=0.10,
+            max_nuclear_frac=0.26,
+        )
 
         # Wave-5 Real-Domain Modules (stored in OPTIONAL top-level checkpoint keys — ZERO keys added to panoptic_net!):
         # - Frozen Orthogonal Kaiko ViT-B/8 Projected R3GAN + 2-level HaarWaveletHFDiscriminator + PatchGAN-s1
@@ -2581,10 +2586,20 @@ class TrackBTrainer:
                 l_glass_np = torch.zeros((), device=self.device, dtype=torch.float32)
 
             if phase == 1:
+                l_np_self_dict = self.real_np_self_loss(
+                    out_real_a1,
+                    out_real_b,
+                    H_a_to_b,
+                    real_tho_a,
+                    m_real_tis_a,
+                    delta_heme_perp_a=d_heme_a,
+                )
+                l_real_np_self = 0.35 * l_np_self_dict["total"]
                 l_real_glass_vac = (
                     (1.0 - out_real_a1["ct_vacuity"].float()).pow(2) * m_real_glass_a
                 ).sum() / m_real_glass_a.sum().clamp(min=1.0)
             else:
+                l_real_np_self = torch.zeros((), device=self.device, dtype=torch.float32)
                 l_real_glass_vac = torch.zeros((), device=self.device, dtype=torch.float32)
 
             loss_real_tail = (
@@ -2595,6 +2610,7 @@ class TrackBTrainer:
                 + self.cfg.lambda_real_glass_lock * l_real_glass
                 + self.cfg.lambda_real_glass_np * l_glass_np
                 + self.cfg.lambda_real_glass_vacuity * l_real_glass_vac
+                + l_real_np_self
             )
 
         s2_mvo = float(l_mvo["mvo_total"].detach().item())

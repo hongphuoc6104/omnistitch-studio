@@ -206,11 +206,16 @@ def harmonize_unstained_input_torch(
     m_glass, _ = compute_local_clean_glass_mask(xf)
     d_heme = compute_mie_orthogonal_heme_excess(xf, magnification=magnification)
     lum = 0.299 * xf[:, 0:1] + 0.587 * xf[:, 1:2] + 0.114 * xf[:, 2:3]
+    # Wave-5.1: Preserve zero-mean local spatial Rayleigh-Mie chromatic dispersion (R - B high-pass,
+    # sigma=4.0 px): identically 0.0 on uniform patches (zero global slide WB cast shortcut), while
+    # retaining sub-crypt yellow-mucin vacuole vs cool slate-blue basement-membrane dispersion!
+    raw_rb = xf[:, 0:1] - xf[:, 2:3]
+    disp_rb = (raw_rb - apply_gaussian_blur(raw_rb, 4.0)).clamp(-0.20, 0.20)
     x_canon = torch.cat(
         [
-            (lum + 0.45 * d_heme).clamp(0.0, 1.0),
+            (lum + 0.50 * disp_rb + 0.45 * d_heme).clamp(0.0, 1.0),
             (lum - 0.85 * d_heme).clamp(0.0, 1.0),
-            (lum + 0.15 * d_heme).clamp(0.0, 1.0),
+            (lum - 0.50 * disp_rb + 0.15 * d_heme).clamp(0.0, 1.0),
         ],
         dim=1,
     )
@@ -298,11 +303,25 @@ def align_sim2real_contrast_hp_torch(
     hp_s = lum_s - apply_gaussian_blur(lum_s, 1.2)
     hp_s_std = torch.sqrt((hp_s.pow(2) * m_sim).sum(dim=(2, 3), keepdim=True) / ms_sum + 1e-6)
 
-    # Blend 50% toward real tissue contrast & HP scatter amplitude (bounded for numerical stability).
+    # Blend 50% toward real tissue contrast & HP scatter amplitude, plus stain-blind local R-B Mie dispersion.
     gain_c = (0.5 + 0.5 * (std_r / std_s.clamp(min=0.04))).clamp(0.85, 1.45)
     gain_hp = (0.5 * ((hp_r_std / hp_s_std.clamp(min=0.01)) - 1.0)).clamp(-0.20, 0.60)
     lum_adj = (mu_s + gain_c * (lum_s - mu_s) + gain_hp * hp_s) * (m_sim * has_tis) + lum_s * (1.0 - m_sim * has_tis)
-    out = lum_adj.clamp(0.0, 1.0).expand(-1, 3, -1, -1)
+    disp_r = (real[:, 0:1] - real[:, 2:3]) - apply_gaussian_blur(real[:, 0:1] - real[:, 2:3], 4.0)
+    disp_r_std = torch.sqrt((disp_r.pow(2) * m_real).sum() / mr_sum + 1e-6).clamp(0.008, 0.085)
+    disp_s = (sim[:, 0:1] - sim[:, 2:3]) - apply_gaussian_blur(sim[:, 0:1] - sim[:, 2:3], 4.0)
+    disp_s_std = torch.sqrt((disp_s.pow(2) * m_sim).sum(dim=(2, 3), keepdim=True) / ms_sum + 1e-6)
+    has_disp = (disp_s_std > 1e-3).float()
+    disp_gain = (0.5 + 0.5 * (disp_r_std / disp_s_std.clamp(min=0.005))).clamp(0.75, 1.85)
+    disp_adj = (disp_s * disp_gain * has_disp * m_sim * has_tis).clamp(-0.18, 0.18)
+    out = torch.cat(
+        [
+            (lum_adj + 0.50 * disp_adj).clamp(0.0, 1.0),
+            lum_adj.clamp(0.0, 1.0),
+            (lum_adj - 0.50 * disp_adj).clamp(0.0, 1.0),
+        ],
+        dim=1,
+    )
     return ste_uint8_sensor_barrier(out, training=False)
 
 
