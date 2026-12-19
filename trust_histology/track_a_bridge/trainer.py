@@ -20,6 +20,7 @@ Example Colab CLI:
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 import csv
 from dataclasses import asdict, dataclass
 import hashlib
@@ -505,7 +506,33 @@ def load_overlap_manifest(
     return parsed
 
 
+_WORKER_FRAME_CACHE: "OrderedDict[str, np.ndarray]" = OrderedDict()
+_WORKER_CACHE_BYTES: int = 0
+_WORKER_MAX_CACHE_BYTES: Optional[int] = None
+
+
+def _get_worker_max_cache_bytes() -> int:
+    global _WORKER_MAX_CACHE_BYTES
+    if _WORKER_MAX_CACHE_BYTES is None:
+        try:
+            import psutil
+
+            avail = int(psutil.virtual_memory().available)
+            # Budget up to 4% of available RAM per worker (<= 5 GiB/worker; 0 if < 12 GiB free)
+            _WORKER_MAX_CACHE_BYTES = min(5 * (1024 ** 3), int(avail * 0.04)) if avail >= 12 * (1024 ** 3) else 0
+        except Exception:
+            _WORKER_MAX_CACHE_BYTES = 0
+    return _WORKER_MAX_CACHE_BYTES
+
+
 def _read_rgb_uint8(path: Union[str, Path]) -> np.ndarray:
+    global _WORKER_CACHE_BYTES
+    key = str(path)
+    max_b = _get_worker_max_cache_bytes()
+    if max_b > 0 and key in _WORKER_FRAME_CACHE:
+        _WORKER_FRAME_CACHE.move_to_end(key)
+        return _WORKER_FRAME_CACHE[key]
+
     p = Path(path)
     if p.suffix.lower() in (".tif", ".tiff"):
         arr = tifffile.imread(str(p))
@@ -519,9 +546,18 @@ def _read_rgb_uint8(path: Union[str, Path]) -> np.ndarray:
         elif arr.dtype != np.uint8:
             scale = 255.0 if float(arr.max()) <= 1.5 else 1.0
             arr = np.clip(np.round(arr.astype(np.float32) * scale), 0, 255).astype(np.uint8)
-        return np.ascontiguousarray(arr)
-    with Image.open(str(p)) as im:
-        return np.ascontiguousarray(np.asarray(im.convert("RGB"), dtype=np.uint8))
+        out = np.ascontiguousarray(arr)
+    else:
+        with Image.open(str(p)) as im:
+            out = np.ascontiguousarray(np.asarray(im.convert("RGB"), dtype=np.uint8))
+
+    if max_b > 0 and out.nbytes <= max_b // 4:
+        while _WORKER_FRAME_CACHE and (_WORKER_CACHE_BYTES + out.nbytes > max_b):
+            _, old = _WORKER_FRAME_CACHE.popitem(last=False)
+            _WORKER_CACHE_BYTES = max(0, _WORKER_CACHE_BYTES - old.nbytes)
+        _WORKER_FRAME_CACHE[key] = out
+        _WORKER_CACHE_BYTES += out.nbytes
+    return out
 
 
 def _numpy_u8_to_m11(rgb_u8: np.ndarray) -> torch.Tensor:
@@ -1077,14 +1113,17 @@ class TrackATrainer:
                 )
                 self.overlap_source = "synthetic_fallback_empty_root"
 
-        loader = DataLoader(
-            ds,
-            batch_size=self.cfg.batch_size,
-            shuffle=True,
-            num_workers=self.cfg.num_workers,
-            drop_last=len(ds) >= self.cfg.batch_size,
-            pin_memory=(self.device.type == "cuda"),
-        )
+        loader_kwargs: Dict[str, Any] = {
+            "batch_size": self.cfg.batch_size,
+            "shuffle": True,
+            "num_workers": self.cfg.num_workers,
+            "drop_last": len(ds) >= self.cfg.batch_size,
+            "pin_memory": (self.device.type == "cuda"),
+        }
+        if self.cfg.num_workers > 0:
+            loader_kwargs["persistent_workers"] = True
+            loader_kwargs["prefetch_factor"] = 4
+        loader = DataLoader(ds, **loader_kwargs)
         # Fixed validation batch for consistent longitudinal tracking
         val_samples = [ds[i] for i in range(min(2, len(ds)))]
         val_batch = {

@@ -18,17 +18,23 @@ CLI Usage (Colab GPU or local `<3s` CPU smoke test):
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
+import concurrent.futures
 from dataclasses import asdict, dataclass
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import random
+import threading
 import time
 from typing import Dict, List, Optional, Set, Tuple
 
+os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
 import cv2
 import numpy as np
+import tifffile
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -107,6 +113,7 @@ def generate_procedural_gi_sample(
     c_e = np.zeros((h, w), dtype=np.float32)
     inst_map = np.zeros((h, w), dtype=np.int32)
     ct_map = np.zeros((h, w), dtype=np.int64)
+    hv_map = np.zeros((2, h, w), dtype=np.float32)
     gland_interior = np.zeros((h, w), dtype=np.float32)
     gland_lumen = np.zeros((h, w), dtype=np.float32)
     gland_wall = np.zeros((h, w), dtype=np.float32)
@@ -154,6 +161,12 @@ def generate_procedural_gi_sample(
                 inst_map[nd] = next_oid
                 ct_map[nd] = 1  # Epithelial
                 c_h[nd] = float(gen.uniform(0.75, 1.15))
+                xs_n = xx[nd]
+                ys_n = yy[nd]
+                dx = xs_n - float(xs_n.mean())
+                dy = ys_n - float(ys_n.mean())
+                hv_map[0, nd] = dx / max(float(np.abs(dx).max()), 1.0)
+                hv_map[1, nd] = dy / max(float(np.abs(dy).max()), 1.0)
                 next_oid += 1
 
     # Scatter lamina propria cells (lymphocytes=2, plasma=3, connective=4, rare neutrophil=5, eosinophil=6).
@@ -170,6 +183,12 @@ def generate_procedural_gi_sample(
             inst_map[nd] = next_oid
             ct_map[nd] = cls_id
             c_h[nd] = float(gen.uniform(0.70, 1.25))
+            xs_n = xx[nd]
+            ys_n = yy[nd]
+            dx = xs_n - float(xs_n.mean())
+            dy = ys_n - float(ys_n.mean())
+            hv_map[0, nd] = dx / max(float(np.abs(dx).max()), 1.0)
+            hv_map[1, nd] = dy / max(float(np.abs(dy).max()), 1.0)
             if cls_id == 6:  # Eosinophil cytoplasmic ring
                 ring = ((yy - ny) ** 2 + (xx - nx) ** 2 <= (nr + 1.8) ** 2) & (~nd) & (tissue > 0.5)
                 c_e[ring] = np.maximum(c_e[ring], 0.92)
@@ -182,7 +201,6 @@ def generate_procedural_gi_sample(
     he_np = he_rgb.squeeze(0).numpy()  # (3, H, W)
 
     np_mask = (inst_map > 0).astype(np.float32)[None, ...]
-    hv_map = _compute_hv_maps(inst_map)
     gland_3ch = np.stack([gland_interior, gland_lumen, gland_wall], axis=0).astype(np.float32)
 
     return {
@@ -194,6 +212,96 @@ def generate_procedural_gi_sample(
         "gland_mask": gland_3ch,
         "tissue_mask": tissue[None, ...],
     }
+
+
+class _BoundedUInt8FrameCache:
+    """Thread-safe bounded LRU `uint8` RGB frame cache eliminating repetitive TIFF decoding."""
+
+    def __init__(self, max_bytes: Optional[int] = None) -> None:
+        if max_bytes is None:
+            try:
+                import psutil
+
+                avail = int(psutil.virtual_memory().available)
+                max_bytes = min(30 * (1024 ** 3), int(avail * 0.22)) if avail >= 24 * (1024 ** 3) else 0
+            except Exception:
+                max_bytes = 0
+        self.max_bytes = int(max(0, max_bytes))
+        self.used_bytes = 0
+        self._lock = threading.Lock()
+        self._store: "OrderedDict[str, np.ndarray]" = OrderedDict()
+
+    def get_rgb_u8(self, path: Path) -> np.ndarray:
+        key = str(path)
+        if self.max_bytes > 0:
+            with self._lock:
+                hit = self._store.get(key)
+                if hit is not None:
+                    self._store.move_to_end(key)
+                    return hit
+
+        if path.suffix.lower() in (".tif", ".tiff"):
+            try:
+                arr = tifffile.imread(key)
+                if arr.ndim == 2:
+                    arr = np.repeat(arr[..., None], 3, axis=-1)
+                elif arr.ndim == 3 and arr.shape[0] in (3, 4) and arr.shape[-1] not in (3, 4):
+                    arr = np.transpose(arr, (1, 2, 0))
+                arr = arr[..., :3]
+                if arr.dtype == np.uint16:
+                    arr = (arr >> 8).astype(np.uint8)
+                elif arr.dtype != np.uint8:
+                    arr = np.clip(arr, 0, 255).astype(np.uint8)
+                rgb = np.ascontiguousarray(arr)
+            except Exception:
+                bgr = cv2.imread(key, cv2.IMREAD_COLOR)
+                if bgr is None:
+                    raise FileNotFoundError(f"Could not read image: {path}")
+                rgb = np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+        else:
+            bgr = cv2.imread(key, cv2.IMREAD_COLOR)
+            if bgr is None:
+                raise FileNotFoundError(f"Could not read image: {path}")
+            rgb = np.ascontiguousarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+
+        if self.max_bytes > 0 and rgb.nbytes <= self.max_bytes // 4:
+            with self._lock:
+                if key not in self._store:
+                    while self._store and (self.used_bytes + rgb.nbytes > self.max_bytes):
+                        _, old = self._store.popitem(last=False)
+                        self.used_bytes = max(0, self.used_bytes - old.nbytes)
+                    self._store[key] = rgb
+                    self.used_bytes += rgb.nbytes
+        return rgb
+
+
+def _load_crop_normalized_rgb01_fast(
+    path: Path,
+    patch_size: int,
+    seed_val: int,
+    cache: _BoundedUInt8FrameCache,
+    normalize_2688_to_3840: bool = True,
+) -> np.ndarray:
+    """Fast crop-before-resize `(C, H, W)` float32 in `[0, 1]` matching `_load_image_normalized_rgb01` scale."""
+    rgb = cache.get_rgb_u8(path)
+    h, w = rgb.shape[:2]
+    rng_local = np.random.default_rng(seed_val)
+    if normalize_2688_to_3840 and (h, w) == (1512, 2688):
+        # Equivalent FOV crop at native 2688x1512 (7/10 of 3840x2160), resizing only the small crop!
+        src_ps = max(8, int(round(patch_size * (1512.0 / 2160.0))))
+        y0 = int(rng_local.integers(0, max(1, h - src_ps + 1)))
+        x0 = int(rng_local.integers(0, max(1, w - src_ps + 1)))
+        sub = rgb[y0 : y0 + src_ps, x0 : x0 + src_ps]
+        crop_u8 = cv2.resize(sub, (patch_size, patch_size), interpolation=cv2.INTER_CUBIC)
+    else:
+        if h < patch_size or w < patch_size:
+            rgb = cv2.resize(rgb, (max(w, patch_size), max(h, patch_size)), interpolation=cv2.INTER_CUBIC)
+            h, w = rgb.shape[:2]
+        y0 = int(rng_local.integers(0, h - patch_size + 1))
+        x0 = int(rng_local.integers(0, w - patch_size + 1))
+        crop_u8 = rgb[y0 : y0 + patch_size, x0 : x0 + patch_size]
+    chw = np.transpose(crop_u8.astype(np.float32) * (1.0 / 255.0), (2, 0, 1))
+    return np.ascontiguousarray(np.clip(chw, 0.0, 1.0))
 
 
 def _load_image_normalized_rgb01(path: Path, normalize_2688_to_3840: bool = True) -> np.ndarray:
@@ -272,6 +380,8 @@ class RealCTUMPDiskSampler:
         self.rng = np.random.default_rng(seed)
         self.tho_paths: List[Path] = []
         self.he_paths: List[Path] = []
+        self._cache = _BoundedUInt8FrameCache()
+        self._pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
 
         allowed_hashes: Optional[Set[str]] = None
         if manifest_path is not None and Path(manifest_path).exists():
@@ -321,18 +431,65 @@ class RealCTUMPDiskSampler:
     def sample_batch(self, batch_size: int, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor]:
         if not self.has_real_data:
             raise RuntimeError("No real CTUMP files discovered in data_root.")
-        tho_list, he_list = [], []
-        for _ in range(batch_size):
-            tp = self.tho_paths[int(self.rng.integers(0, len(self.tho_paths)))]
-            hp = self.he_paths[int(self.rng.integers(0, len(self.he_paths)))]
-            t_img = _random_crop_hwc(_load_image_normalized_rgb01(tp), self.patch_size, self.rng)
-            h_img = _random_crop_hwc(_load_image_normalized_rgb01(hp), self.patch_size, self.rng)
-            tho_list.append(np.transpose(t_img, (2, 0, 1)))
-            he_list.append(np.transpose(h_img, (2, 0, 1)))
-        return (
-            torch.from_numpy(np.stack(tho_list, axis=0)).to(device=device, dtype=torch.float32),
-            torch.from_numpy(np.stack(he_list, axis=0)).to(device=device, dtype=torch.float32),
-        )
+        t_idx = self.rng.integers(0, len(self.tho_paths), size=batch_size)
+        h_idx = self.rng.integers(0, len(self.he_paths), size=batch_size)
+        t_seeds = self.rng.integers(0, 2**31 - 1, size=batch_size)
+        h_seeds = self.rng.integers(0, 2**31 - 1, size=batch_size)
+
+        if batch_size >= 4:
+            if self._pool is None:
+                n_w = min(10, max(2, os.cpu_count() or 4))
+                self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=n_w)
+            t_futs = [
+                self._pool.submit(
+                    _load_crop_normalized_rgb01_fast,
+                    self.tho_paths[int(t_idx[i])],
+                    self.patch_size,
+                    int(t_seeds[i]),
+                    self._cache,
+                )
+                for i in range(batch_size)
+            ]
+            h_futs = [
+                self._pool.submit(
+                    _load_crop_normalized_rgb01_fast,
+                    self.he_paths[int(h_idx[i])],
+                    self.patch_size,
+                    int(h_seeds[i]),
+                    self._cache,
+                )
+                for i in range(batch_size)
+            ]
+            tho_arr = np.stack([f.result() for f in t_futs], axis=0)
+            he_arr = np.stack([f.result() for f in h_futs], axis=0)
+        else:
+            tho_arr = np.stack(
+                [
+                    _load_crop_normalized_rgb01_fast(
+                        self.tho_paths[int(t_idx[i])], self.patch_size, int(t_seeds[i]), self._cache
+                    )
+                    for i in range(batch_size)
+                ],
+                axis=0,
+            )
+            he_arr = np.stack(
+                [
+                    _load_crop_normalized_rgb01_fast(
+                        self.he_paths[int(h_idx[i])], self.patch_size, int(h_seeds[i]), self._cache
+                    )
+                    for i in range(batch_size)
+                ],
+                axis=0,
+            )
+
+        t_t = torch.from_numpy(tho_arr)
+        h_t = torch.from_numpy(he_arr)
+        if device.type == "cuda":
+            return (
+                t_t.pin_memory().to(device=device, dtype=torch.float32, non_blocking=True),
+                h_t.pin_memory().to(device=device, dtype=torch.float32, non_blocking=True),
+            )
+        return t_t.to(device=device, dtype=torch.float32), h_t.to(device=device, dtype=torch.float32)
 
 
 @dataclass
@@ -349,6 +506,7 @@ class TrackBConfig:
     stage2_iters: int = 10000
     lr_stage1: float = 2e-4
     lr_stage2: float = 1e-4
+    log_every: int = 25
     save_every: int = 500
     neg_control_prob: float = 0.15
     target_mpp: float = 0.65
@@ -368,7 +526,11 @@ class TrackBTrainer:
         self.cfg = cfg
         set_deterministic_seed(cfg.seed)
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if self.device.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
         self.rng = np.random.default_rng(cfg.seed)
+        self._proc_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
         self.out_dir = Path(cfg.out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -461,18 +623,43 @@ class TrackBTrainer:
         return torch.amp.autocast(device_type=self.device.type, enabled=False)
 
     def _sample_labeled_gi_batch(self, batch_size: int) -> Dict[str, torch.Tensor]:
-        items = [
-            generate_procedural_gi_sample(self.cfg.patch_size, self.cfg.magnification, self.rng)
-            for _ in range(batch_size)
-        ]
+        seeds = self.rng.integers(0, 2**31 - 1, size=batch_size)
+        if batch_size >= 6 and self.device.type == "cuda":
+            if self._proc_pool is None:
+                n_w = min(10, max(2, os.cpu_count() or 4))
+                self._proc_pool = concurrent.futures.ThreadPoolExecutor(max_workers=n_w)
+            futs = [
+                self._proc_pool.submit(
+                    generate_procedural_gi_sample,
+                    self.cfg.patch_size,
+                    self.cfg.magnification,
+                    np.random.default_rng(int(s)),
+                )
+                for s in seeds
+            ]
+            items = [f.result() for f in futs]
+        else:
+            items = [
+                generate_procedural_gi_sample(
+                    self.cfg.patch_size, self.cfg.magnification, np.random.default_rng(int(s))
+                )
+                for s in seeds
+            ]
+
+        def _to_dev(arr: np.ndarray) -> torch.Tensor:
+            t = torch.from_numpy(arr)
+            if self.device.type == "cuda":
+                return t.pin_memory().to(self.device, non_blocking=True)
+            return t.to(self.device)
+
         return {
-            "he_rgb_01": torch.from_numpy(np.stack([x["he_rgb_01"] for x in items])).to(self.device),
+            "he_rgb_01": _to_dev(np.stack([x["he_rgb_01"] for x in items])),
             "inst_map": np.stack([x["inst_map"] for x in items]),
-            "np_mask": torch.from_numpy(np.stack([x["np_mask"] for x in items])).to(self.device),
-            "hv_map": torch.from_numpy(np.stack([x["hv_map"] for x in items])).to(self.device),
-            "ct_label": torch.from_numpy(np.stack([x["ct_label"] for x in items])).to(self.device),
-            "gland_mask": torch.from_numpy(np.stack([x["gland_mask"] for x in items])).to(self.device),
-            "tissue_mask": torch.from_numpy(np.stack([x["tissue_mask"] for x in items])).to(self.device),
+            "np_mask": _to_dev(np.stack([x["np_mask"] for x in items])),
+            "hv_map": _to_dev(np.stack([x["hv_map"] for x in items])),
+            "ct_label": _to_dev(np.stack([x["ct_label"] for x in items])),
+            "gland_mask": _to_dev(np.stack([x["gland_mask"] for x in items])),
+            "tissue_mask": _to_dev(np.stack([x["tissue_mask"] for x in items])),
         }
 
     def _sample_real_ctump_batch(self, batch_size: int) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -749,25 +936,26 @@ class TrackBTrainer:
         last_s1: Dict[str, float] = {}
         last_s2: Dict[str, float] = {}
 
+        log_ev = max(1, min(self.cfg.log_every, self.cfg.save_every))
         with log_path.open("a", encoding="utf-8") as log_f:
             if not self.stage1_done:
                 for step in range(self.cfg.stage1_iters):
                     last_s1 = self.train_stage1_step()
-                    if (step + 1) == 1 or (step + 1) % max(1, self.cfg.save_every) == 0 or (step + 1) == self.cfg.stage1_iters:
-                        rec = {"stage": 1, "step": step + 1, **last_s1}
+                    if (step + 1) == 1 or (step + 1) % log_ev == 0 or (step + 1) == self.cfg.stage1_iters:
+                        rec = {"stage": 1, "step": step + 1, "elapsed_sec": round(time.time() - t0, 2), **last_s1}
                         log_f.write(json.dumps(rec) + "\n")
                         log_f.flush()
                 self.stage1_done = True
 
             for step in range(self.start_stage2_step, self.cfg.stage2_iters):
                 last_s2 = self.train_stage2_step(step, self.cfg.stage2_iters)
-                if (step + 1) == 1 or (step + 1) % max(1, self.cfg.save_every) == 0 or (step + 1) == self.cfg.stage2_iters:
-                    rec = {"stage": 2, "step": step + 1, **last_s2}
+                if (step + 1) == 1 or (step + 1) % log_ev == 0 or (step + 1) == self.cfg.stage2_iters:
+                    rec = {"stage": 2, "step": step + 1, "elapsed_sec": round(time.time() - t0, 2), **last_s2}
                     log_f.write(json.dumps(rec) + "\n")
                     log_f.flush()
-                    if (step + 1) % max(1, self.cfg.save_every) == 0:
-                        self.save_checkpoint(f"step_{step + 1}", stage1_done=True, stage2_step=step + 1)
-                        self._save_preview_grid(f"step_{step + 1}")
+                if (step + 1) % max(1, self.cfg.save_every) == 0:
+                    self.save_checkpoint(f"step_{step + 1}", stage1_done=True, stage2_step=step + 1)
+                    self._save_preview_grid(f"step_{step + 1}")
 
         val_snap = self.evaluate_validation_snapshot()
         ckpt = self.save_checkpoint("final", stage1_done=True, stage2_step=self.cfg.stage2_iters)
@@ -798,8 +986,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--patch-size", type=int, default=256)
     p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--base-ch", type=int, default=32)
+    p.add_argument("--degrad-hidden", type=int, default=48)
     p.add_argument("--stage1-iters", type=int, default=2000)
     p.add_argument("--iters", type=int, default=10000, help="Stage-2 joint closed-loop iterations")
+    p.add_argument("--log-every", type=int, default=25)
     p.add_argument("--save-every", type=int, default=500)
     p.add_argument("--resume", type=str, default=None, help="Checkpoint path or 'auto' to resume from out-dir")
     p.add_argument("--seed", type=int, default=2026)
@@ -834,8 +1024,10 @@ def main(argv: Optional[List[str]] = None) -> Dict[str, object]:
             patch_size=args.patch_size,
             batch_size=args.batch_size,
             base_ch=args.base_ch,
+            degrad_hidden=args.degrad_hidden,
             stage1_iters=args.stage1_iters,
             stage2_iters=args.iters,
+            log_every=args.log_every,
             save_every=args.save_every,
             data_root=args.data_root,
             manifest_path=args.manifest,

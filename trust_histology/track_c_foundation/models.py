@@ -750,5 +750,5 @@ class FrozenPFMTeacherEnsemble(nn.Module):
                 feat = feat[:, 0, :]
             elif feat.ndim == 4:
                 feat = feat.mean(dim=(2, 3))
-            outputs[key] = feat.detach()
+            outputs[key] = feat.float().detach()
         return outputs

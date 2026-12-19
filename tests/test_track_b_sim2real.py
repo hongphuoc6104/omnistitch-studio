@@ -13,8 +13,10 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
+import tifffile
 import torch
 
 # Support execution both standalone in staging/track_b/ AND integrated in trust_histology/tests/.
@@ -63,6 +65,9 @@ run_steganography_audit = _tb_optics.run_steganography_audit
 
 TrackBConfig = _tb_trainer.TrackBConfig
 TrackBTrainer = _tb_trainer.TrackBTrainer
+_BoundedUInt8FrameCache = _tb_trainer._BoundedUInt8FrameCache
+_compute_hv_maps = _tb_trainer._compute_hv_maps
+_load_crop_normalized_rgb01_fast = _tb_trainer._load_crop_normalized_rgb01_fast
 generate_procedural_gi_sample = _tb_trainer.generate_procedural_gi_sample
 
 
@@ -310,6 +315,58 @@ class TestTrackBSim2Real(unittest.TestCase):
             self.assertGreaterEqual(len(metrics_lines), 4)
             first_rec = json.loads(metrics_lines[0])
             self.assertEqual(first_rec["stage"], 1)
+
+    def test_vectorized_hv_map_matches_reference(self) -> None:
+        """Inline vectorized `hv_map` in `generate_procedural_gi_sample` must match `_compute_hv_maps`."""
+        for ps, seed in ((64, 17), (128, 2026)):
+            sample = generate_procedural_gi_sample(
+                patch_size=ps,
+                magnification="10X",
+                rng=np.random.default_rng(seed),
+            )
+            ref_hv = _compute_hv_maps(sample["inst_map"])
+            self.assertGreater(int((sample["inst_map"] > 0).sum()), 0)
+            self.assertEqual(sample["hv_map"].shape, ref_hv.shape)
+            self.assertEqual(sample["hv_map"].dtype, np.float32)
+            self.assertLess(float(np.abs(sample["hv_map"] - ref_hv).max()), 1e-5)
+
+    def test_fast_crop_2688x1512_hits_bounded_frame_cache(self) -> None:
+        """`_load_crop_normalized_rgb01_fast` returns valid `[0, 1]` float32 CHW crops & hits cache."""
+        with tempfile.TemporaryDirectory() as tmp:
+            frame_path = Path(tmp) / "frame_2688x1512.tif"
+            rng = np.random.default_rng(2026)
+            arr = rng.integers(0, 256, size=(1512, 2688, 3), dtype=np.uint8)
+            tifffile.imwrite(str(frame_path), arr)
+
+            cache = _BoundedUInt8FrameCache(max_bytes=64 * 1024 * 1024)
+            crop1 = _load_crop_normalized_rgb01_fast(
+                frame_path,
+                patch_size=128,
+                seed_val=123,
+                cache=cache,
+                normalize_2688_to_3840=True,
+            )
+            self.assertEqual(crop1.shape, (3, 128, 128))
+            self.assertEqual(crop1.dtype, np.float32)
+            self.assertTrue(crop1.flags["C_CONTIGUOUS"])
+            self.assertTrue(bool(np.all(np.isfinite(crop1))))
+            self.assertGreaterEqual(float(crop1.min()), 0.0)
+            self.assertLessEqual(float(crop1.max()), 1.0)
+            self.assertIn(str(frame_path), cache._store)
+            self.assertEqual(cache.used_bytes, arr.nbytes)
+
+            with mock.patch.object(
+                tifffile, "imread", side_effect=AssertionError("Unexpected disk read on cache hit")
+            ):
+                crop2 = _load_crop_normalized_rgb01_fast(
+                    frame_path,
+                    patch_size=128,
+                    seed_val=123,
+                    cache=cache,
+                    normalize_2688_to_3840=True,
+                )
+            self.assertTrue(np.array_equal(crop1, crop2))
+            self.assertEqual(cache.used_bytes, arr.nbytes)
 
 
 if __name__ == "__main__":

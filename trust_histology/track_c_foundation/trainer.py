@@ -17,6 +17,8 @@ Supports:
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
+import concurrent.futures
 from dataclasses import asdict, dataclass
 import hashlib
 import json
@@ -24,11 +26,13 @@ import os
 from pathlib import Path
 import random
 import re
+import threading
 import time
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 from PIL import Image
+import tifffile
 import torch
 import torch.nn.functional as F
 
@@ -160,6 +164,64 @@ def sample_projective_homography_3x3(
     return torch.stack(mats, dim=0)
 
 
+class _TrackCBoundedUInt8Cache:
+    """Thread-safe bounded LRU `uint8` RGB frame cache for high-core GPU hosts."""
+
+    def __init__(self, enabled: bool = True) -> None:
+        max_bytes = 0
+        if enabled:
+            try:
+                import psutil
+
+                avail = int(psutil.virtual_memory().available)
+                max_bytes = min(48 * (1024 ** 3), int(avail * 0.28)) if avail >= 24 * (1024 ** 3) else 0
+            except Exception:
+                max_bytes = 0
+        self.max_bytes = int(max(0, max_bytes))
+        self.used_bytes = 0
+        self._lock = threading.Lock()
+        self._store: "OrderedDict[str, np.ndarray]" = OrderedDict()
+
+    def get_rgb_u8(self, path: Path) -> np.ndarray:
+        key = str(path)
+        if self.max_bytes > 0:
+            with self._lock:
+                hit = self._store.get(key)
+                if hit is not None:
+                    self._store.move_to_end(key)
+                    return hit
+
+        if path.suffix.lower() in (".tif", ".tiff"):
+            try:
+                arr = tifffile.imread(key)
+                if arr.ndim == 2:
+                    arr = np.repeat(arr[..., None], 3, axis=-1)
+                elif arr.ndim == 3 and arr.shape[0] in (3, 4) and arr.shape[-1] not in (3, 4):
+                    arr = np.transpose(arr, (1, 2, 0))
+                arr = arr[..., :3]
+                if arr.dtype == np.uint16:
+                    arr = (arr >> 8).astype(np.uint8)
+                elif arr.dtype != np.uint8:
+                    arr = np.clip(arr, 0, 255).astype(np.uint8)
+                rgb = np.ascontiguousarray(arr)
+            except Exception:
+                with Image.open(path) as im:
+                    rgb = np.ascontiguousarray(np.asarray(im.convert("RGB"), dtype=np.uint8))
+        else:
+            with Image.open(path) as im:
+                rgb = np.ascontiguousarray(np.asarray(im.convert("RGB"), dtype=np.uint8))
+
+        if self.max_bytes > 0 and rgb.nbytes <= self.max_bytes // 4:
+            with self._lock:
+                if key not in self._store:
+                    while self._store and (self.used_bytes + rgb.nbytes > self.max_bytes):
+                        _, old = self._store.popitem(last=False)
+                        self.used_bytes = max(0, self.used_bytes - old.nbytes)
+                    self._store[key] = rgb
+                    self.used_bytes += rgb.nbytes
+        return rgb
+
+
 class _DirectoryOrSyntheticBatchSource:
     """Zero-leakage batch sampler supporting real CTUMP/GI folders or synthetic `--smoke-test`."""
 
@@ -169,6 +231,8 @@ class _DirectoryOrSyntheticBatchSource:
         self.unstained_files: List[Tuple[Path, str]] = []
         self.he_files: List[Tuple[Path, str]] = []
         self.overlap_records: List[Dict[str, object]] = []
+        self._cache = _TrackCBoundedUInt8Cache(enabled=(not cfg.smoke_test))
+        self._pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
 
         if not cfg.smoke_test and cfg.data_root and Path(cfg.data_root).is_dir():
             self._discover_files(Path(cfg.data_root), cfg.patient_manifest, split)
@@ -238,18 +302,45 @@ class _DirectoryOrSyntheticBatchSource:
                     else:
                         self.unstained_files.append((fpath, pat_token))
 
+    def _load_random_crop_np(self, path: Path, crop_size: int, seed_val: int) -> np.ndarray:
+        rgb = self._cache.get_rgb_u8(path)
+        h, w = rgb.shape[:2]
+        if w < crop_size or h < crop_size:
+            im = Image.fromarray(rgb).resize((max(w, crop_size), max(h, crop_size)), Image.Resampling.BILINEAR)
+            rgb = np.asarray(im, dtype=np.uint8)
+            h, w = rgb.shape[:2]
+        rng_l = np.random.default_rng(seed_val)
+        x0 = int(rng_l.integers(0, w - crop_size + 1))
+        y0 = int(rng_l.integers(0, h - crop_size + 1))
+        crop = rgb[y0 : y0 + crop_size, x0 : x0 + crop_size]
+        return np.ascontiguousarray(np.transpose(crop.astype(np.float32) * (1.0 / 255.0), (2, 0, 1)))
+
     def _load_random_crop(self, path: Path, crop_size: int) -> torch.Tensor:
-        with Image.open(path) as im:
-            rgb = im.convert("RGB")
-            w, h = rgb.size
-            if w < crop_size or h < crop_size:
-                rgb = rgb.resize((max(w, crop_size), max(h, crop_size)), Image.Resampling.BILINEAR)
-                w, h = rgb.size
-            x0 = random.randint(0, w - crop_size)
-            y0 = random.randint(0, h - crop_size)
-            crop = rgb.crop((x0, y0, x0 + crop_size, y0 + crop_size))
-            arr = np.asarray(crop, dtype=np.float32) / 255.0
-        return torch.from_numpy(arr).permute(2, 0, 1).contiguous()
+        arr = self._load_random_crop_np(path, crop_size, random.randint(0, 2**31 - 1))
+        return torch.from_numpy(arr)
+
+    def _sample_crops_parallel(
+        self, chosen: Sequence[Tuple[Path, str]], crop_size: int, device: torch.device
+    ) -> torch.Tensor:
+        seeds = [random.randint(0, 2**31 - 1) for _ in chosen]
+        if len(chosen) >= 6 and not self.cfg.smoke_test:
+            if self._pool is None:
+                n_w = min(20, max(2, os.cpu_count() or 4))
+                self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=n_w)
+            futs = [
+                self._pool.submit(self._load_random_crop_np, p, crop_size, s)
+                for (p, _), s in zip(chosen, seeds)
+            ]
+            batch_np = np.stack([f.result() for f in futs], axis=0)
+        else:
+            batch_np = np.stack(
+                [self._load_random_crop_np(p, crop_size, s) for (p, _), s in zip(chosen, seeds)],
+                axis=0,
+            )
+        t = torch.from_numpy(batch_np)
+        if device.type == "cuda":
+            return t.pin_memory().to(device, non_blocking=True)
+        return t.to(device)
 
     def next_batch(self, device: torch.device) -> Dict[str, object]:
         bsz = int(self.cfg.batch_size)
@@ -257,9 +348,7 @@ class _DirectoryOrSyntheticBatchSource:
 
         if self.he_files:
             chosen_he = [random.choice(self.he_files) for _ in range(bsz)]
-            he_crops = torch.stack([self._load_random_crop(p, csz) for p, _ in chosen_he], dim=0).to(
-                device
-            )
+            he_crops = self._sample_crops_parallel(chosen_he, csz, device)
             pat_ids = [pat for _, pat in chosen_he]
         else:
             # Structured synthetic H&E histological phantom for CPU `--smoke-test`
@@ -296,9 +385,7 @@ class _DirectoryOrSyntheticBatchSource:
         serial_dry: Optional[torch.Tensor] = None
         if self.unstained_files:
             chosen_u = [random.choice(self.unstained_files) for _ in range(bsz)]
-            serial_dry = torch.stack(
-                [self._load_random_crop(p, csz) for p, _ in chosen_u], dim=0
-            ).to(device)
+            serial_dry = self._sample_crops_parallel(chosen_u, csz, device)
 
         return {
             "he_crops": he_crops,
@@ -317,6 +404,9 @@ class TrackCTrainer:
         self.cfg = cfg
         set_deterministic_seed(cfg.seed)
         self.device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if self.device.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
 
         use_pretrained = bool(cfg.pretrained_teachers and not cfg.smoke_test)
         self.teachers = FrozenPFMTeacherEnsemble(
@@ -416,7 +506,11 @@ class TrackCTrainer:
                 h_3x3: torch.Tensor = batch["homography_3x3"]  # type: ignore[assignment]
                 pat_ids: List[str] = batch["patient_ids"]  # type: ignore[assignment]
 
-                with torch.no_grad():
+                with torch.no_grad(), torch.amp.autocast(
+                    device_type=self.device.type,
+                    dtype=amp_dtype,
+                    enabled=use_amp,
+                ):
                     teacher_targets = self.teachers(he_crops)
 
                 self.optimizer.zero_grad(set_to_none=True)
@@ -505,9 +599,16 @@ class TrackCTrainer:
             dry_b: torch.Tensor = batch["dry_view_b"]  # type: ignore[assignment]
             pat_ids: List[str] = batch["patient_ids"]  # type: ignore[assignment]
 
-            t_targets = self.teachers(he_crops)
-            out_a = self.student(dry_a)
-            out_b = self.student(dry_b)
+            use_amp_val = self.device.type == "cuda" and torch.cuda.is_bf16_supported()
+            amp_dtype_val = torch.bfloat16 if use_amp_val else torch.float32
+            with torch.amp.autocast(
+                device_type=self.device.type,
+                dtype=amp_dtype_val,
+                enabled=use_amp_val,
+            ):
+                t_targets = self.teachers(he_crops)
+                out_a = self.student(dry_a)
+                out_b = self.student(dry_b)
 
             z_a_all.append(out_a["z_raw"].float().cpu())  # type: ignore[union-attr]
             z_b_all.append(out_b["z_raw"].float().cpu())  # type: ignore[union-attr]

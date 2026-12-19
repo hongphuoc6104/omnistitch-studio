@@ -14,9 +14,11 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 from PIL import Image
+import tifffile
 import torch
 
 try:
@@ -36,6 +38,9 @@ try:
         render_cividis_deferral_contour,
         warp_tensor_homography_3x3,
     )
+    from trust_histology.track_c_foundation.trainer import (  # type: ignore[import-not-found]
+        _TrackCBoundedUInt8Cache,
+    )
 except ImportError:
     from track_c_foundation import (
         CIVIDIS_CONTOUR_RGB_UINT8,
@@ -53,6 +58,7 @@ except ImportError:
         render_cividis_deferral_contour,
         warp_tensor_homography_3x3,
     )
+    from track_c_foundation.trainer import _TrackCBoundedUInt8Cache
 
 
 class TestTrackCFoundation(unittest.TestCase):
@@ -321,6 +327,55 @@ class TestTrackCFoundation(unittest.TestCase):
                 int(res["conformal_summary"]["num_calibration_patients"]),  # type: ignore[index]
                 1,
             )
+
+    def test_track_c_bounded_uint8_cache_hit_and_eviction(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            rng = np.random.default_rng(2026)
+            paths = []
+            arrays = []
+            for idx in range(5):
+                p = tmp / f"tile_{idx}.tif"
+                arr = rng.integers(0, 256, size=(32, 32, 3), dtype=np.uint8)
+                tifffile.imwrite(str(p), arr)
+                paths.append(p)
+                arrays.append(arr)
+
+            frame_bytes = arrays[0].nbytes
+            cache = _TrackCBoundedUInt8Cache(enabled=False)
+            cache.max_bytes = 4 * frame_bytes
+
+            # Load 4 frames -> fills exact budget
+            for idx in range(4):
+                got = cache.get_rgb_u8(paths[idx])
+                self.assertTrue(np.array_equal(got, arrays[idx]))
+            self.assertEqual(cache.used_bytes, 4 * frame_bytes)
+            self.assertEqual(len(cache._store), 4)
+
+            # Touch tile_0 so tile_1 becomes the least-recently-used entry, verifying cache hit
+            with mock.patch.object(
+                tifffile, "imread", side_effect=AssertionError("Unexpected disk read on cache hit")
+            ):
+                hit0 = cache.get_rgb_u8(paths[0])
+            self.assertTrue(np.array_equal(hit0, arrays[0]))
+
+            # Load tile_4 -> evicts tile_1 while staying strictly within max_bytes
+            got4 = cache.get_rgb_u8(paths[4])
+            self.assertTrue(np.array_equal(got4, arrays[4]))
+            self.assertLessEqual(cache.used_bytes, cache.max_bytes)
+            self.assertEqual(len(cache._store), 4)
+            self.assertIn(str(paths[0]), cache._store)
+            self.assertIn(str(paths[4]), cache._store)
+            self.assertNotIn(str(paths[1]), cache._store)
+
+            # Oversized frame (> max_bytes // 4) is returned without entering cache or exceeding budget
+            big_path = tmp / "oversized.tif"
+            big_arr = rng.integers(0, 256, size=(64, 64, 3), dtype=np.uint8)
+            tifffile.imwrite(str(big_path), big_arr)
+            got_big = cache.get_rgb_u8(big_path)
+            self.assertTrue(np.array_equal(got_big, big_arr))
+            self.assertNotIn(str(big_path), cache._store)
+            self.assertLessEqual(cache.used_bytes, cache.max_bytes)
 
 
 if __name__ == "__main__":
