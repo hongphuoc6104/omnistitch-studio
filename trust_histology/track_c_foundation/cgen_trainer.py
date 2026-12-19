@@ -1482,10 +1482,12 @@ class DryBridgeCGenTrainer:
                     self.save_checkpoint(out_dir / "ckpt_lp_final.pt")
 
                 if (
-                    self.step_count == total_steps
+                    self.step_count == 600
+                    or self.step_count == total_steps
                     or self.step_count % max(1, self.cfg.save_every) == 0
                 ):
                     self.save_checkpoint(out_dir / "checkpoint_latest.pt")
+                    self._save_val_preview_png(val_source, out_dir, self.step_count)
 
         # Phase 3: BN-Free Layer-Selective WiSE-FT blend (`theta_HYBRID_FINAL`)
         ft_sd = OrderedDict(
@@ -1514,6 +1516,7 @@ class DryBridgeCGenTrainer:
 
         # Quick Phase-3 LOPO-CRC calibration summary on validation source
         val_summary = self._run_phase3_conformal_eval(val_source, wiseft_sd, out_dir)
+        self._save_val_preview_png(val_source, out_dir, self.step_count, state_override=wiseft_sd, tag="wiseft_final")
         return {
             "final_step": int(self.step_count),
             "device": str(self.device),
@@ -1523,6 +1526,53 @@ class DryBridgeCGenTrainer:
             "wiseft_checkpoint": str(wiseft_path),
             "conformal_summary": val_summary,
         }
+
+    @torch.no_grad()
+    def _save_val_preview_png(
+        self,
+        val_source: _DirectoryOrSyntheticBatchSource,
+        out_dir: Path,
+        step: int,
+        state_override: Optional[Mapping[str, torch.Tensor]] = None,
+        tag: Optional[str] = None,
+    ) -> Optional[Path]:
+        try:
+            import cv2  # type: ignore
+        except Exception:
+            return None
+        orig_sd = OrderedDict((k, v.detach().clone()) for k, v in self.model.state_dict().items())
+        was_train = self.model.training
+        use_sd = state_override if state_override is not None else (self.ema.shadow if self.ema.initialized else None)
+        if use_sd is not None:
+            self.model.load_state_dict(use_sd, strict=True)
+        self.model.eval()
+        try:
+            batch = val_source.next_batch(self.device)
+            ua: torch.Tensor = batch["dry_view_a"][:4]  # type: ignore[assignment]
+            out = self.model(ua, input_range="01", i0_mode="clinical_wb")
+            he_01 = out["rgb_wb_01"].clamp(0.0, 1.0).cpu().permute(0, 2, 3, 1).numpy()
+            un_01 = ua.clamp(0.0, 1.0).cpu().permute(0, 2, 3, 1).numpy()
+            vod = out["var_od_total"][:, 0].float().cpu().numpy()
+            rows = []
+            for i in range(un_01.shape[0]):
+                u_bgr = cv2.cvtColor((un_01[i] * 255.0).round().astype(np.uint8), cv2.COLOR_RGB2BGR)
+                h_bgr = cv2.cvtColor((he_01[i] * 255.0).round().astype(np.uint8), cv2.COLOR_RGB2BGR)
+                v_scale = max(float(np.percentile(vod[i], 98)), 1e-4)
+                v_u8 = np.clip(vod[i] / v_scale * 255.0, 0, 255).round().astype(np.uint8)
+                v_bgr = cv2.applyColorMap(v_u8, cv2.COLORMAP_CIVIDIS)
+                rows.append(np.concatenate([u_bgr, h_bgr, v_bgr], axis=1))
+            grid = np.concatenate(rows, axis=0)
+            pdir = out_dir / "previews"
+            pdir.mkdir(parents=True, exist_ok=True)
+            fname = f"step_{int(step):06d}.png" if tag is None else f"step_{int(step):06d}_{tag}.png"
+            out_p = pdir / fname
+            cv2.imwrite(str(out_p), grid)
+            return out_p
+        except Exception:
+            return None
+        finally:
+            self.model.load_state_dict(orig_sd, strict=True)
+            self.model.train(was_train)
 
     @torch.no_grad()
     def _run_phase3_conformal_eval(
