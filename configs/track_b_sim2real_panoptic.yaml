@@ -1,0 +1,56 @@
+# =============================================================================
+# Track B (GPU Slot 2): Physics-Calibrated Anti-Stego Sim2Real + Panoptic Morphometry
+# =============================================================================
+track: b
+name: track_b_sim2real_panoptic
+seed: 2026
+
+data:
+  cohort_split: "35/5/6"
+  target_magnification: "10X"
+  target_na: 0.25
+  source_na: 0.75
+  crop_size: 256
+  public_cohorts: ["Lizard_495k", "GlaS", "CRAG", "EBHI-Seg"]
+  negative_controls: ["ghost_crypt_acellular", "anucleate_rbc_hc04"]
+  overlap_edges_train: 3376
+  overlap_edges_val: 428
+  overlap_edges_test: 636
+
+model:
+  architecture: BioSim2Real-PanopticNet
+  degrader: PRDegradNetV2
+  backbone: ConvNeXtV2_Stride4
+  n_cell_classes: 6
+  major_cell_classes: [1, 2, 3, 4]
+  rare_cell_classes: [5, 6]
+  evidential_dirichlet_head: true
+  gland_betti_head: true
+  beer_lambert_he_decoder: true
+
+loss:
+  lambda_destain_physics: 1.0
+  lambda_anti_stego_quant: 0.50
+  lambda_hover_instance: 1.0
+  lambda_evidential_dirichlet: 0.75
+  lambda_gland_betti: 0.50
+  lambda_od_he_recon: 1.0
+  lambda_overlap_mvo: 0.50
+  lambda_ghost_crypt_penalty: 1.0
+
+training:
+  epochs: 1
+  max_steps: 12000
+  batch_size: 16
+  lr: 0.00015
+  weight_decay: 0.0001
+  amp_dtype: bfloat16
+  save_every: 1000
+  val_every: 500
+
+evaluation:
+  panoptic_iou_thresh: 0.50
+  stego_fragility_max_drop: 0.030
+  conformal_alpha: 0.05
+  cividis_risk_thresholds: [0.50, 0.75, 0.90]
+  held_out_external_judge: phikon_v2

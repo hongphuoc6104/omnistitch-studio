@@ -1,0 +1,1515 @@
+"""Track A Standalone Trainer & CLI for `OverlapStochasticBridgeNet`.
+
+Supports:
+1. Full High-GPU Colab training (`AMP bf16` backbone + strict `FP32` Beer-Lambert OD, Unbalanced
+   Sinkhorn OT, Shortcut self-consistency, `3x3` overlap warping, and `L_mvo` losses).
+2. Zero-leakage CTUMP patient-split enforcement (`ctup_cohort_manifest.json`) & flexible
+   `3x3` physical overlap manifest ingestion (JSON / JSONL / CSV with strict path containment).
+3. Atomic `weights_only=True` safe checkpoints (`safe_state_dict`, `ema_safe_state_dict`),
+   JSON metrics logs (`train_metrics.jsonl`, `val_summary.json`), and PIL visual validation panels.
+4. Fast local CPU smoke-test mode (`--smoke-test`: 2 steps on tiny synthetic crops in `<3s`).
+
+Example Colab CLI:
+    python3 -m track_a_bridge.trainer \\
+        --data-root /content/local_data/10X \\
+        --overlap-manifest /content/manifests/overlap_edges_train.json \\
+        --out-dir /content/runs/track_a_bridge_10x \\
+        --iters 10000 --batch-size 8 --save-every 500
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+from dataclasses import asdict, dataclass
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import random
+import re
+import sys
+import time
+import unicodedata
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+
+import cv2
+import numpy as np
+from PIL import Image
+import tifffile
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, Dataset
+
+# Allow loading high-resolution stitched microscopy frames safely when needed
+Image.MAX_IMAGE_PIXELS = None
+
+# Support both `python3 -m track_a_bridge.trainer` and direct script execution
+if __package__ in (None, ""):
+    _PKG_PARENT = str(Path(__file__).resolve().parents[1])
+    if _PKG_PARENT not in sys.path:
+        sys.path.insert(0, _PKG_PARENT)
+    from track_a_bridge.losses import (  # type: ignore
+        TrackABridgeLossSuite,
+        compute_multiview_overlap_loss,
+        extract_od_structure_descriptor,
+        warp_perspective_3x3_torch,
+    )
+    from track_a_bridge.models import (  # type: ignore
+        CTUMP_SLIDE_I0,
+        STRAY_LIGHT_OD_CEILING,
+        ExponentialMovingAverage,
+        OverlapStochasticBridgeNet,
+        apply_nuclear_cytoplasmic_steric_exclusion,
+        deconvolve_ctump_od,
+        extract_physical_gland_conditioning,
+        normalize_mag,
+    )
+else:
+    from .losses import (
+        TrackABridgeLossSuite,
+        compute_multiview_overlap_loss,
+        extract_od_structure_descriptor,
+        warp_perspective_3x3_torch,
+    )
+    from .models import (
+        CTUMP_SLIDE_I0,
+        STRAY_LIGHT_OD_CEILING,
+        ExponentialMovingAverage,
+        OverlapStochasticBridgeNet,
+        apply_nuclear_cytoplasmic_steric_exclusion,
+        deconvolve_ctump_od,
+        extract_physical_gland_conditioning,
+        normalize_mag,
+    )
+
+VALID_IMAGE_EXTS = (".tif", ".tiff", ".png", ".jpg", ".jpeg", ".bmp")
+_SECONDARY_COPY_RE = re.compile(r"\(\d+\)\.(?:tif|tiff|jpg|jpeg|png|bmp)$", re.IGNORECASE)
+_HEX12_RE = re.compile(r"^[0-9a-f]{12}$")
+_SPECIMEN_YCT_RE = re.compile(r"(?:^|[^0-9])(\d{3,5})[\-_]?yct", re.IGNORECASE)
+
+__all__ = [
+    "TrackATrainConfig",
+    "TrackATrainer",
+    "SyntheticHistologySmokeDataset",
+    "TrackABridgeDataset",
+    "contained_path",
+    "load_cohort_split_hashes",
+    "load_overlap_manifest",
+    "build_safe_checkpoint",
+    "load_safe_weights",
+    "parse_args",
+    "main",
+]
+
+
+@dataclass
+class TrackATrainConfig:
+    """Pure-primitive configuration for Track A Stochastic Bridge training."""
+
+    data_root: str = ""
+    cohort_manifest: str = ""
+    overlap_manifest: str = ""
+    out_dir: str = "./track_a_runs"
+    mag: str = "10X"
+    iters: int = 10000
+    batch_size: int = 8
+    grad_accum: int = 1
+    patch_size: int = 256
+    base_ch: int = 48
+    latent_ch: int = 4
+    nfe: int = 2
+    num_posterior_samples: int = 4
+    mvo_train_samples: int = 2
+    mvo_every: int = 1
+    bridge_sigma: float = 0.06
+    ot_eps: float = 0.04
+    ot_tau: float = 0.30
+    lr: float = 1.5e-4
+    weight_decay: float = 1e-2
+    grad_clip: float = 1.0
+    ema_decay: float = 0.995
+    save_every: int = 500
+    val_every: int = 250
+    log_every: int = 25
+    amp_dtype: str = "auto"  # "auto" | "bf16" | "fp32"
+    use_checkpoint: bool = False
+    num_workers: int = 0
+    seed: int = 2026
+    device: str = "auto"
+    resume: str = ""
+    smoke_test: bool = False
+
+
+def contained_path(root: Union[str, Path], candidate: Union[str, Path]) -> Path:
+    """Enforce workspace/root path containment (`AGENTS.md` §4.1), rejecting `..` escape."""
+    raw_str = str(candidate)
+    if ".." in Path(raw_str).parts:
+        raise ValueError(f"Path traversal ('..') rejected by containment policy: {candidate}")
+    root_real = os.path.realpath(str(root))
+    cand_path = Path(raw_str)
+    if not cand_path.is_absolute():
+        cand_path = Path(root_real) / cand_path
+    cand_real = os.path.realpath(str(cand_path))
+    try:
+        inside = os.path.commonpath([root_real, cand_real]) == root_real
+    except ValueError:
+        inside = False
+    if not inside:
+        raise ValueError(f"Path escapes allowed root ({root_real}): {candidate}")
+    return Path(cand_real)
+
+
+def _strip_accents_lower(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in nfkd if not unicodedata.combining(ch)).lower()
+
+
+def _anonymize_code(raw_code: str) -> str:
+    return hashlib.sha256(str(raw_code).strip().encode("utf-8")).hexdigest()[:12]
+
+
+def _extract_patient_hash(path: Path) -> str:
+    parts = list(path.parts)
+    for p in parts:
+        clean = p.strip().lower()
+        if _HEX12_RE.match(clean):
+            return clean
+    joined = "/".join(parts)
+    m = _SPECIMEN_YCT_RE.search(joined)
+    if m:
+        return _anonymize_code(m.group(1))
+    return ""
+
+
+def _classify_domain(path: Path, root: Optional[Path] = None) -> Optional[str]:
+    if root is not None:
+        try:
+            rel_parts = path.resolve().relative_to(root.resolve()).parts
+        except ValueError:
+            rel_parts = path.parts
+    else:
+        rel_parts = path.parts
+
+    dir_parts = [_strip_accents_lower(p) for p in reversed(rel_parts[:-1])]
+    exact_tho = {"a", "traina", "vala", "testa", "tho", "unstained", "input", "raw", "chua_nhuom"}
+    exact_he = {"b", "trainb", "valb", "testb", "he", "gt", "nhuom", "stained", "da_nhuom"}
+    for part in dir_parts:
+        if part in exact_tho:
+            return "tho"
+        if part in exact_he:
+            return "he"
+    for part in dir_parts:
+        has_tho = any(t in part for t in ("tho", "unstained", "chua_nhuom", "traina"))
+        has_he = any(t in part for t in ("nhuom", "h&e", "stained", "trainb")) or bool(
+            re.search(r"(?:^|[_\-\s])(he|gt)(?:$|[_\-\s])", part)
+        )
+        if has_tho and not has_he:
+            return "tho"
+        if has_he and not has_tho:
+            return "he"
+    stem = _strip_accents_lower(path.stem)
+    if any(t in stem for t in ("tho", "unstained")):
+        return "tho"
+    if any(t in stem for t in ("nhuom", "stained", "_he", "he_")):
+        return "he"
+    for part in dir_parts:
+        if "yct" in part:
+            return "he"
+    return None
+
+
+def load_cohort_split_hashes(manifest_path: Union[str, Path]) -> Dict[str, Set[str]]:
+    """Load zero-leakage patient hash splits (`train`, `val`, `test`) from cohort manifest."""
+    empty: Dict[str, Set[str]] = {"train": set(), "val": set(), "test": set()}
+    if not manifest_path:
+        return empty
+    p = Path(manifest_path)
+    if not p.is_file():
+        return empty
+    with p.open("r", encoding="utf-8") as f:
+        data = json.load(f)
+    splits = data.get("splits", {})
+    out = {
+        "train": {str(h).strip().lower() for h in splits.get("train", [])},
+        "val": {str(h).strip().lower() for h in splits.get("val", [])},
+        "test": {str(h).strip().lower() for h in splits.get("test", [])},
+    }
+    # Also support per-patient record lists using `folder_code_sha256_12` or `patient_hash`
+    for item in data.get("patients", []):
+        if not isinstance(item, dict):
+            continue
+        sp = str(item.get("split", "")).strip().lower()
+        h = str(
+            item.get("folder_code_sha256_12")
+            or item.get("patient_hash")
+            or item.get("sha256_12")
+            or ""
+        ).strip().lower()
+        if sp in out and h:
+            out[sp].add(h)
+    return out
+
+
+def _estimate_homography_3x3_orb_ransac(
+    img_a_u8: np.ndarray,
+    img_b_u8: np.ndarray,
+    max_side: int = 960,
+    min_inliers: int = 12,
+) -> Optional[np.ndarray]:
+    """Estimate exact full `3x3` projective homography `H_a_to_b` via ORB+RANSAC (scaled to 1:1 px)."""
+    ha, wa = img_a_u8.shape[:2]
+    hb, wb = img_b_u8.shape[:2]
+    sa = min(1.0, float(max_side) / float(max(ha, wa, 1)))
+    sb = min(1.0, float(max_side) / float(max(hb, wb, 1)))
+
+    ga = cv2.cvtColor(img_a_u8, cv2.COLOR_RGB2GRAY)
+    gb = cv2.cvtColor(img_b_u8, cv2.COLOR_RGB2GRAY)
+    if sa < 1.0:
+        ga = cv2.resize(ga, (max(16, int(round(wa * sa))), max(16, int(round(ha * sa)))), interpolation=cv2.INTER_AREA)
+    if sb < 1.0:
+        gb = cv2.resize(gb, (max(16, int(round(wb * sb))), max(16, int(round(hb * sb)))), interpolation=cv2.INTER_AREA)
+
+    orb = cv2.ORB_create(nfeatures=1500)
+    kp_a, des_a = orb.detectAndCompute(ga, None)
+    kp_b, des_b = orb.detectAndCompute(gb, None)
+    if des_a is None or des_b is None or len(kp_a) < min_inliers or len(kp_b) < min_inliers:
+        return None
+
+    matcher = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=False)
+    raw_matches = matcher.knnMatch(des_a, des_b, k=2)
+    good = [m[0] for m in raw_matches if len(m) == 2 and m[0].distance < 0.78 * m[1].distance]
+    if len(good) < min_inliers:
+        return None
+
+    pts_a = np.float32([kp_a[m.queryIdx].pt for m in good]).reshape(-1, 1, 2)
+    pts_b = np.float32([kp_b[m.trainIdx].pt for m in good]).reshape(-1, 1, 2)
+    H_small, mask = cv2.findHomography(pts_a, pts_b, cv2.RANSAC, 4.0)
+    if H_small is None or mask is None or int(mask.sum()) < min_inliers:
+        return None
+
+    # Rescale homography from downsampled space back to exact 1:1 sensor coordinates:
+    # p_b_full = S_b^{-1} @ H_small @ S_a @ p_a_full
+    S_a = np.array([[sa, 0.0, 0.0], [0.0, sa, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    S_b_inv = np.array([[1.0 / sb, 0.0, 0.0], [0.0, 1.0 / sb, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    H_full = S_b_inv @ H_small.astype(np.float64) @ S_a
+    if not np.all(np.isfinite(H_full)) or abs(float(np.linalg.det(H_full))) < 1e-8:
+        return None
+    if abs(float(H_full[2, 2])) > 1e-8:
+        H_full /= H_full[2, 2]
+    return H_full.astype(np.float32)
+
+
+def _parse_homography_3x3(raw: Any) -> Optional[np.ndarray]:
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        raw = raw.strip()
+        if not raw:
+            return None
+        try:
+            raw = json.loads(raw)
+        except json.JSONDecodeError:
+            parts = [float(tok) for tok in re.split(r"[\s,;]+", raw) if tok]
+            raw = parts
+    arr = np.asarray(raw, dtype=np.float64)
+    if arr.size != 9:
+        return None
+    mat = arr.reshape(3, 3)
+    if not np.all(np.isfinite(mat)):
+        return None
+    if abs(float(np.linalg.det(mat))) < 1e-8:
+        return None
+    if abs(float(mat[2, 2])) > 1e-8:
+        mat = mat / mat[2, 2]
+    return mat.astype(np.float32)
+
+
+def _parse_ctup_overlap_manifest_v1(
+    payload: Dict[str, Any],
+    tho_paths: Sequence[Path],
+    mag: str,
+    excluded_hashes: Set[str],
+    allowed_split: str,
+) -> List[Dict[str, Any]]:
+    """Parse `ctup_overlap_manifest_v1.0` (`groups -> components -> frames + chain_edges`)."""
+    mag_key = normalize_mag(mag)
+    # Build fast lookup by (patient_hash, filename_lower) and (patient_hash, canonical_name_no_copy_suffix)
+    by_pat_file: Dict[Tuple[str, str], Path] = {}
+    by_pat_canon: Dict[Tuple[str, str], Path] = {}
+    for p in tho_paths:
+        ph = _extract_patient_hash(p)
+        fname = p.name.lower()
+        canon = re.sub(r"\s*\(\d+\)(?=\.[^.]+$)", "", fname)
+        by_pat_file[(ph, fname)] = p
+        by_pat_canon.setdefault((ph, canon), p)
+
+    edges: List[Dict[str, Any]] = []
+    for grp in payload.get("groups", []):
+        if not isinstance(grp, dict):
+            continue
+        sp = str(grp.get("split", "")).strip().lower()
+        if allowed_split and sp and sp != allowed_split.lower():
+            continue
+        g_mag = normalize_mag(str(grp.get("magnification", mag_key)))
+        if g_mag != mag_key:
+            continue
+        stain = str(grp.get("stain", "")).strip().upper()
+        if stain and stain != "THO":
+            continue
+        pat_h = str(grp.get("patient_hash") or grp.get("folder_code_sha256_12") or "").strip().lower()
+        if pat_h and pat_h in excluded_hashes:
+            continue
+
+        for comp in grp.get("components", []):
+            if not isinstance(comp, dict):
+                continue
+            sid_to_path: Dict[str, Path] = {}
+            for fr in comp.get("frames", []):
+                if not isinstance(fr, dict):
+                    continue
+                sid = str(fr.get("source_id", ""))
+                fname = str(fr.get("file", "")).strip().lower()
+                if not sid or not fname:
+                    continue
+                canon = re.sub(r"\s*\(\d+\)(?=\.[^.]+$)", "", fname)
+                resolved = by_pat_file.get((pat_h, fname)) or by_pat_canon.get((pat_h, canon))
+                if resolved is not None and resolved.is_file():
+                    sid_to_path[sid] = resolved
+
+            for pair in comp.get("chain_edges", []):
+                if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                    continue
+                pa = sid_to_path.get(str(pair[0]))
+                pb = sid_to_path.get(str(pair[1]))
+                if pa is not None and pb is not None:
+                    edges.append(
+                        {
+                            "view_a": str(pa),
+                            "view_b": str(pb),
+                            "H_a_to_b": None,  # Estimated on demand via 3x3 ORB+RANSAC & cached
+                            "patient_hash": pat_h,
+                        }
+                    )
+    return edges
+
+
+def load_overlap_manifest(
+    manifest_path: Union[str, Path],
+    data_root: Optional[Union[str, Path]] = None,
+    excluded_hashes: Optional[Set[str]] = None,
+    allowed_split: str = "train",
+    mag: str = "10X",
+    tho_paths: Optional[Sequence[Path]] = None,
+) -> List[Dict[str, Any]]:
+    """Load physical multi-view overlap pairs `(view_a, view_b, H_a_to_b)` from JSON/JSONL/CSV.
+
+    Supports both:
+    - Direct edge manifests (`[{"view_a", "view_b", "H_a_to_b"}]` in JSON/JSONL/CSV), AND
+    - `ctup_overlap_manifest_v1.0` (`groups -> components -> frames + chain_edges`).
+
+    Enforces strict `3x3` homographies, strict path containment (rejecting `..`), and zero leakage.
+    """
+    if not manifest_path:
+        return []
+    mp = Path(manifest_path)
+    if not mp.is_file():
+        return []
+
+    excl = {h.lower() for h in (excluded_hashes or set())}
+    raw_records: List[Dict[str, Any]] = []
+    suffix = mp.suffix.lower()
+    if suffix == ".jsonl":
+        with mp.open("r", encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if s:
+                    raw_records.append(json.loads(s))
+    elif suffix == ".csv":
+        with mp.open("r", encoding="utf-8", newline="") as f:
+            reader = csv.DictReader(f)
+            for row in reader:
+                raw_records.append(dict(row))
+    else:
+        with mp.open("r", encoding="utf-8") as f:
+            payload = json.load(f)
+        if isinstance(payload, dict) and "groups" in payload and isinstance(payload["groups"], list):
+            paths_pool = list(tho_paths) if tho_paths is not None else (
+                _discover_unpaired_slides(data_root, mag=mag, excluded_hashes=excl)[0] if data_root else []
+            )
+            return _parse_ctup_overlap_manifest_v1(
+                payload, tho_paths=paths_pool, mag=mag, excluded_hashes=excl, allowed_split=allowed_split
+            )
+        if isinstance(payload, list):
+            raw_records = payload
+        elif isinstance(payload, dict):
+            for key in ("edges", "pairs", "overlaps", "items"):
+                if key in payload and isinstance(payload[key], list):
+                    raw_records = payload[key]
+                    break
+
+    root_for_contain = Path(data_root).resolve() if data_root else mp.resolve().parent
+    parsed: List[Dict[str, Any]] = []
+
+    for rec in raw_records:
+        if not isinstance(rec, dict):
+            continue
+        rec_split = str(rec.get("split", "")).strip().lower()
+        if allowed_split and rec_split and rec_split != allowed_split.lower():
+            continue
+
+        pat_hash = str(rec.get("patient_hash") or rec.get("folder_code_sha256_12") or "").strip().lower()
+        if pat_hash and pat_hash in excl:
+            continue
+
+        raw_a = rec.get("view_a") or rec.get("src_path") or rec.get("path_a") or rec.get("img_a")
+        raw_b = rec.get("view_b") or rec.get("dst_path") or rec.get("path_b") or rec.get("img_b")
+        if not raw_a or not raw_b:
+            continue
+
+        path_a = contained_path(root_for_contain, str(raw_a))
+        path_b = contained_path(root_for_contain, str(raw_b))
+
+        if path_a.suffix.lower() not in VALID_IMAGE_EXTS or path_b.suffix.lower() not in VALID_IMAGE_EXTS:
+            continue
+
+        inferred_a = _extract_patient_hash(path_a)
+        inferred_b = _extract_patient_hash(path_b)
+        if (inferred_a and inferred_a in excl) or (inferred_b and inferred_b in excl):
+            continue
+
+        h_raw = (
+            rec.get("H_a_to_b")
+            or rec.get("homography")
+            or rec.get("H")
+            or rec.get("H_src_to_dst")
+            or rec.get("matrix_3x3")
+        )
+        if h_raw is None and all(f"h{i}{j}" in rec for i in range(3) for j in range(3)):
+            h_raw = [[float(rec[f"h{i}{j}"]) for j in range(3)] for i in range(3)]
+        h_mat = _parse_homography_3x3(h_raw)
+        if h_mat is None:
+            continue
+
+        if path_a.is_file() and path_b.is_file():
+            parsed.append(
+                {
+                    "view_a": str(path_a),
+                    "view_b": str(path_b),
+                    "H_a_to_b": h_mat,
+                    "patient_hash": pat_hash or inferred_a or inferred_b,
+                }
+            )
+    return parsed
+
+
+def _read_rgb_uint8(path: Union[str, Path]) -> np.ndarray:
+    p = Path(path)
+    if p.suffix.lower() in (".tif", ".tiff"):
+        arr = tifffile.imread(str(p))
+        if arr.ndim == 2:
+            arr = np.repeat(arr[..., None], 3, axis=-1)
+        elif arr.ndim == 3 and arr.shape[0] in (3, 4) and arr.shape[-1] not in (3, 4):
+            arr = np.transpose(arr, (1, 2, 0))
+        arr = arr[..., :3]
+        if arr.dtype == np.uint16:
+            arr = np.clip(np.round(arr.astype(np.float32) / 257.0), 0, 255).astype(np.uint8)
+        elif arr.dtype != np.uint8:
+            scale = 255.0 if float(arr.max()) <= 1.5 else 1.0
+            arr = np.clip(np.round(arr.astype(np.float32) * scale), 0, 255).astype(np.uint8)
+        return np.ascontiguousarray(arr)
+    with Image.open(str(p)) as im:
+        return np.ascontiguousarray(np.asarray(im.convert("RGB"), dtype=np.uint8))
+
+
+def _numpy_u8_to_m11(rgb_u8: np.ndarray) -> torch.Tensor:
+    t = torch.from_numpy(np.ascontiguousarray(rgb_u8)).float().permute(2, 0, 1) / 255.0
+    return (t * 2.0 - 1.0).clamp(-1.0, 1.0)
+
+
+def _crop_native_patch(rgb_u8: np.ndarray, patch_size: int, rng: random.Random) -> Tuple[np.ndarray, int, int]:
+    h, w = rgb_u8.shape[:2]
+    ps = int(patch_size)
+    if h < ps or w < ps:
+        pad_h = max(0, ps - h)
+        pad_w = max(0, ps - w)
+        rgb_u8 = np.pad(rgb_u8, ((0, pad_h), (0, pad_w), (0, 0)), mode="edge")
+        h, w = rgb_u8.shape[:2]
+
+    max_y = h - ps
+    max_x = w - ps
+    best_crop = rgb_u8[0:ps, 0:ps]
+    best_y, best_x = 0, 0
+    best_score = -1.0
+    for _ in range(6):
+        y0 = rng.randint(0, max_y) if max_y > 0 else 0
+        x0 = rng.randint(0, max_x) if max_x > 0 else 0
+        crop = rgb_u8[y0 : y0 + ps, x0 : x0 + ps]
+        # Prefer tissue-bearing regions (higher local contrast / lower gray luminance)
+        gray = crop.mean(axis=2)
+        score = float(gray.std()) + max(0.0, 185.0 - float(gray.mean())) * 0.4
+        if score > best_score:
+            best_score = score
+            best_crop = crop
+            best_y, best_x = y0, x0
+    return np.ascontiguousarray(best_crop), best_y, best_x
+
+
+def _make_synthetic_vignette_overlap(
+    crop_b_u8: np.ndarray,
+    rng: random.Random,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Generate a physically realistic `(view_a_vignetted, view_b_center, H_a_to_b)` `3x3` overlap pair."""
+    h, w = crop_b_u8.shape[:2]
+    cx, cy = 0.5 * (w - 1), 0.5 * (h - 1)
+    angle_deg = rng.uniform(-5.0, 5.0)
+    rad = math.radians(angle_deg)
+    scale = rng.uniform(0.97, 1.03)
+    tx = rng.uniform(-0.08 * w, 0.08 * w)
+    ty = rng.uniform(-0.08 * h, 0.08 * h)
+    # Mild projective tilt (strictly non-affine 3x3 homography!)
+    p0 = rng.uniform(-1.8e-4, 1.8e-4)
+    p1 = rng.uniform(-1.8e-4, 1.8e-4)
+
+    t_to_origin = np.array([[1.0, 0.0, -cx], [0.0, 1.0, -cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+    t_back = np.array([[1.0, 0.0, cx], [0.0, 1.0, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+    rot_scale = np.array(
+        [
+            [scale * math.cos(rad), -scale * math.sin(rad), tx],
+            [scale * math.sin(rad), scale * math.cos(rad), ty],
+            [p0, p1, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    H_a_to_b = (t_back @ rot_scale @ t_to_origin).astype(np.float64)
+    H_a_to_b /= H_a_to_b[2, 2]
+    H_b_to_a = np.linalg.inv(H_a_to_b)
+
+    view_a = cv2.warpPerspective(
+        crop_b_u8,
+        H_b_to_a,
+        (w, h),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REFLECT_101,
+    )
+
+    # Apply realistic MKTV8 corner vignetting (up to ~16%) + exposure drift (+/- 7%) on view A
+    yy, xx = np.meshgrid(
+        np.linspace(-1.0, 1.0, h, dtype=np.float32),
+        np.linspace(-1.0, 1.0, w, dtype=np.float32),
+        indexing="ij",
+    )
+    r2 = np.clip((xx - rng.uniform(-0.25, 0.25)) ** 2 + (yy - rng.uniform(-0.25, 0.25)) ** 2, 0.0, 2.0)
+    vig_strength = rng.uniform(0.08, 0.16)
+    exp_gain = rng.uniform(0.93, 1.07)
+    illum = np.clip((1.0 - vig_strength * 0.5 * r2) * exp_gain, 0.72, 1.12)[..., None]
+    view_a_vig = np.clip(np.round(view_a.astype(np.float32) * illum), 0, 255).astype(np.uint8)
+    return view_a_vig, crop_b_u8, H_a_to_b.astype(np.float32)
+
+
+def _sample_physical_overlap_crop_pair(
+    edge: Dict[str, Any],
+    patch_size: int,
+    rng: random.Random,
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Extract overlapping 1:1 sensor crops from two physical FOVs + exact crop-local `3x3` `H_patch`."""
+    if edge.get("_ransac_failed"):
+        return None
+    img_a = _read_rgb_uint8(edge["view_a"])
+    img_b = _read_rgb_uint8(edge["view_b"])
+    if edge.get("H_a_to_b") is None:
+        h_est = _estimate_homography_3x3_orb_ransac(img_a, img_b)
+        if h_est is None:
+            edge["_ransac_failed"] = True
+            return None
+        edge["H_a_to_b"] = h_est
+    H_full = np.asarray(edge["H_a_to_b"], dtype=np.float64)
+    ha, wa = img_a.shape[:2]
+    hb, wb = img_b.shape[:2]
+    ps = int(patch_size)
+    if ha < ps or wa < ps or hb < ps or wb < ps:
+        return None
+
+    corners_a = np.array([[0, 0, 1], [wa - 1, 0, 1], [wa - 1, ha - 1, 1], [0, ha - 1, 1]], dtype=np.float64).T
+    mapped = H_full @ corners_a
+    if np.any(np.abs(mapped[2]) < 1e-6):
+        return None
+    mapped_xy = mapped[:2] / mapped[2:3]
+
+    x_min = max(0, int(math.floor(float(mapped_xy[0].min()))))
+    x_max = min(wb - ps, int(math.ceil(float(mapped_xy[0].max()))) - ps)
+    y_min = max(0, int(math.floor(float(mapped_xy[1].min()))))
+    y_max = min(hb - ps, int(math.ceil(float(mapped_xy[1].max()))) - ps)
+    if x_max < x_min or y_max < y_min:
+        return None
+
+    H_inv = np.linalg.inv(H_full)
+    xb0 = rng.randint(x_min, x_max)
+    yb0 = rng.randint(y_min, y_max)
+    cb = np.array([xb0 + 0.5 * ps, yb0 + 0.5 * ps, 1.0], dtype=np.float64)
+    ca = H_inv @ cb
+    if abs(ca[2]) < 1e-6:
+        return None
+    xa_c = ca[0] / ca[2]
+    ya_c = ca[1] / ca[2]
+    xa0 = int(round(xa_c - 0.5 * ps))
+    ya0 = int(round(ya_c - 0.5 * ps))
+    xa0 = max(0, min(wa - ps, xa0))
+    ya0 = max(0, min(ha - ps, ya0))
+
+    crop_a = np.ascontiguousarray(img_a[ya0 : ya0 + ps, xa0 : xa0 + ps])
+    crop_b = np.ascontiguousarray(img_b[yb0 : yb0 + ps, xb0 : xb0 + ps])
+
+    T_a = np.array([[1.0, 0.0, float(xa0)], [0.0, 1.0, float(ya0)], [0.0, 0.0, 1.0]], dtype=np.float64)
+    T_b_inv = np.array([[1.0, 0.0, float(-xb0)], [0.0, 1.0, float(-yb0)], [0.0, 0.0, 1.0]], dtype=np.float64)
+    H_patch = T_b_inv @ H_full @ T_a
+    if abs(float(H_patch[2, 2])) > 1e-8:
+        H_patch /= H_patch[2, 2]
+    return crop_a, crop_b, H_patch.astype(np.float32)
+
+
+def _discover_unpaired_slides(
+    data_root: Union[str, Path],
+    mag: str = "10X",
+    excluded_hashes: Optional[Set[str]] = None,
+) -> Tuple[List[Path], List[Path]]:
+    root = Path(data_root).resolve()
+    if not root.is_dir():
+        return [], []
+    excl = {h.lower() for h in (excluded_hashes or set())}
+    mag_key = normalize_mag(mag).lower()
+
+    tho_paths: List[Path] = []
+    he_paths: List[Path] = []
+    for p in sorted(root.rglob("*")):
+        if not p.is_file() or p.suffix.lower() not in VALID_IMAGE_EXTS:
+            continue
+        if _SECONDARY_COPY_RE.search(p.name):
+            continue
+        rel_low = "/".join(p.relative_to(root).parts).lower()
+        # Respect magnification folder filter when both 4x and 10x live under root
+        if ("4x" in rel_low or "10x" in rel_low) and (mag_key not in rel_low):
+            continue
+        pat_h = _extract_patient_hash(p)
+        if pat_h and pat_h in excl:
+            continue
+        dom = _classify_domain(p, root=root)
+        if dom == "tho":
+            tho_paths.append(p)
+        elif dom == "he":
+            he_paths.append(p)
+    return tho_paths, he_paths
+
+
+class SyntheticHistologySmokeDataset(Dataset):
+    """Deterministic tiny synthetic histology dataset (`64x64`) for `<3s` CPU smoke tests."""
+
+    def __init__(self, patch_size: int = 64, length: int = 16, seed: int = 2026) -> None:
+        self.patch_size = int(patch_size)
+        self.length = max(4, int(length))
+        self.seed = int(seed)
+
+    def __len__(self) -> int:
+        return self.length
+
+    def _make_pair(self, idx: int) -> Tuple[np.ndarray, np.ndarray]:
+        rng = np.random.default_rng(self.seed + idx * 97)
+        ps = self.patch_size
+        yy, xx = np.meshgrid(
+            np.linspace(-1.0, 1.0, ps, dtype=np.float32),
+            np.linspace(-1.0, 1.0, ps, dtype=np.float32),
+            indexing="ij",
+        )
+        # Gray MKTV8 glass background (~178/255) + elliptical tissue island + nuclei + open lumen
+        r_tissue = np.sqrt(((xx - rng.uniform(-0.1, 0.1)) / 0.72) ** 2 + ((yy - rng.uniform(-0.1, 0.1)) / 0.68) ** 2)
+        tissue = (r_tissue < 1.0).astype(np.float32)
+        # Open central crypt lumen
+        r_lumen = np.sqrt(((xx - 0.08) / 0.18) ** 2 + ((yy + 0.05) / 0.16) ** 2)
+        lumen = (r_lumen < 1.0).astype(np.float32)
+        tissue_ring = np.clip(tissue - lumen, 0.0, 1.0)
+
+        # Synthetic nuclei blobs inside tissue ring
+        nuc = np.zeros((ps, ps), dtype=np.float32)
+        for _ in range(10):
+            cx = float(rng.uniform(-0.55, 0.55))
+            cy = float(rng.uniform(-0.55, 0.55))
+            d2 = (xx - cx) ** 2 + (yy - cy) ** 2
+            nuc += np.exp(-d2 / (2.0 * 0.055 ** 2))
+        nuc = np.clip(nuc, 0.0, 1.0) * tissue_ring
+
+        # Unstained dry THÔ image (neutral gray glass + Mie scatter texture on tissue)
+        scatter = rng.normal(0.0, 0.035, size=(ps, ps)).astype(np.float32) * tissue_ring
+        tho_lum = np.clip(0.74 - 0.24 * tissue_ring - 0.18 * nuc + scatter, 0.12, 0.92)
+        tho_rgb = np.stack([tho_lum * 0.99, tho_lum * 1.00, np.clip(tho_lum * 1.02, 0.0, 1.0)], axis=-1)
+        tho_u8 = np.clip(np.round(tho_rgb * 255.0), 0, 255).astype(np.uint8)
+
+        # Matching synthetic H&E target strictly obeying CTUMP Beer-Lambert physics
+        i0 = np.array(CTUMP_SLIDE_I0, dtype=np.float32).reshape(1, 1, 3)
+        vh = np.array([0.6545, 0.6515, 0.3837], dtype=np.float32).reshape(1, 1, 3)
+        ve = np.array([0.2141, 0.9750, 0.0588], dtype=np.float32).reshape(1, 1, 3)
+        ch = (0.85 * nuc)[..., None]
+        ce = (0.45 * tissue_ring * (1.0 - 0.65 * nuc))[..., None]
+        od = ch * vh + ce * ve
+        he_01 = np.clip(i0 * np.power(10.0, -od), 0.0, 1.0)
+        he_u8 = np.clip(np.round(he_01 * 255.0), 0, 255).astype(np.uint8)
+        return tho_u8, he_u8
+
+    def __getitem__(self, idx: int) -> Dict[str, Any]:
+        py_rng = random.Random(self.seed + idx * 131)
+        tho_u8, he_u8 = self._make_pair(idx)
+        view_a_u8, view_b_u8, H_a_to_b = _make_synthetic_vignette_overlap(tho_u8, py_rng)
+        return {
+            "unstained": _numpy_u8_to_m11(tho_u8),
+            "he": _numpy_u8_to_m11(he_u8),
+            "overlap_a": _numpy_u8_to_m11(view_a_u8),
+            "overlap_b": _numpy_u8_to_m11(view_b_u8),
+            "H_a_to_b": torch.from_numpy(H_a_to_b),
+            "is_real_overlap": torch.tensor(0.0, dtype=torch.float32),
+        }
+
+
+class TrackABridgeDataset(Dataset):
+    """Native 1:1 histology dataset combining unpaired CTUMP slides + physical 3x3 overlap pairs."""
+
+    def __init__(
+        self,
+        tho_paths: Sequence[Path],
+        he_paths: Sequence[Path],
+        overlap_edges: Sequence[Dict[str, Any]],
+        patch_size: int = 256,
+        virtual_length: int = 2048,
+        seed: int = 2026,
+    ) -> None:
+        if not tho_paths or not he_paths:
+            raise ValueError("TrackABridgeDataset requires non-empty tho_paths and he_paths")
+        self.tho_paths = list(tho_paths)
+        self.he_paths = list(he_paths)
+        self.overlap_edges = list(overlap_edges)
+        self.patch_size = int(patch_size)
+        self.virtual_length = max(len(self.tho_paths), int(virtual_length))
+        self.seed = int(seed)
+
+    def __len__(self) -> int:
+        return self.virtual_length
+
+    def __getitem__(self, idx: int) -> Dict[str, Any]:
+        rng = random.Random(self.seed + idx * 1009 + int(time.time_ns() & 0xFFFF))
+        tho_p = self.tho_paths[idx % len(self.tho_paths)]
+        he_p = self.he_paths[rng.randrange(len(self.he_paths))]
+
+        tho_u8, _, _ = _crop_native_patch(_read_rgb_uint8(tho_p), self.patch_size, rng)
+        he_u8, _, _ = _crop_native_patch(_read_rgb_uint8(he_p), self.patch_size, rng)
+
+        ov_sample: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]] = None
+        is_real = 0.0
+        if self.overlap_edges:
+            edge = self.overlap_edges[rng.randrange(len(self.overlap_edges))]
+            ov_sample = _sample_physical_overlap_crop_pair(edge, self.patch_size, rng)
+            if ov_sample is not None:
+                is_real = 1.0
+        if ov_sample is None:
+            ov_sample = _make_synthetic_vignette_overlap(tho_u8, rng)
+
+        view_a_u8, view_b_u8, H_a_to_b = ov_sample
+        return {
+            "unstained": _numpy_u8_to_m11(tho_u8),
+            "he": _numpy_u8_to_m11(he_u8),
+            "overlap_a": _numpy_u8_to_m11(view_a_u8),
+            "overlap_b": _numpy_u8_to_m11(view_b_u8),
+            "H_a_to_b": torch.from_numpy(H_a_to_b),
+            "is_real_overlap": torch.tensor(is_real, dtype=torch.float32),
+        }
+
+
+def _seed_everything(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed % (2 ** 32 - 1))
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def _resolve_device_and_amp(cfg: TrackATrainConfig) -> Tuple[torch.device, bool, torch.dtype]:
+    if cfg.device == "auto":
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        dev = torch.device(cfg.device)
+
+    if dev.type == "cuda":
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+
+    req = cfg.amp_dtype.strip().lower()
+    if req == "fp32":
+        return dev, False, torch.float32
+    if req in ("auto", "bf16", "bfloat16"):
+        if dev.type == "cuda" and torch.cuda.is_bf16_supported():
+            return dev, True, torch.bfloat16
+        return dev, False, torch.float32
+    return dev, False, torch.float32
+
+
+def _to_safe_primitives(obj: Any) -> Any:
+    """Recursively convert nested containers into strictly `weights_only=True` safe objects."""
+    if isinstance(obj, torch.Tensor):
+        return obj.detach().cpu()
+    if isinstance(obj, (str, int, float, bool)) or obj is None:
+        return obj
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, np.generic):
+        return obj.item()
+    if isinstance(obj, dict):
+        return {str(k): _to_safe_primitives(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_to_safe_primitives(v) for v in obj]
+    return str(obj)
+
+
+def build_safe_checkpoint(
+    model: OverlapStochasticBridgeNet,
+    ema: ExponentialMovingAverage,
+    step: int,
+    cfg: TrackATrainConfig,
+    metrics: Dict[str, Any],
+    optimizer: Optional[torch.optim.Optimizer] = None,
+    include_optimizer: bool = False,
+) -> Dict[str, Any]:
+    """Construct a `torch.load(..., weights_only=True)`-safe checkpoint dict."""
+    payload: Dict[str, Any] = {
+        "schema": "track_a_bridge_safe_ckpt_v1",
+        "step": int(step),
+        "model_config": _to_safe_primitives(model.get_model_config()),
+        "train_config": _to_safe_primitives(asdict(cfg)),
+        "metrics": _to_safe_primitives(metrics),
+        "safe_state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+        "ema_safe_state_dict": ema.safe_state_dict(),
+    }
+    if include_optimizer and optimizer is not None:
+        payload["optimizer_state_dict"] = _to_safe_primitives(optimizer.state_dict())
+    return payload
+
+
+def _atomic_torch_save(obj: Dict[str, Any], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    torch.save(obj, str(tmp_path))
+    os.replace(str(tmp_path), str(path))
+
+
+def load_safe_weights(
+    ckpt_path: Union[str, Path],
+    model: Optional[OverlapStochasticBridgeNet] = None,
+    use_ema: bool = True,
+    map_location: Union[str, torch.device] = "cpu",
+) -> Tuple[OverlapStochasticBridgeNet, Dict[str, Any]]:
+    """Load `safe_state_dict` strictly via `torch.load(..., weights_only=True)`."""
+    ckpt = torch.load(str(ckpt_path), map_location=map_location, weights_only=True)
+    if not isinstance(ckpt, dict):
+        raise ValueError(f"Expected dict checkpoint at {ckpt_path}")
+    if model is None:
+        mcfg = ckpt.get("model_config", {})
+        model = OverlapStochasticBridgeNet(**mcfg)
+    key = "ema_safe_state_dict" if (use_ema and "ema_safe_state_dict" in ckpt) else "safe_state_dict"
+    model.load_state_dict(ckpt[key], strict=True)
+    return model, ckpt
+
+
+def _spearman_rank_corr(a: np.ndarray, b: np.ndarray) -> float:
+    af = a.reshape(-1).astype(np.float64)
+    bf = b.reshape(-1).astype(np.float64)
+    if af.size < 8 or float(af.std()) < 1e-12 or float(bf.std()) < 1e-12:
+        return 0.0
+    if af.size > 4096:
+        stride = max(1, af.size // 4096)
+        af = af[::stride]
+        bf = bf[::stride]
+    ra = np.argsort(np.argsort(af)).astype(np.float64)
+    rb = np.argsort(np.argsort(bf)).astype(np.float64)
+    ra -= ra.mean()
+    rb -= rb.mean()
+    denom = float(np.sqrt((ra * ra).sum() * (rb * rb).sum()))
+    return float((ra * rb).sum() / denom) if denom > 1e-12 else 0.0
+
+
+def _heatmap_u8(map_2d: np.ndarray, vmax: float) -> np.ndarray:
+    norm = np.clip(map_2d / max(1e-6, float(vmax)), 0.0, 1.0)
+    # Clean perceptually legible inferno-like RGB ramp (zero matplotlib dependency)
+    r = np.clip(np.power(norm, 0.65) * 1.15, 0.0, 1.0)
+    g = np.clip(np.power(norm, 1.45) * 0.95, 0.0, 1.0)
+    b = np.clip(0.35 * np.sin(norm * math.pi) + 0.25 * (1.0 - norm) * (norm > 0.05), 0.0, 1.0)
+    rgb = np.stack([r, g, b], axis=-1)
+    return np.clip(np.round(rgb * 255.0), 0, 255).astype(np.uint8)
+
+
+def _save_validation_panel(
+    out_path: Path,
+    x_m11: torch.Tensor,
+    post: Dict[str, torch.Tensor],
+) -> None:
+    """Save compact horizontal PIL panel: [Input | Mean H&E | Sample 1 | Sample 2 | OD Var | Risk]."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    x_01 = ((x_m11[0].detach().cpu().float() * 0.5 + 0.5).clamp(0.0, 1.0).permute(1, 2, 0).numpy() * 255.0)
+    mean_he = (post["mean_he_rgb"][0].detach().cpu().float().clamp(0.0, 1.0).permute(1, 2, 0).numpy() * 255.0)
+    s0 = (post["samples_he_rgb"][0, 0].detach().cpu().float().clamp(0.0, 1.0).permute(1, 2, 0).numpy() * 255.0)
+    s1 = (post["samples_he_rgb"][0, 1].detach().cpu().float().clamp(0.0, 1.0).permute(1, 2, 0).numpy() * 255.0)
+
+    var_tot = post["od_epistemic_variance_map"][0].detach().cpu().float().sum(dim=0).numpy()
+    vmax = max(0.05, float(np.percentile(var_tot, 99.0)))
+    var_rgb = _heatmap_u8(var_tot, vmax=vmax)
+
+    risk_2d = post["hallucination_risk_map"][0, 0].detach().cpu().float().numpy()
+    risk_rgb = _heatmap_u8(risk_2d, vmax=1.0)
+
+    tiles = [
+        np.clip(np.round(x_01), 0, 255).astype(np.uint8),
+        np.clip(np.round(mean_he), 0, 255).astype(np.uint8),
+        np.clip(np.round(s0), 0, 255).astype(np.uint8),
+        np.clip(np.round(s1), 0, 255).astype(np.uint8),
+        var_rgb,
+        risk_rgb,
+    ]
+    panel = np.concatenate(tiles, axis=1)
+    Image.fromarray(panel, mode="RGB").save(str(out_path))
+
+
+class TrackATrainer:
+    """Standalone GPU/CPU trainer for `OverlapStochasticBridgeNet`."""
+
+    def __init__(self, cfg: TrackATrainConfig) -> None:
+        self.cfg = cfg
+        if self.cfg.smoke_test:
+            self.cfg.patch_size = min(self.cfg.patch_size, 64)
+            self.cfg.base_ch = min(self.cfg.base_ch, 16)
+            self.cfg.iters = min(self.cfg.iters, 2)
+            self.cfg.batch_size = min(self.cfg.batch_size, 2)
+            self.cfg.save_every = min(self.cfg.save_every, self.cfg.iters)
+            self.cfg.val_every = min(self.cfg.val_every, self.cfg.iters)
+            self.cfg.log_every = 1
+            self.cfg.num_posterior_samples = max(2, min(self.cfg.num_posterior_samples, 4))
+            self.cfg.mvo_train_samples = 2
+
+        _seed_everything(self.cfg.seed)
+        self.device, self.amp_enabled, self.amp_dtype = _resolve_device_and_amp(self.cfg)
+        self.out_dir = Path(self.cfg.out_dir)
+        self.ckpt_dir = self.out_dir / "checkpoints"
+        self.panel_dir = self.out_dir / "val_panels"
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.ckpt_dir.mkdir(parents=True, exist_ok=True)
+        self.panel_dir.mkdir(parents=True, exist_ok=True)
+
+        self.model = OverlapStochasticBridgeNet(
+            mag=self.cfg.mag,
+            base_ch=self.cfg.base_ch,
+            latent_ch=self.cfg.latent_ch,
+            default_nfe=self.cfg.nfe,
+            bridge_sigma=self.cfg.bridge_sigma,
+            use_checkpoint=self.cfg.use_checkpoint,
+        ).to(self.device)
+        self.ema = ExponentialMovingAverage(self.model, decay=self.cfg.ema_decay)
+        self.ema.ema_model.to(self.device)
+
+        self.loss_suite = TrackABridgeLossSuite(
+            mag=self.cfg.mag,
+            ot_eps=self.cfg.ot_eps,
+            ot_tau=self.cfg.ot_tau,
+            num_swd_projections=16 if self.cfg.smoke_test else 32,
+        ).to(self.device)
+
+        self.optimizer = torch.optim.AdamW(
+            self.model.parameters(),
+            lr=self.cfg.lr,
+            weight_decay=self.cfg.weight_decay,
+            betas=(0.9, 0.99),
+        )
+
+        self.overlap_source = "synthetic_vignette_fallback"
+        self.train_loader, self.val_batch = self._build_data()
+        self.step = 0
+        self.best_val_score = float("inf")
+
+        if self.cfg.resume:
+            self._maybe_resume(self.cfg.resume)
+
+    def _build_data(self) -> Tuple[DataLoader, Dict[str, torch.Tensor]]:
+        if self.cfg.smoke_test or not self.cfg.data_root:
+            ds: Dataset = SyntheticHistologySmokeDataset(
+                patch_size=self.cfg.patch_size,
+                length=max(8, self.cfg.batch_size * 4),
+                seed=self.cfg.seed,
+            )
+            self.overlap_source = "synthetic_smoke"
+        else:
+            splits = load_cohort_split_hashes(self.cfg.cohort_manifest)
+            excluded = splits["val"] | splits["test"]
+            tho_paths, he_paths = _discover_unpaired_slides(
+                self.cfg.data_root, mag=self.cfg.mag, excluded_hashes=excluded
+            )
+            overlap_edges = load_overlap_manifest(
+                self.cfg.overlap_manifest,
+                data_root=self.cfg.data_root,
+                excluded_hashes=excluded,
+                allowed_split="train",
+                mag=self.cfg.mag,
+                tho_paths=tho_paths,
+            )
+            if overlap_edges:
+                self.overlap_source = f"physical_manifest({len(overlap_edges)}_edges)"
+            else:
+                self.overlap_source = "synthetic_vignette_fallback"
+
+            if tho_paths and he_paths:
+                ds = TrackABridgeDataset(
+                    tho_paths=tho_paths,
+                    he_paths=he_paths,
+                    overlap_edges=overlap_edges,
+                    patch_size=self.cfg.patch_size,
+                    virtual_length=max(256, self.cfg.iters * self.cfg.batch_size),
+                    seed=self.cfg.seed,
+                )
+            else:
+                ds = SyntheticHistologySmokeDataset(
+                    patch_size=self.cfg.patch_size,
+                    length=max(16, self.cfg.batch_size * 4),
+                    seed=self.cfg.seed,
+                )
+                self.overlap_source = "synthetic_fallback_empty_root"
+
+        loader = DataLoader(
+            ds,
+            batch_size=self.cfg.batch_size,
+            shuffle=True,
+            num_workers=self.cfg.num_workers,
+            drop_last=len(ds) >= self.cfg.batch_size,
+            pin_memory=(self.device.type == "cuda"),
+        )
+        # Fixed validation batch for consistent longitudinal tracking
+        val_samples = [ds[i] for i in range(min(2, len(ds)))]
+        val_batch = {
+            k: torch.stack([s[k] for s in val_samples], dim=0)
+            for k in val_samples[0].keys()
+        }
+        return loader, val_batch
+
+    def _maybe_resume(self, resume_spec: str) -> None:
+        ckpt_p = (self.ckpt_dir / "last.pt") if resume_spec == "auto" else Path(resume_spec)
+        if not ckpt_p.is_file():
+            return
+        ckpt = torch.load(str(ckpt_p), map_location=self.device, weights_only=True)
+        self.model.load_state_dict(ckpt["safe_state_dict"], strict=True)
+        if "ema_safe_state_dict" in ckpt:
+            self.ema.load_safe_state_dict(ckpt["ema_safe_state_dict"])
+            self.ema.ema_model.to(self.device)
+        if "optimizer_state_dict" in ckpt:
+            self.optimizer.load_state_dict(ckpt["optimizer_state_dict"])
+        self.step = int(ckpt.get("step", 0))
+
+    def _lr_scale(self, step: int) -> float:
+        warmup = min(100, max(1, self.cfg.iters // 10))
+        if step < warmup:
+            return max(0.05, float(step + 1) / float(warmup))
+        prog = min(1.0, float(step - warmup) / float(max(1, self.cfg.iters - warmup)))
+        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
+
+    def _compute_microbatch_loss(
+        self,
+        batch: Dict[str, torch.Tensor],
+        run_mvo: bool,
+    ) -> Tuple[torch.Tensor, Dict[str, float]]:
+        x_m11 = batch["unstained"].to(self.device, dtype=torch.float32)
+        y_m11 = batch["he"].to(self.device, dtype=torch.float32)
+        bsz, _, h, w = x_m11.shape
+
+        with torch.no_grad():
+            cond = extract_physical_gland_conditioning(x_m11, mag=self.cfg.mag)
+            y_01 = (y_m11 * 0.5 + 0.5).clamp(0.0, 1.0)
+            ch_gt, ce_gt = deconvolve_ctump_od(y_01, mag=self.cfg.mag)
+            c1_gt = torch.cat([ch_gt, ce_gt], dim=1)
+
+            # Unbalanced Sinkhorn OT coupling (eps=0.04, tau=0.30) in OD/structure space
+            if bsz >= 2:
+                x_desc = extract_od_structure_descriptor(cond["c0_dry"], cond["m_tissue"], cond["m_lumen_clean"])
+                mt_y = ((ch_gt + ce_gt) > 0.08).float()
+                y_desc = extract_od_structure_descriptor(c1_gt, mt_y, None)
+                rho_tis_x = cond["m_tissue"].mean(dim=(1, 2, 3))
+                rho_lum_x = cond["m_lumen_clean"].mean(dim=(1, 2, 3))
+                rho_tis_y = mt_y.mean(dim=(1, 2, 3))
+                rho_lum_y = (1.0 - mt_y).mean(dim=(1, 2, 3)) * 0.2
+                pi_idx, ot_weights, _ = self.loss_suite.coupler.couple_with_weights(
+                    x_feat=x_desc,
+                    y_feat=y_desc,
+                    rho_tis_x=rho_tis_x,
+                    rho_tis_y=rho_tis_y,
+                    rho_lum_x=rho_lum_x,
+                    rho_lum_y=rho_lum_y,
+                )
+                c1_coupled = c1_gt[pi_idx]
+            else:
+                c1_coupled = c1_gt
+                ot_weights = torch.ones((bsz,), device=self.device, dtype=torch.float32)
+
+            tau_gate = cond["tau_gate"]
+            c0_dry = cond["c0_dry"] * tau_gate
+            # Logit-normal flow time t in [1e-3, 1 - 1e-3]
+            t = torch.sigmoid(torch.randn((bsz,), device=self.device, dtype=torch.float32) * 0.8).clamp(1e-3, 1.0 - 1e-3)
+            d_base = torch.full((bsz,), 1.0 / float(max(1, self.cfg.nfe)), device=self.device, dtype=torch.float32)
+            z_lat = self.model.sample_latent(bsz, (h, w), device=self.device)
+
+        with torch.amp.autocast(device_type=self.device.type, dtype=self.amp_dtype, enabled=self.amp_enabled):
+            sigma_lat, _ = self.model.predict_uncertainty_scales(cond)
+            c_t, v_target = self.model.sample_bridge_state(
+                c0_dry, c1_coupled, t, tau_gate=tau_gate, sigma_lat=sigma_lat
+            )
+            v_pred = self.model.forward_velocity(c_t, t, d_base, cond, z_latent=z_lat, sigma_lat=sigma_lat)
+
+        # Shortcut Self-Consistency Branch (Frans et al. ICLR 2025) on shared latent z_sc
+        n_sc = max(1, bsz // 2) if bsz >= 2 else 1
+        d_choices = torch.tensor([0.125, 0.25, 0.5], device=self.device, dtype=torch.float32)
+        d_sc = d_choices[torch.randint(0, 3, (n_sc,), device=self.device)]
+        t_sc = torch.rand((n_sc,), device=self.device, dtype=torch.float32) * (1.0 - 2.0 * d_sc).clamp(min=0.0)
+        cond_sc = {k: v[:n_sc] for k, v in cond.items()}
+        z_sc = z_lat[:n_sc]
+        c_t_sc, _ = self.model.sample_bridge_state(
+            c0_dry[:n_sc], c1_coupled[:n_sc], t_sc, tau_gate=tau_gate[:n_sc], sigma_lat=sigma_lat[:n_sc]
+        )
+
+        with torch.no_grad():
+            self.ema.ema_model.eval()
+            sig_ema, _ = self.ema.ema_model.predict_uncertainty_scales(cond_sc)
+            v1_ema = (
+                self.ema.ema_model.forward_velocity(c_t_sc, t_sc, d_sc, cond_sc, z_latent=z_sc, sigma_lat=sig_ema).float()
+                * tau_gate[:n_sc].float()
+            )
+            c_mid = F.relu(c_t_sc.float() + d_sc.view(n_sc, 1, 1, 1) * v1_ema) * tau_gate[:n_sc].float()
+            v2_ema = (
+                self.ema.ema_model.forward_velocity(
+                    c_mid, t_sc + d_sc, d_sc, cond_sc, z_latent=z_sc, sigma_lat=sig_ema
+                ).float()
+                * tau_gate[:n_sc].float()
+            )
+
+        with torch.amp.autocast(device_type=self.device.type, dtype=self.amp_dtype, enabled=self.amp_enabled):
+            v_2d_pred = (
+                self.model.forward_velocity(
+                    c_t_sc, t_sc, 2.0 * d_sc, cond_sc, z_latent=z_sc, sigma_lat=sigma_lat[:n_sc]
+                ).float()
+                * tau_gate[:n_sc].float()
+            )
+
+        # Multi-View Physical Overlap Equivariance & Posterior Contraction Loss (L_mvo)
+        mvo_loss: Optional[torch.Tensor] = None
+        mvo_metrics: Optional[Dict[str, float]] = None
+        if run_mvo:
+            ov_a = batch["overlap_a"][:n_sc].to(self.device, dtype=torch.float32)
+            ov_b = batch["overlap_b"][:n_sc].to(self.device, dtype=torch.float32)
+            H_ab = batch["H_a_to_b"][:n_sc].to(self.device, dtype=torch.float32)
+            with torch.amp.autocast(device_type=self.device.type, dtype=self.amp_dtype, enabled=self.amp_enabled):
+                post_a = self.model.sample_posterior_detailed(
+                    ov_a, num_samples=self.cfg.mvo_train_samples, nfe=1
+                )
+                post_b = self.model.sample_posterior_detailed(
+                    ov_b, num_samples=self.cfg.mvo_train_samples, nfe=1
+                )
+            mvo_loss, mvo_metrics = compute_multiview_overlap_loss(
+                mu_a=post_a["mean_conc"],
+                var_a=post_a["od_epistemic_variance_map"],
+                tau_a=post_a["tau_gate"],
+                mu_b=post_b["mean_conc"],
+                var_b=post_b["od_epistemic_variance_map"],
+                tau_b=post_b["tau_gate"],
+                H_a_to_b=H_ab,
+            )
+
+        # Strict FP32 Beer-Lambert reconstruction & unified Track A loss
+        with torch.amp.autocast(device_type=self.device.type, enabled=False):
+            t_view = t.float().view(bsz, 1, 1, 1)
+            v_gated = v_pred.float() * tau_gate.float()
+            c1_raw = F.relu(c_t.float() + (1.0 - t_view) * v_gated) * tau_gate.float()
+            c1_hat = apply_nuclear_cytoplasmic_steric_exclusion(c1_raw) * tau_gate.float()
+            pred_01 = self.model.bl_head.synthesize_from_conc(
+                c1_hat[:, 0:1], c1_hat[:, 1:2], m_glass=cond["m_glass"].float(), return_01=True
+            )
+            vh, ve = self.model.bl_head.effective_stain_vectors()
+
+            loss_total, metrics = self.loss_suite.compute_bridge_step_loss(
+                v_gated=v_gated,
+                v_target=v_target.float(),
+                t=t.float(),
+                c1_raw=c1_raw,
+                c1_hat=c1_hat,
+                c1_target=c1_coupled.float(),
+                c0_dry=c0_dry.float(),
+                pred_01=pred_01,
+                m_tissue=cond["m_tissue"].float(),
+                m_glass=cond["m_glass"].float(),
+                m_lumen_clean=cond["m_lumen_clean"].float(),
+                v_h=vh,
+                v_e=ve,
+                ot_weights=ot_weights,
+                shortcut_v_2d=v_2d_pred,
+                shortcut_v1_ema=v1_ema,
+                shortcut_v2_ema=v2_ema,
+                shortcut_tau_gate=tau_gate[:n_sc].float(),
+                mvo_loss=mvo_loss,
+                mvo_metrics=mvo_metrics,
+            )
+            metrics["ot_weight_min"] = round(float(ot_weights.min().item()), 4)
+            metrics["ot_weight_mean"] = round(float(ot_weights.mean().item()), 4)
+        return loss_total, metrics
+
+    @torch.no_grad()
+    def run_validation(self, step: int) -> Dict[str, Any]:
+        """Run K-sample posterior validation on EMA model, writing JSON summary & visual PNG."""
+        eval_model = self.ema.ema_model
+        eval_model.eval()
+        x_val = self.val_batch["unstained"].to(self.device, dtype=torch.float32)
+        ov_a = self.val_batch["overlap_a"].to(self.device, dtype=torch.float32)
+        ov_b = self.val_batch["overlap_b"].to(self.device, dtype=torch.float32)
+        H_ab = self.val_batch["H_a_to_b"].to(self.device, dtype=torch.float32)
+
+        post = eval_model.sample_posterior_detailed(
+            x_val,
+            num_samples=self.cfg.num_posterior_samples,
+            nfe=self.cfg.nfe,
+            seed=self.cfg.seed,
+        )
+        post_a = eval_model.sample_posterior_detailed(
+            ov_a, num_samples=self.cfg.num_posterior_samples, nfe=self.cfg.nfe, seed=self.cfg.seed + 11
+        )
+        post_b = eval_model.sample_posterior_detailed(
+            ov_b, num_samples=self.cfg.num_posterior_samples, nfe=self.cfg.nfe, seed=self.cfg.seed + 23
+        )
+
+        # Clean-glass zero-OD leak & stray-light OD ceiling compliance
+        mg = post["m_glass"].float()
+        mean_c = post["mean_conc"].float()
+        glass_od_leak = float((((mean_c[:, 0:1] + mean_c[:, 1:2]) * mg).sum() / mg.sum().clamp(min=1.0)).item())
+
+        od_rgb = eval_model.bl_head.conc_to_rgb_od(mean_c[:, 0:1], mean_c[:, 1:2], m_glass=mg, apply_ceiling=True)
+        ceil_t = torch.tensor(STRAY_LIGHT_OD_CEILING, device=od_rgb.device, dtype=torch.float32).view(1, 3, 1, 1)
+        max_ceil_excess = float(F.relu(od_rgb - ceil_t).max().item())
+
+        # Cross-view overlap equivariance & uncertainty calibration rank correlation
+        mu_a_w, valid_w = warp_perspective_3x3_torch(post_a["mean_conc"], H_ab, border_margin_px=1.0)
+        var_a_w, _ = warp_perspective_3x3_torch(post_a["od_epistemic_variance_map"], H_ab, border_margin_px=1.0)
+        tau_a_w, _ = warp_perspective_3x3_torch(post_a["tau_gate"], H_ab, border_margin_px=1.0)
+        m_ov = (valid_w * tau_a_w * post_b["tau_gate"]).clamp(0.0, 1.0)
+
+        err_map = (mu_a_w - post_b["mean_conc"]).abs().mean(dim=1, keepdim=True)
+        var_map = 0.5 * (var_a_w + post_b["od_epistemic_variance_map"]).mean(dim=1, keepdim=True)
+        ov_mae = float(((err_map * m_ov).sum() / m_ov.sum().clamp(min=1.0)).item())
+        ov_sel = (m_ov > 0.5).cpu().numpy()
+        spearman = _spearman_rank_corr(var_map.cpu().numpy()[ov_sel], err_map.cpu().numpy()[ov_sel])
+
+        panel_path = self.panel_dir / f"step_{step:06d}.png"
+        _save_validation_panel(panel_path, x_val, post)
+
+        summary: Dict[str, Any] = {
+            "step": int(step),
+            "mag": self.cfg.mag,
+            "nfe": int(self.cfg.nfe),
+            "num_posterior_samples": int(self.cfg.num_posterior_samples),
+            "overlap_source": self.overlap_source,
+            "mean_hallucination_risk": round(float(post["hallucination_risk_score"].mean().item()), 5),
+            "mean_od_epistemic_var": round(float(post["od_epistemic_variance_map"].mean().item()), 6),
+            "glass_od_leak": round(glass_od_leak, 6),
+            "stray_light_max_excess": round(max_ceil_excess, 6),
+            "overlap_od_mae": round(ov_mae, 5),
+            "var_error_spearman": round(spearman, 5),
+            "panel_file": panel_path.name,
+        }
+        with (self.out_dir / "val_summary.json").open("w", encoding="utf-8") as f:
+            json.dump(summary, f, indent=2)
+        return summary
+
+    def save_checkpoints(self, step: int, metrics: Dict[str, Any], val_summary: Optional[Dict[str, Any]] = None) -> None:
+        full_ckpt = build_safe_checkpoint(
+            self.model, self.ema, step=step, cfg=self.cfg, metrics=metrics, optimizer=self.optimizer, include_optimizer=True
+        )
+        _atomic_torch_save(full_ckpt, self.ckpt_dir / "last.pt")
+
+        weights_ckpt = build_safe_checkpoint(
+            self.model,
+            self.ema,
+            step=step,
+            cfg=self.cfg,
+            metrics=val_summary if val_summary is not None else metrics,
+            include_optimizer=False,
+        )
+        _atomic_torch_save(weights_ckpt, self.ckpt_dir / f"safe_weights_step_{step:06d}.pt")
+
+        score = (
+            float(val_summary["overlap_od_mae"]) + float(val_summary["glass_od_leak"])
+            if val_summary is not None
+            else float(metrics.get("loss_total", float("inf")))
+        )
+        if score <= self.best_val_score:
+            self.best_val_score = score
+            _atomic_torch_save(weights_ckpt, self.ckpt_dir / "best_safe_weights.pt")
+
+    def train(self) -> Dict[str, Any]:
+        """Run the full training loop and return final summary metrics."""
+        t0 = time.perf_counter()
+        with (self.out_dir / "config.json").open("w", encoding="utf-8") as f:
+            json.dump(asdict(self.cfg), f, indent=2)
+
+        metrics_log_path = self.out_dir / "train_metrics.jsonl"
+        data_iter = iter(self.train_loader)
+        last_metrics: Dict[str, float] = {}
+        last_val: Optional[Dict[str, Any]] = None
+
+        self.model.train()
+        while self.step < self.cfg.iters:
+            self.step += 1
+            lr_now = self.cfg.lr * self._lr_scale(self.step - 1)
+            for pg in self.optimizer.param_groups:
+                pg["lr"] = lr_now
+
+            self.optimizer.zero_grad(set_to_none=True)
+            accum_metrics: Dict[str, float] = {}
+            run_mvo = (self.cfg.mvo_every > 0) and (self.step % self.cfg.mvo_every == 0)
+
+            for micro in range(max(1, self.cfg.grad_accum)):
+                try:
+                    batch = next(data_iter)
+                except StopIteration:
+                    data_iter = iter(self.train_loader)
+                    batch = next(data_iter)
+
+                loss_mb, mb_metrics = self._compute_microbatch_loss(batch, run_mvo=(run_mvo and micro == 0))
+                if not bool(torch.isfinite(loss_mb).all().item()):
+                    raise FloatingPointError(f"Non-finite Track A loss at step {self.step}: {mb_metrics}")
+
+                (loss_mb / float(max(1, self.cfg.grad_accum))).backward()
+                for k, v in mb_metrics.items():
+                    accum_metrics[k] = accum_metrics.get(k, 0.0) + float(v) / float(max(1, self.cfg.grad_accum))
+
+            if self.cfg.grad_clip > 0:
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), max_norm=self.cfg.grad_clip)
+            self.optimizer.step()
+            self.ema.update(self.model)
+
+            last_metrics = {k: round(v, 5) for k, v in accum_metrics.items()}
+            last_metrics["step"] = float(self.step)
+            last_metrics["lr"] = round(lr_now, 7)
+
+            if self.step % max(1, self.cfg.log_every) == 0 or self.step == self.cfg.iters:
+                with metrics_log_path.open("a", encoding="utf-8") as f:
+                    f.write(json.dumps(last_metrics) + "\n")
+
+            do_val = (self.cfg.val_every > 0 and self.step % self.cfg.val_every == 0) or (self.step == self.cfg.iters)
+            if do_val:
+                last_val = self.run_validation(self.step)
+                self.model.train()
+
+            do_save = (self.cfg.save_every > 0 and self.step % self.cfg.save_every == 0) or (self.step == self.cfg.iters)
+            if do_save:
+                self.save_checkpoints(self.step, last_metrics, val_summary=last_val)
+
+        elapsed_s = round(time.perf_counter() - t0, 3)
+        return {
+            "status": "ok",
+            "steps_completed": int(self.step),
+            "elapsed_s": elapsed_s,
+            "device": str(self.device),
+            "amp_enabled": self.amp_enabled,
+            "amp_dtype": str(self.amp_dtype),
+            "overlap_source": self.overlap_source,
+            "last_metrics": last_metrics,
+            "val_summary": last_val,
+            "out_dir": str(self.out_dir),
+        }
+
+
+def parse_args(argv: Optional[Sequence[str]] = None) -> TrackATrainConfig:
+    parser = argparse.ArgumentParser(description="Track A Overlap-Equivariant Stochastic Flow Bridge Trainer")
+    parser.add_argument("--data-root", type=str, default="", help="Root directory containing 10X/4X slides")
+    parser.add_argument(
+        "--cohort-manifest",
+        "--manifest",
+        "--patient-manifest",
+        dest="cohort_manifest",
+        type=str,
+        default="",
+        help="Path to ctup_cohort_manifest.json",
+    )
+    parser.add_argument("--overlap-manifest", type=str, default="", help="Path to 3x3 physical overlap edges manifest")
+    parser.add_argument("--out-dir", type=str, default="./track_a_runs", help="Output directory for checkpoints & logs")
+    parser.add_argument("--mag", type=str, default="10X", choices=["4X", "10X"], help="Magnification calibration")
+    parser.add_argument("--iters", type=int, default=10000, help="Total optimizer iterations")
+    parser.add_argument("--batch-size", type=int, default=8, help="Per-step microbatch size")
+    parser.add_argument("--grad-accum", type=int, default=1, help="Gradient accumulation steps")
+    parser.add_argument("--patch-size", type=int, default=256, help="Native 1:1 sensor crop size")
+    parser.add_argument("--base-ch", type=int, default=48, help="Base channel width of OverlapStochasticBridgeNet")
+    parser.add_argument("--latent-ch", type=int, default=4, help="Gaussian latent channel width")
+    parser.add_argument("--nfe", type=int, default=2, help="Shortcut ODE/Bridge NFE steps per sample (1..4)")
+    parser.add_argument("--num-posterior-samples", type=int, default=4, help="Validation posterior draws K (4..8)")
+    parser.add_argument("--mvo-train-samples", type=int, default=2, help="Posterior draws K during L_mvo training")
+    parser.add_argument("--mvo-every", type=int, default=1, help="Apply L_mvo overlap loss every N steps")
+    parser.add_argument("--bridge-sigma", type=float, default=0.06, help="Brownian bridge diffusion scale")
+    parser.add_argument("--ot-eps", type=float, default=0.04, help="Unbalanced Sinkhorn entropy regularization")
+    parser.add_argument("--ot-tau", type=float, default=0.30, help="Unbalanced Sinkhorn marginal relaxation tau")
+    parser.add_argument("--lr", type=float, default=1.5e-4, help="AdamW peak learning rate")
+    parser.add_argument("--weight-decay", type=float, default=1e-2, help="AdamW weight decay")
+    parser.add_argument("--grad-clip", type=float, default=1.0, help="Global gradient norm clip")
+    parser.add_argument("--ema-decay", type=float, default=0.995, help="EMA target decay for Shortcut consistency")
+    parser.add_argument("--save-every", type=int, default=500, help="Save safe checkpoints every N steps")
+    parser.add_argument("--val-every", type=int, default=250, help="Run K-sample validation every N steps")
+    parser.add_argument("--log-every", type=int, default=25, help="Append JSONL metrics every N steps")
+    parser.add_argument("--amp-dtype", type=str, default="auto", choices=["auto", "bf16", "fp32"])
+    parser.add_argument("--use-checkpoint", action="store_true", help="Enable activation gradient checkpointing")
+    parser.add_argument("--num-workers", type=int, default=0, help="PyTorch DataLoader worker count")
+    parser.add_argument("--seed", type=int, default=2026, help="Deterministic RNG seed")
+    parser.add_argument("--device", type=str, default="auto", choices=["auto", "cuda", "cpu"])
+    parser.add_argument("--resume", type=str, default="", help="Checkpoint path or 'auto' to resume last.pt")
+    parser.add_argument("--smoke-test", action="store_true", help="Run fast 2-step synthetic CPU smoke test (<3s)")
+
+    ns = parser.parse_args(argv)
+    return TrackATrainConfig(
+        data_root=ns.data_root,
+        cohort_manifest=ns.cohort_manifest,
+        overlap_manifest=ns.overlap_manifest,
+        out_dir=ns.out_dir,
+        mag=ns.mag,
+        iters=ns.iters,
+        batch_size=ns.batch_size,
+        grad_accum=ns.grad_accum,
+        patch_size=ns.patch_size,
+        base_ch=ns.base_ch,
+        latent_ch=ns.latent_ch,
+        nfe=ns.nfe,
+        num_posterior_samples=ns.num_posterior_samples,
+        mvo_train_samples=ns.mvo_train_samples,
+        mvo_every=ns.mvo_every,
+        bridge_sigma=ns.bridge_sigma,
+        ot_eps=ns.ot_eps,
+        ot_tau=ns.ot_tau,
+        lr=ns.lr,
+        weight_decay=ns.weight_decay,
+        grad_clip=ns.grad_clip,
+        ema_decay=ns.ema_decay,
+        save_every=ns.save_every,
+        val_every=ns.val_every,
+        log_every=ns.log_every,
+        amp_dtype=ns.amp_dtype,
+        use_checkpoint=ns.use_checkpoint,
+        num_workers=ns.num_workers,
+        seed=ns.seed,
+        device=ns.device,
+        resume=ns.resume,
+        smoke_test=ns.smoke_test,
+    )
+
+
+def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+    cfg = parse_args(argv)
+    trainer = TrackATrainer(cfg)
+    summary = trainer.train()
+    print(json.dumps(summary, indent=2))
+    return summary
+
+
+if __name__ == "__main__":
+    main()

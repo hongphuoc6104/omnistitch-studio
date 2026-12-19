@@ -1,5 +1,5 @@
 # =============================================================================
-# Unpaired Deep Generative Virtual H&E Staining — .gitignore
+# Trust-Calibrated & Morphometry-Verified Computational Histology — .gitignore
 # =============================================================================
 
 # Python bytecode & packaging caches
@@ -25,15 +25,20 @@ env/
 Thumbs.db
 *.log
 
-# Runtime outputs & raw image caches
+# Runtime outputs, training runs & raw image caches
 data/
 uploads/
+runs/
+checkpoints/
 runtime_outputs/
 unpaired_virtual_he/webapp/runtime_outputs/
 *.tif
 *.tiff
 *.dzi
 *_files/
+*.zip
+*.tar
+*.tar.gz
 
 # Model checkpoints & large binary artifacts (NEVER commit to Git)
 weights_archive/
@@ -50,11 +55,12 @@ weights_archive/
 
 # Security, credentials, cookies, tokens & local agent caches (NEVER commit)
 .env
-.env.*
+.env*
 *secret*
 *cookie*
 *token*
 *credential*
+*storage_state*
 storage_state.json
 token.json
 accounts.json
@@ -62,3 +68,5 @@ accounts.json
 .nblm/
 .colab_scratch/
 .test_scratch/
+*.local.json
+*.local.yaml

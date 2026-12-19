@@ -1,0 +1,743 @@
+"""Loss functions, exact planar cubical Betti topology, and 4-way panoptic hallucination audit for Track B.
+
+Includes:
+- Stage 1 (`PR-DegradNet v2`): `compute_2d_fft_log_psd_loss`, `TissueStratifiedPatchSWDLoss`,
+  hinge GAN losses.
+- Stage 2 (`BioSim2Real-PanopticNet`):
+  1. `HeteroscedasticBeerLambertODLoss` (calibrated aleatoric OD NLL + glass zero-OD + stray-light ceiling).
+  2. `HoVerNeXtInstanceLoss` (`NP` BCE+Dice, `HV` MSE + MSGE spatial Sobel gradient, focal seed/bnd,
+     plus explicit `ghost_mask` zero-nucleus anti-phantom penalty).
+  3. `EvidentialDirichletLoss` (Sensoy-style digamma risk + annealed KL-to-uniform + explicit
+     `uncertain_mask` vacuity supervision).
+  4. `DifferentiableBettiGlandLoss` (Dice + lumen-wall enclosure barrier + differentiable
+     Euler/hole-persistence surrogate) + exact 2D planar cubical `compute_planar_betti_numbers`.
+  5. `MATCHTopoConsistencyLoss` (NeurIPS 2025 dual-level MC-dropout perturbation consistency).
+  6. `MultiViewOverlapEquivarianceLoss` (3x3 homography overlap consistency + variance calibration).
+- Stage 3 Evaluation:
+  - `compute_four_way_panoptic_audit` (dataset-aggregated `mPQ+_6`, `mPQ+_4major`, `2-rare PQ`,
+    `bPQ`, `FP_phantom`, `TP_misclass` 6x6 confusion, `ghost_crypt_fp_rate`, `BE_0`, `BE_1`).
+  - `compute_hallucination_nonconformity_score` & `calibrate_patient_cluster_conformal`.
+"""
+
+from __future__ import annotations
+
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import cv2
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .models import (
+    MAJOR_4_CLASS_INDICES,
+    RARE_GRANULOCYTE_INDICES,
+    warp_feature_homography_3x3,
+)
+from .optics_sim2real import STRAY_LIGHT_OD_CEILING
+
+
+def compute_2d_fft_log_psd_loss(
+    synth_01: torch.Tensor,
+    real_01: torch.Tensor,
+    num_radial_bins: int = 16,
+    num_angular_bins: int = 8,
+) -> torch.Tensor:
+    """Match radial AND angular 2D log power spectral density to real CTUMP dry scatter + chatter."""
+    lum_s = 0.299 * synth_01[:, 0] + 0.587 * synth_01[:, 1] + 0.114 * synth_01[:, 2]
+    lum_r = 0.299 * real_01[:, 0] + 0.587 * real_01[:, 1] + 0.114 * real_01[:, 2]
+    lum_s = lum_s - lum_s.mean(dim=(-2, -1), keepdim=True)
+    lum_r = lum_r - lum_r.mean(dim=(-2, -1), keepdim=True)
+
+    psd_s = torch.log1p(torch.fft.fftshift(torch.fft.fft2(lum_s.float()), dim=(-2, -1)).abs().pow(2)).mean(dim=0)
+    psd_r = torch.log1p(torch.fft.fftshift(torch.fft.fft2(lum_r.float()), dim=(-2, -1)).abs().pow(2)).mean(dim=0)
+
+    h, w = psd_s.shape
+    yy = torch.linspace(-1.0, 1.0, h, device=synth_01.device)
+    xx = torch.linspace(-1.0, 1.0, w, device=synth_01.device)
+    gy, gx = torch.meshgrid(yy, xx, indexing="ij")
+    rad = torch.sqrt(gx * gx + gy * gy)
+    ang = torch.atan2(gy, gx)  # [-pi, pi]
+
+    r_edges = torch.linspace(0.03, 1.0, num_radial_bins + 1, device=synth_01.device)
+    rad_loss = torch.tensor(0.0, device=synth_01.device)
+    valid_r = 0
+    for i in range(num_radial_bins):
+        ring = (rad >= r_edges[i]) & (rad < r_edges[i + 1])
+        if int(ring.sum().item()) > 4:
+            rad_loss = rad_loss + F.l1_loss(psd_s[ring].mean(), psd_r[ring].mean())
+            rad_loss = rad_loss + 0.4 * F.l1_loss(psd_s[ring].std(), psd_r[ring].std())
+            valid_r += 1
+
+    # Angular anisotropy loss in mid-high frequency band [0.15, 0.85] (captures microtome streaks).
+    a_edges = torch.linspace(-np.pi, np.pi, num_angular_bins + 1, device=synth_01.device)
+    ang_loss = torch.tensor(0.0, device=synth_01.device)
+    valid_a = 0
+    mid_band = (rad >= 0.15) & (rad <= 0.85)
+    for i in range(num_angular_bins):
+        wedge = mid_band & (ang >= a_edges[i]) & (ang < a_edges[i + 1])
+        if int(wedge.sum().item()) > 4:
+            ang_loss = ang_loss + F.l1_loss(psd_s[wedge].mean(), psd_r[wedge].mean())
+            valid_a += 1
+
+    return rad_loss / max(valid_r, 1) + 0.5 * ang_loss / max(valid_a, 1)
+
+
+class TissueStratifiedPatchSWDLoss(nn.Module):
+    """Fast orthonormal Sliced Wasserstein Distance over foreground tissue patches (zero downloads)."""
+
+    def __init__(self, patch_size: int = 5, num_projections: int = 48, num_samples: int = 256) -> None:
+        super().__init__()
+        self.patch_size = int(patch_size)
+        self.num_projections = int(num_projections)
+        self.num_samples = int(num_samples)
+
+    def _sample_patches(self, img_01: torch.Tensor, tissue_mask: Optional[torch.Tensor]) -> torch.Tensor:
+        p = self.patch_size
+        # Unfold into (B, 3*p*p, L)
+        patches = F.unfold(img_01.float(), kernel_size=p, stride=max(1, p // 2))
+        patches = patches.transpose(1, 2)  # (B, L, D)
+        if tissue_mask is not None:
+            m_unf = F.unfold(tissue_mask.float(), kernel_size=p, stride=max(1, p // 2)).mean(dim=1)  # (B, L)
+            flat_p = patches.reshape(-1, patches.shape[-1])
+            flat_m = m_unf.reshape(-1)
+            fg_idx = torch.nonzero(flat_m >= 0.35, as_tuple=False).squeeze(-1)
+            if fg_idx.numel() >= 16:
+                pool = flat_p[fg_idx]
+            else:
+                pool = flat_p
+        else:
+            pool = patches.reshape(-1, patches.shape[-1])
+
+        n = pool.shape[0]
+        if n > self.num_samples:
+            perm = torch.randperm(n, device=pool.device)[: self.num_samples]
+            pool = pool[perm]
+        return pool
+
+    def forward(
+        self,
+        pred_01: torch.Tensor,
+        target_01: torch.Tensor,
+        pred_mask: Optional[torch.Tensor] = None,
+        target_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        p_s = self._sample_patches(pred_01, pred_mask)
+        p_t = self._sample_patches(target_01, target_mask)
+        n = min(p_s.shape[0], p_t.shape[0])
+        if n < 8:
+            return torch.tensor(0.0, device=pred_01.device)
+        p_s = p_s[:n]
+        p_t = p_t[:n]
+
+        d = p_s.shape[1]
+        proj = torch.randn(d, self.num_projections, device=pred_01.device)
+        proj = proj / proj.norm(dim=0, keepdim=True).clamp(min=1e-6)
+
+        s_proj = torch.sort(p_s @ proj, dim=0).values
+        t_proj = torch.sort(p_t @ proj, dim=0).values
+        return F.l1_loss(s_proj, t_proj)
+
+
+def stage1_critic_hinge_loss(
+    real_preds: Sequence[torch.Tensor],
+    fake_preds: Sequence[torch.Tensor],
+) -> torch.Tensor:
+    loss = torch.tensor(0.0, device=real_preds[0].device)
+    for rp, fp in zip(real_preds, fake_preds):
+        loss = loss + (F.relu(1.0 - rp).mean() + F.relu(1.0 + fp).mean())
+    return loss / float(len(real_preds))
+
+
+def stage1_gen_hinge_loss(fake_preds: Sequence[torch.Tensor]) -> torch.Tensor:
+    loss = torch.tensor(0.0, device=fake_preds[0].device)
+    for fp in fake_preds:
+        loss = loss + (-fp.mean())
+    return loss / float(len(fake_preds))
+
+
+class HeteroscedasticBeerLambertODLoss(nn.Module):
+    """Calibrated heteroscedastic Gaussian NLL in `(C_H, C_E)` OD space + glass & stray-light locks."""
+
+    def __init__(self, glass_weight: float = 2.0, ceiling_weight: float = 1.0) -> None:
+        super().__init__()
+        self.glass_weight = float(glass_weight)
+        self.ceiling_weight = float(ceiling_weight)
+
+    def forward(
+        self,
+        mu_ch: torch.Tensor,
+        mu_ce: torch.Tensor,
+        logvar_ch: torch.Tensor,
+        logvar_ce: torch.Tensor,
+        virt_od: torch.Tensor,
+        target_ch: torch.Tensor,
+        target_ce: torch.Tensor,
+        tissue_mask: torch.Tensor,
+    ) -> Dict[str, torch.Tensor]:
+        m_tis = tissue_mask.float().clamp(0.0, 1.0)
+        m_glass = (1.0 - m_tis).clamp(0.0, 1.0)
+
+        inv_var_h = torch.exp(-logvar_ch.float())
+        inv_var_e = torch.exp(-logvar_ce.float())
+        nll_h = 0.5 * (inv_var_h * (mu_ch.float() - target_ch.float()).pow(2) + logvar_ch.float())
+        nll_e = 0.5 * (inv_var_e * (mu_ce.float() - target_ce.float()).pow(2) + logvar_ce.float())
+        # Shift by +3.5 so printed NLL stays comfortably non-negative while keeping exact gradients.
+        nll_map = nll_h + nll_e + 3.5
+        denom = m_tis.sum().clamp(min=1.0)
+        loss_nll = (nll_map * m_tis).sum() / denom
+        loss_l1 = ((mu_ch - target_ch).abs() + (mu_ce - target_ce).abs()).mul(m_tis).sum() / denom
+
+        # Blank glass neutrality lock: force OD -> 0 on open slide glass.
+        loss_glass = ((mu_ch.pow(2) + mu_ce.pow(2)) * m_glass).sum() / m_glass.sum().clamp(min=1.0)
+
+        # Stray-light OD saturation ceiling [1.860, 1.667, 1.860].
+        ceil = torch.tensor(STRAY_LIGHT_OD_CEILING, device=virt_od.device, dtype=torch.float32).view(1, 3, 1, 1)
+        loss_ceil = F.relu(virt_od.float() - ceil).pow(2).mean()
+
+        total = loss_nll + 1.5 * loss_l1 + self.glass_weight * loss_glass + self.ceiling_weight * loss_ceil
+        return {
+            "od_total": total,
+            "od_nll": loss_nll,
+            "od_l1": loss_l1,
+            "od_glass": loss_glass,
+            "od_ceil": loss_ceil,
+        }
+
+
+def _soft_dice_loss(logits: torch.Tensor, targets: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
+    probs = torch.sigmoid(logits.float())
+    t = targets.float()
+    inter = (probs * t).sum(dim=(1, 2, 3))
+    denom = probs.sum(dim=(1, 2, 3)) + t.sum(dim=(1, 2, 3))
+    return (1.0 - (2.0 * inter + eps) / (denom + eps)).mean()
+
+
+class HoVerNeXtInstanceLoss(nn.Module):
+    """Decoupled HoVer-NeXt nuclear geometry loss (`NP`, `HV` MSE + MSGE, seeds, boundary, anti-phantom)."""
+
+    def __init__(self, phantom_weight: float = 3.0) -> None:
+        super().__init__()
+        self.phantom_weight = float(phantom_weight)
+        sobel_x = torch.tensor([[-1.0, 0.0, 1.0], [-2.0, 0.0, 2.0], [-1.0, 0.0, 1.0]], dtype=torch.float32) / 8.0
+        sobel_y = sobel_x.T
+        self.register_buffer("sobel_x", sobel_x.view(1, 1, 3, 3))
+        self.register_buffer("sobel_y", sobel_y.view(1, 1, 3, 3))
+
+    def _msge_loss(self, pred_hv: torch.Tensor, target_hv: torch.Tensor, focus_mask: torch.Tensor) -> torch.Tensor:
+        """Mean squared spatial gradient error on horizontal & vertical distance maps."""
+        sx = self.sobel_x.to(pred_hv.device, dtype=torch.float32)
+        sy = self.sobel_y.to(pred_hv.device, dtype=torch.float32)
+        px_gx = F.conv2d(F.pad(pred_hv[:, 0:1].float(), (1, 1, 1, 1), mode="reflect"), sx)
+        tx_gx = F.conv2d(F.pad(target_hv[:, 0:1].float(), (1, 1, 1, 1), mode="reflect"), sx)
+        py_gy = F.conv2d(F.pad(pred_hv[:, 1:2].float(), (1, 1, 1, 1), mode="reflect"), sy)
+        ty_gy = F.conv2d(F.pad(target_hv[:, 1:2].float(), (1, 1, 1, 1), mode="reflect"), sy)
+        err = (px_gx - tx_gx).pow(2) + (py_gy - ty_gy).pow(2)
+        return (err * focus_mask).sum() / focus_mask.sum().clamp(min=1.0)
+
+    def forward(
+        self,
+        inst_np_logit: torch.Tensor,
+        inst_hv: torch.Tensor,
+        inst_seed_logit: torch.Tensor,
+        inst_bnd_logit: torch.Tensor,
+        target_np: torch.Tensor,
+        target_hv: torch.Tensor,
+        target_seed: Optional[torch.Tensor] = None,
+        target_bnd: Optional[torch.Tensor] = None,
+        ghost_mask: Optional[torch.Tensor] = None,
+    ) -> Dict[str, torch.Tensor]:
+        t_np = target_np.float().clamp(0.0, 1.0)
+        loss_np = F.binary_cross_entropy_with_logits(inst_np_logit.float(), t_np) + _soft_dice_loss(inst_np_logit, t_np)
+
+        fg = (t_np > 0.5).float()
+        hv_mse = ((inst_hv.float() - target_hv.float()).pow(2).sum(dim=1, keepdim=True) * (fg + 0.1)).sum() / (
+            (fg + 0.1).sum().clamp(min=1.0)
+        )
+        hv_msge = self._msge_loss(inst_hv, target_hv, fg)
+
+        if target_seed is None:
+            # Derive soft nuclear centers from small HV magnitude inside foreground nuclei.
+            hv_norm = torch.sqrt(target_hv[:, 0:1].pow(2) + target_hv[:, 1:2].pow(2) + 1e-8)
+            t_seed = ((hv_norm < 0.38) & (fg > 0.5)).float()
+        else:
+            t_seed = target_seed.float()
+        if target_bnd is None:
+            eroded = -F.max_pool2d(-F.pad(fg, (1, 1, 1, 1), mode="reflect"), kernel_size=3, stride=1)
+            t_bnd = (fg - eroded).clamp(0.0, 1.0)
+        else:
+            t_bnd = target_bnd.float()
+
+        loss_seed = F.binary_cross_entropy_with_logits(inst_seed_logit.float(), t_seed)
+        loss_bnd = F.binary_cross_entropy_with_logits(inst_bnd_logit.float(), t_bnd)
+
+        # Explicit anti-phantom penalty on acellular Ghost Crypts & Anucleate RBC controls!
+        if ghost_mask is not None and float(ghost_mask.sum().item()) > 0.5:
+            gm = ghost_mask.float().clamp(0.0, 1.0)
+            np_prob = torch.sigmoid(inst_np_logit.float())
+            loss_phantom = (np_prob.pow(2) * gm).sum() / gm.sum().clamp(min=1.0)
+        else:
+            loss_phantom = torch.tensor(0.0, device=inst_np_logit.device)
+
+        total = loss_np + 1.5 * hv_mse + 1.5 * hv_msge + 0.5 * (loss_seed + loss_bnd) + self.phantom_weight * loss_phantom
+        return {
+            "inst_total": total,
+            "inst_np": loss_np,
+            "inst_hv": hv_mse + hv_msge,
+            "inst_phantom": loss_phantom,
+        }
+
+
+class EvidentialDirichletLoss(nn.Module):
+    """Evidential Deep Learning Dirichlet loss (6-class phenotyping + calibrated epistemic vacuity).
+
+    For foreground pixels with class `y in {1..K}` (0 = background):
+    - Minimizes expected cross-entropy `sum_c y_c * (digamma(S) - digamma(alpha_c))`.
+    - Penalizes misleading evidence via KL(Dir(alpha_tilde) || Dir(1)) annealed by `kl_weight`.
+    - On `uncertain_mask` (e.g. optical defocus OOB), directly pushes evidence `e -> 0` so
+      `vacuity u_cell = K / S -> 1.0` instead of overconfident hallucination!
+    """
+
+    def __init__(self, num_classes: int = 6, kl_weight: float = 0.15, uncertain_weight: float = 1.5) -> None:
+        super().__init__()
+        self.num_classes = int(num_classes)
+        self.kl_weight = float(kl_weight)
+        self.uncertain_weight = float(uncertain_weight)
+
+    @staticmethod
+    def _kl_dirichlet_uniform(alpha: torch.Tensor) -> torch.Tensor:
+        k = alpha.shape[1]
+        s = alpha.sum(dim=1, keepdim=True)
+        ones = torch.ones_like(alpha)
+        lgamma_s = torch.lgamma(s)
+        lgamma_k = torch.lgamma(torch.tensor(float(k), device=alpha.device, dtype=alpha.dtype))
+        sum_lgamma_a = torch.lgamma(alpha).sum(dim=1, keepdim=True)
+        term = ((alpha - ones) * (torch.digamma(alpha) - torch.digamma(s))).sum(dim=1, keepdim=True)
+        return (lgamma_s - lgamma_k - sum_lgamma_a + term).clamp(min=0.0)
+
+    def forward(
+        self,
+        ct_alpha: torch.Tensor,
+        ct_vacuity: torch.Tensor,
+        ct_label: torch.Tensor,
+        uncertain_mask: Optional[torch.Tensor] = None,
+        anneal_factor: float = 1.0,
+    ) -> Dict[str, torch.Tensor]:
+        alpha = ct_alpha.float().clamp(min=1.0)
+        # Foreground nuclei have ct_label in 1..K; 0 is background.
+        fg = (ct_label > 0) & (ct_label <= self.num_classes)
+        if uncertain_mask is not None:
+            fg = fg & (uncertain_mask.squeeze(1) < 0.5)
+
+        if int(fg.sum().item()) > 0:
+            cls_idx = (ct_label.clamp(min=1, max=self.num_classes) - 1).long()
+            y_oh = F.one_hot(cls_idx, num_classes=self.num_classes).permute(0, 3, 1, 2).float()
+            s = alpha.sum(dim=1, keepdim=True)
+            ece = (y_oh * (torch.digamma(s) - torch.digamma(alpha))).sum(dim=1, keepdim=True)
+            alpha_tilde = y_oh + (1.0 - y_oh) * alpha
+            kl = self._kl_dirichlet_uniform(alpha_tilde)
+            fg_f = fg.unsqueeze(1).float()
+            loss_edl = ((ece + self.kl_weight * float(anneal_factor) * kl) * fg_f).sum() / fg_f.sum().clamp(min=1.0)
+        else:
+            loss_edl = torch.tensor(0.0, device=alpha.device)
+
+        if uncertain_mask is not None and float(uncertain_mask.sum().item()) > 0.5:
+            um = uncertain_mask.float().clamp(0.0, 1.0)
+            # Push vacuity u_cell -> 1.0 (zero spurious evidence) on physically unrecoverable defocus!
+            loss_unc = ((1.0 - ct_vacuity.float()).pow(2) * um).sum() / um.sum().clamp(min=1.0)
+        else:
+            loss_unc = torch.tensor(0.0, device=alpha.device)
+
+        return {
+            "edl_total": loss_edl + self.uncertain_weight * loss_unc,
+            "edl_cls": loss_edl,
+            "edl_unc": loss_unc,
+        }
+
+
+def compute_planar_betti_numbers(binary_mask: np.ndarray) -> Tuple[int, int]:
+    """Exact planar cubical Betti numbers `(beta_0, beta_1)` on a 2D binary mask.
+
+    - `beta_0`: Number of 4-connected foreground components.
+    - `beta_1`: Number of enclosed 8-connected background holes (not touching image border).
+    """
+    fg = (binary_mask > 0).astype(np.uint8)
+    n_fg, _ = cv2.connectedComponents(fg, connectivity=4)
+    beta_0 = max(0, int(n_fg) - 1)
+
+    bg = (1 - fg).astype(np.uint8)
+    n_bg, labels_bg = cv2.connectedComponents(bg, connectivity=8)
+    if n_bg <= 1:
+        return beta_0, 0
+    border_labels = set(np.unique(labels_bg[0, :]).tolist())
+    border_labels.update(np.unique(labels_bg[-1, :]).tolist())
+    border_labels.update(np.unique(labels_bg[:, 0]).tolist())
+    border_labels.update(np.unique(labels_bg[:, -1]).tolist())
+    border_labels.discard(0)
+    total_bg_comps = set(range(1, int(n_bg)))
+    enclosed_holes = total_bg_comps - border_labels
+    return beta_0, len(enclosed_holes)
+
+
+class DifferentiableBettiGlandLoss(nn.Module):
+    """SparseBM-inspired differentiable topological gland & lumen loss (`interior`, `lumen`, `wall`).
+
+    Combines pixelwise BCE+Dice with:
+    1. Lumen-Wall Enclosure Barrier: penalizes predicted lumen pixels whose immediate neighborhood
+       lacks a closed epithelial gland wall (prevents spurious open-glass lumens & broken crypt loops).
+    2. Differentiable Soft Euler / Multi-Threshold Persistence Filtration Loss: computes differentiable
+       2D cubical Euler characteristic `chi(P_t) = V - E + F` across filtration thresholds `t in {0.25, 0.50, 0.75}`
+       and matches predicted vs ground-truth filtration curves (exact `beta_0 - beta_1` topology gradient!).
+    """
+
+    def __init__(self, topo_weight: float = 0.25, enclosure_weight: float = 0.50) -> None:
+        super().__init__()
+        self.topo_weight = float(topo_weight)
+        self.enclosure_weight = float(enclosure_weight)
+
+    @staticmethod
+    def _soft_cubical_euler_density(prob: torch.Tensor) -> torch.Tensor:
+        """Differentiable normalized 2D cubical Euler characteristic `(V - E + F) / (H*W)`."""
+        # Vertices: pixels; Edges: horizontal + vertical adjacent pairs; Faces: 2x2 squares.
+        v = prob.mean(dim=(1, 2, 3))
+        e_h = (prob[:, :, :, :-1] * prob[:, :, :, 1:]).mean(dim=(1, 2, 3))
+        e_v = (prob[:, :, :-1, :] * prob[:, :, 1:, :]).mean(dim=(1, 2, 3))
+        faces = (
+            prob[:, :, :-1, :-1]
+            * prob[:, :, :-1, 1:]
+            * prob[:, :, 1:, :-1]
+            * prob[:, :, 1:, 1:]
+        ).mean(dim=(1, 2, 3))
+        return v - e_h - e_v + faces
+
+    def forward(
+        self,
+        gland_logits: torch.Tensor,
+        target_gland: torch.Tensor,
+    ) -> Dict[str, torch.Tensor]:
+        # target_gland: (B, 3, H, W) = [interior, lumen, wall]
+        t = target_gland.float().clamp(0.0, 1.0)
+        loss_seg = F.binary_cross_entropy_with_logits(gland_logits.float(), t) + _soft_dice_loss(gland_logits, t)
+
+        probs = torch.sigmoid(gland_logits.float())
+        p_lumen = probs[:, 1:2]
+        p_wall = probs[:, 2:3]
+
+        # 1. Enclosure barrier: a lumen boundary pixel must touch an epithelial wall.
+        dilated_lumen = F.max_pool2d(F.pad(p_lumen, (1, 1, 1, 1), mode="reflect"), kernel_size=3, stride=1)
+        lumen_rim = (dilated_lumen - p_lumen).clamp(min=0.0)
+        loss_enclosure = (lumen_rim * (1.0 - p_wall)).mean()
+
+        # 2. Multi-threshold soft cubical Euler filtration matching on gland wall (beta_0 - beta_1!).
+        loss_euler = torch.tensor(0.0, device=gland_logits.device)
+        for thr in (0.30, 0.50, 0.70):
+            p_filt = torch.sigmoid((p_wall - thr) * 12.0)
+            t_filt = torch.sigmoid((t[:, 2:3] - thr) * 12.0)
+            loss_euler = loss_euler + F.l1_loss(
+                self._soft_cubical_euler_density(p_filt),
+                self._soft_cubical_euler_density(t_filt),
+            )
+        loss_euler = loss_euler / 3.0
+
+        total = loss_seg + self.enclosure_weight * loss_enclosure + self.topo_weight * loss_euler * 10.0
+        return {
+            "gland_total": total,
+            "gland_seg": loss_seg,
+            "gland_topo": loss_enclosure + loss_euler * 10.0,
+        }
+
+
+class MATCHTopoConsistencyLoss(nn.Module):
+    """NeurIPS 2025 MATCH-inspired dual-level MC-dropout topological consistency on unlabeled CTUMP THO."""
+
+    def forward(
+        self,
+        out_pass1: Dict[str, torch.Tensor],
+        out_pass2: Dict[str, torch.Tensor],
+    ) -> torch.Tensor:
+        np1 = torch.sigmoid(out_pass1["inst_np_logit"].float())
+        np2 = torch.sigmoid(out_pass2["inst_np_logit"].float())
+        gl1 = torch.sigmoid(out_pass1["gland_logits"].float())
+        gl2 = torch.sigmoid(out_pass2["gland_logits"].float())
+
+        # Pixel + soft Euler topology persistence across two stochastic dropout/photometric passes.
+        l_pix = F.mse_loss(np1, np2) + F.mse_loss(gl1, gl2)
+        e1 = DifferentiableBettiGlandLoss._soft_cubical_euler_density(gl1[:, 2:3])
+        e2 = DifferentiableBettiGlandLoss._soft_cubical_euler_density(gl2[:, 2:3])
+        l_topo = F.l1_loss(e1, e2) * 10.0
+        # Semantic cell-type JS-like symmetric KL consistency.
+        p1 = out_pass1["ct_prob"].float().clamp(1e-5, 1.0)
+        p2 = out_pass2["ct_prob"].float().clamp(1e-5, 1.0)
+        l_ct = 0.5 * (
+            (p1 * (p1.log() - p2.log())).sum(dim=1).mean()
+            + (p2 * (p2.log() - p1.log())).sum(dim=1).mean()
+        )
+        return l_pix + 0.5 * l_topo + 0.25 * l_ct
+
+
+class MultiViewOverlapEquivarianceLoss(nn.Module):
+    """Physical Multi-View Overlap Equivariance (`L_mvo_equiv`) via strict 3x3 projective homography.
+
+    Enforces that overlapping views `(view_A, view_B, H_A_to_B)` of the EXACT SAME physical cell
+    produce consistent mean OD chromophores, nuclear geometry, and cell types, while calibrating
+    predicted aleatoric uncertainty `stain_aleatoric_std` against empirical cross-view divergence.
+    """
+
+    def forward(
+        self,
+        out_a: Dict[str, torch.Tensor],
+        out_b: Dict[str, torch.Tensor],
+        H_a_to_b: torch.Tensor,
+    ) -> Dict[str, torch.Tensor]:
+        # Warp B's predictions into A's coordinate frame via exact 3x3 projective homography.
+        np_a = torch.sigmoid(out_a["inst_np_logit"].float())
+        np_b_w, valid = warp_feature_homography_3x3(torch.sigmoid(out_b["inst_np_logit"].float()), H_a_to_b)
+
+        od_a = torch.cat([out_a["stain_mu_ch"].float(), out_a["stain_mu_ce"].float()], dim=1)
+        od_b = torch.cat([out_b["stain_mu_ch"].float(), out_b["stain_mu_ce"].float()], dim=1)
+        od_b_w, _ = warp_feature_homography_3x3(od_b, H_a_to_b)
+
+        ct_a = out_a["ct_prob"].float().clamp(1e-5, 1.0)
+        ct_b_w, _ = warp_feature_homography_3x3(out_b["ct_prob"].float(), H_a_to_b)
+        ct_b_w = ct_b_w.clamp(1e-5, 1.0)
+
+        denom = valid.sum().clamp(min=1.0)
+        diff_np = ((np_a - np_b_w).abs() * valid).sum() / denom
+        diff_od_map = (od_a - od_b_w).abs().mean(dim=1, keepdim=True)
+        diff_od = (diff_od_map * valid).sum() / denom
+        kl_ct = ((ct_a * (ct_a.log() - ct_b_w.log())).sum(dim=1, keepdim=True) * valid).sum() / denom
+
+        # Calibrate predicted stain std to track empirical cross-view discrepancy (detached target).
+        pred_std = out_a["stain_aleatoric_std"].float()
+        cal_loss = ((pred_std - diff_od_map.detach()).pow(2) * valid).sum() / denom
+
+        return {
+            "mvo_total": diff_np + 1.5 * diff_od + 0.5 * kl_ct + 0.5 * cal_loss,
+            "mvo_np": diff_np,
+            "mvo_od": diff_od,
+            "mvo_ct": kl_ct,
+            "delta_overlap_mean": diff_od.detach(),
+        }
+
+
+def compute_four_way_panoptic_audit(
+    pred_inst_map: np.ndarray,
+    pred_type_map: np.ndarray,
+    gt_inst_map: np.ndarray,
+    gt_type_map: np.ndarray,
+    pred_gland_wall: Optional[np.ndarray] = None,
+    gt_gland_wall: Optional[np.ndarray] = None,
+    ghost_mask: Optional[np.ndarray] = None,
+    num_classes: int = 6,
+    iou_thresh: float = 0.5,
+) -> Dict[str, object]:
+    """Exact 4-Way Panoptic Hallucination Decomposition & Stratified `mPQ+` Evaluator.
+
+    Separates every predicted cell instance into:
+    1. `TP_correct`: Matched GT nucleus (IoU > 0.5) AND correct semantic cell class.
+    2. `FP_phantom`: Unmatched predicted nucleus (hallucinated out of stroma/ghost crypt/RBC).
+    3. `TP_misclass`: Matched GT nucleus (IoU > 0.5) with wrong cell class (6x6 confusion matrix).
+    4. Morphometric/Topological distortion: `1 - SQ`, `BE_0`, `BE_1`, `Gland Dice`.
+    """
+    pred_ids = [int(i) for i in np.unique(pred_inst_map) if i > 0]
+    gt_ids = [int(i) for i in np.unique(gt_inst_map) if i > 0]
+
+    def _inst_class(inst_map: np.ndarray, type_map: np.ndarray, oid: int) -> int:
+        vals = type_map[inst_map == oid]
+        vals = vals[(vals > 0) & (vals <= num_classes)]
+        if vals.size == 0:
+            return 1
+        bc = np.bincount(vals.astype(np.int64))
+        return int(np.argmax(bc))
+
+    pred_masks = {pid: (pred_inst_map == pid) for pid in pred_ids}
+    gt_masks = {gid: (gt_inst_map == gid) for gid in gt_ids}
+    pred_cls = {pid: _inst_class(pred_inst_map, pred_type_map, pid) for pid in pred_ids}
+    gt_cls = {gid: _inst_class(gt_inst_map, gt_type_map, gid) for gid in gt_ids}
+
+    # Binary IoU matching (unique 1-to-1 greedy above iou_thresh; guaranteed unique for IoU > 0.5).
+    matched_pairs: List[Tuple[int, int, float]] = []
+    matched_p = set()
+    matched_g = set()
+    for pid in pred_ids:
+        pm = pred_masks[pid]
+        best_gid = -1
+        best_iou = 0.0
+        for gid in gt_ids:
+            if gid in matched_g:
+                continue
+            gm = gt_masks[gid]
+            inter = int(np.logical_and(pm, gm).sum())
+            if inter == 0:
+                continue
+            union = int(np.logical_or(pm, gm).sum())
+            iou = inter / max(union, 1)
+            if iou > best_iou:
+                best_iou = iou
+                best_gid = gid
+        if best_gid != -1 and best_iou > iou_thresh:
+            matched_pairs.append((pid, best_gid, best_iou))
+            matched_p.add(pid)
+            matched_g.add(best_gid)
+
+    tp_bin = len(matched_pairs)
+    fp_bin = len(pred_ids) - tp_bin
+    fn_bin = len(gt_ids) - tp_bin
+    iou_sum_bin = sum(x[2] for x in matched_pairs)
+    dq_bin = tp_bin / max(tp_bin + 0.5 * fp_bin + 0.5 * fn_bin, 1e-12)
+    sq_bin = iou_sum_bin / max(tp_bin, 1)
+    bpq = dq_bin * sq_bin
+
+    # Confusion matrix & class-level aggregated mPQ+ (dataset-level formula avoiding 0/0 instability).
+    confusion = np.zeros((num_classes, num_classes), dtype=np.int64)
+    tp_correct = 0
+    tp_misclass = 0
+    cls_tp = np.zeros(num_classes, dtype=np.int64)
+    cls_fp = np.zeros(num_classes, dtype=np.int64)
+    cls_fn = np.zeros(num_classes, dtype=np.int64)
+    cls_iou = np.zeros(num_classes, dtype=np.float64)
+
+    for pid, gid, iou in matched_pairs:
+        pc = pred_cls[pid] - 1
+        gc = gt_cls[gid] - 1
+        confusion[gc, pc] += 1
+        if pc == gc:
+            tp_correct += 1
+            cls_tp[gc] += 1
+            cls_iou[gc] += iou
+        else:
+            tp_misclass += 1
+            cls_fp[pc] += 1
+            cls_fn[gc] += 1
+
+    for pid in pred_ids:
+        if pid not in matched_p:
+            cls_fp[pred_cls[pid] - 1] += 1
+    for gid in gt_ids:
+        if gid not in matched_g:
+            cls_fn[gt_cls[gid] - 1] += 1
+
+    per_class_pq: List[float] = []
+    for c in range(num_classes):
+        denom = cls_tp[c] + 0.5 * cls_fp[c] + 0.5 * cls_fn[c]
+        per_class_pq.append(float(cls_iou[c] / denom) if denom > 0 else 0.0)
+
+    present_classes = [c for c in range(num_classes) if (cls_tp[c] + cls_fp[c] + cls_fn[c]) > 0]
+    mpq_plus_6 = float(np.mean([per_class_pq[c] for c in present_classes])) if present_classes else 0.0
+    major_present = [c for c in MAJOR_4_CLASS_INDICES if c in present_classes]
+    rare_present = [c for c in RARE_GRANULOCYTE_INDICES if c in present_classes]
+    mpq_plus_4major = float(np.mean([per_class_pq[c] for c in major_present])) if major_present else 0.0
+    mpq_plus_2rare = float(np.mean([per_class_pq[c] for c in rare_present])) if rare_present else 0.0
+
+    # Ghost-crypt / negative-control phantom rate.
+    ghost_fp_rate = 0.0
+    if ghost_mask is not None and int((ghost_mask > 0.5).sum()) > 0:
+        gm_bool = ghost_mask > 0.5
+        ghost_fp_rate = float(np.logical_and(pred_inst_map > 0, gm_bool).sum() / gm_bool.sum())
+
+    # Gland Dice & exact Betti errors.
+    gland_dice = 0.0
+    be_0, be_1 = 0, 0
+    if pred_gland_wall is not None and gt_gland_wall is not None:
+        pg = (pred_gland_wall > 0.5).astype(np.uint8)
+        gg = (gt_gland_wall > 0.5).astype(np.uint8)
+        inter = int(np.logical_and(pg, gg).sum())
+        gland_dice = float((2.0 * inter + 1e-5) / (int(pg.sum()) + int(gg.sum()) + 1e-5))
+        pb0, pb1 = compute_planar_betti_numbers(pg)
+        gb0, gb1 = compute_planar_betti_numbers(gg)
+        be_0 = abs(pb0 - gb0)
+        be_1 = abs(pb1 - gb1)
+
+    return {
+        "bPQ": float(bpq),
+        "DQ": float(dq_bin),
+        "SQ": float(sq_bin),
+        "mPQ_plus_6": float(mpq_plus_6),
+        "mPQ_plus_4major": float(mpq_plus_4major),
+        "mPQ_plus_2rare": float(mpq_plus_2rare),
+        "per_class_pq": per_class_pq,
+        "tp_correct": int(tp_correct),
+        "fp_phantom": int(fp_bin),
+        "tp_misclass": int(tp_misclass),
+        "fn_missed": int(fn_bin),
+        "phantom_rate": float(fp_bin / max(len(pred_ids), 1)),
+        "ghost_crypt_fp_rate": float(ghost_fp_rate),
+        "confusion_6x6": confusion.tolist(),
+        "gland_dice": float(gland_dice),
+        "BE_0": int(be_0),
+        "BE_1": int(be_1),
+        "BE_total": int(be_0 + be_1),
+    }
+
+
+def compute_hallucination_nonconformity_score(
+    ct_vacuity: torch.Tensor,
+    stain_aleatoric_std: torch.Tensor,
+    delta_mvo: Optional[torch.Tensor] = None,
+    pfm_ood_residual: Optional[torch.Tensor] = None,
+    weights: Tuple[float, float, float, float] = (0.35, 0.25, 0.25, 0.15),
+) -> torch.Tensor:
+    """Composite per-pixel hallucination non-conformity score `s(i)` for conformal risk control."""
+    w1, w2, w3, w4 = weights
+    score = w1 * ct_vacuity.float().clamp(0.0, 1.0) + w2 * stain_aleatoric_std.float().clamp(0.0, 2.0)
+    if delta_mvo is not None:
+        score = score + w3 * delta_mvo.float().clamp(0.0, 2.0)
+    if pfm_ood_residual is not None:
+        score = score + w4 * pfm_ood_residual.float().clamp(0.0, 2.0)
+    return score
+
+
+def calibrate_patient_cluster_conformal(
+    patient_scores: Sequence[np.ndarray],
+    patient_errors: Sequence[np.ndarray],
+    alpha: float = 0.05,
+    max_loss: float = 1.0,
+) -> Dict[str, float]:
+    """Finite-sample Patient-Cluster Conformal Risk Control (Angelopoulos et al. CRC on clusters).
+
+    Each patient `p = 1..n` has a vector of tile/cell scores `s_p` and bounded hallucination losses
+    `L_p in [0, max_loss]`. Selects the largest acceptance threshold `tau_hat` such that:
+        (sum_p R_p(tau) + max_loss) / (n + 1) <= alpha
+    where `R_p(tau) = mean(L_p * 1{s_p <= tau})`.
+    """
+    n_patients = len(patient_scores)
+    if n_patients == 0:
+        raise ValueError("Need at least 1 calibration patient cluster.")
+
+    all_s = np.concatenate([np.asarray(s, dtype=np.float64).ravel() for s in patient_scores])
+    cand_taus = np.unique(np.concatenate([[0.0], np.quantile(all_s, np.linspace(0.0, 1.0, 201))]))
+
+    best_tau = 0.0
+    best_emp_risk = 0.0
+    best_cov = 0.0
+
+    for tau in cand_taus:
+        cluster_risks = []
+        cluster_covs = []
+        for s_p, e_p in zip(patient_scores, patient_errors):
+            s_arr = np.asarray(s_p, dtype=np.float64).ravel()
+            e_arr = np.clip(np.asarray(e_p, dtype=np.float64).ravel(), 0.0, max_loss)
+            acc = s_arr <= tau
+            cluster_risks.append(float(np.mean(e_arr * acc)))
+            cluster_covs.append(float(np.mean(acc)))
+        crc_upper = (float(np.sum(cluster_risks)) + max_loss) / float(n_patients + 1)
+        if crc_upper <= alpha + 1e-12:
+            best_tau = float(tau)
+            best_emp_risk = float(np.mean(cluster_risks))
+            best_cov = float(np.mean(cluster_covs))
+
+    # Compute Risk-Coverage Area (AURC) across sorted scores.
+    all_e = np.concatenate([np.clip(np.asarray(e, dtype=np.float64).ravel(), 0.0, max_loss) for e in patient_errors])
+    order = np.argsort(all_s)
+    sorted_e = all_e[order]
+    cum_risk = np.cumsum(sorted_e) / np.arange(1, len(sorted_e) + 1)
+    aurc = float(np.mean(cum_risk))
+
+    return {
+        "tau_hat": best_tau,
+        "empirical_cluster_risk": best_emp_risk,
+        "crc_upper_bound": float((best_emp_risk * n_patients + max_loss) / (n_patients + 1)),
+        "accepted_coverage": best_cov,
+        "aurc": aurc,
+        "n_calibration_patients": float(n_patients),
+    }

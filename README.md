@@ -1,110 +1,84 @@
-# Virtual H&E Staining of Gastrointestinal Biopsies via Unpaired Deep Image Generation
+# Trust-Calibrated & Morphometry-Verified Computational Histology
 
-**Branch**: `feat/unpaired-virtual-he-staining`  
-**Scope**: Clean, standalone, reproducible codebase for the **AMI 2027 Paper** (*Virtual H&E Staining of Gastrointestinal Biopsies via Unpaired Deep Image Generation*) and **Can Tho University NCKH SV 2026** single-frame brightfield virtual H&E staining package (`4×` and `10×` objectives).
+**Branch**: `feat/lvtn-trust-calibrated-histology`  
+**Scope**: Standalone Graduation Thesis (LVTN 2026) experimental training & verification codebase built cleanly off the frozen AMI 2027 / NCKH SV 2026 reference branch (`feat/unpaired-virtual-he-staining`, preserved untouched in `unpaired_virtual_he/` strictly as **`Baseline 0: Deterministic ResNet-9`**).
 
-> **Clinical Role**: Rapid dye-free brightfield preview right after dewaxing on standard CMOS microscopes to support (not replace) chemical H&E while preserving the physical unstained $3\text{--}5\,\mu\mathrm{m}$ ribbon for subsequent immunohistochemistry (IHC) or special stains.  
-> **Binary Weights Policy**: Binary `.pth`/`.safetensors` checkpoints are intentionally excluded by `.gitignore` and stored locally under `/home/hongphuoc/Desktop/CTU_P/weights_archive/paper_nckh_unpaired_he/`.
+> **Core Scientific Problem**: Deterministic point-to-point virtual H&E generators (`I_unstained -> I_HE`) cannot distinguish **context-recoverable cellular/glandular structure** from **optical null-space hallucination** (e.g., acellular ischemic ghost crypts resurrected with phantom nuclei, or extravasated anucleate RBCs painted purple as lymphocytes).  
+> **Unified Solution**: A 3-Track GPU Experimental Tournament uniting **(A) Overlap-Equivariant Stochastic Flow Bridges**, **(B) Physics-Calibrated Anti-Stego Sim2Real Closed-Loop Panoptic Morphometry**, and **(C) Stain-Free Cross-Modal Foundation Alignment + Patient-Cluster Conformal Hallucination Risk Control**.
 
 ---
 
-## 1. Repository Layout
+## 1. Repository Architecture
 
 ```text
-unpaired_virtual_he/
-├── models/
-│   ├── resnet_generator.py    # 13-stage ResNet-9 (11,383,427 params), PatchSampleMLP, PatchGAN & Haar critic
-│   ├── losses.py              # PatchNCE, LSGAN+LeCam, R3GAN RpGAN+0-GP, Kaiko ViT-B/8 foreground SWD, log-transmittance OD loss
-│   └── train.py               # Dual-branch G_struct & G_adv training step primitives + EMA sync
-├── blending/
-│   ├── stage_profiler.py      # 13-stage cosine / relative drift % / angle profiler (Table 2, Fig. 2b)
-│   └── weight_blending.py     # Algorithm 1: Stage-selective weight & BatchNorm blending (Eq. 5-6) + SWA-BN recalibration
-├── inference/
-│   ├── background.py          # 1/8-scale background envelope L_bg(p), (M_glass, M_tis), stray-light OD ceiling (Eq. 1)
-│   └── tiled_infer.py         # Pure raw cosine-windowed tiled inference (Zero-RCE weights_only=True) + native 1:1 sharpness
-├── eval/
-│   ├── metrics.py             # Unbiased cubic-polynomial KID + bootstrap 95% CI, Phikon manifold distances, Sobel P90
-│   └── ablation_stats.py      # Paired Wilcoxon signed-rank, BH-FDR q-values, Cliff's delta, Kish ICC/DEFF, MDE power
-├── figures/
-│   └── build_paper_figures.py # 600 DPI pure-black (#000000) reproducible figure builder + programmatic QA gate
-└── webapp/
-    ├── app.py                 # Minimalist single-frame 4x/10x preview server (path containment, same-origin CORS, 128 MiB cap)
-    └── static/                # Big-font signal-only UI (curtain, side-by-side, native 1:1 pixel zoom)
-tests/
-├── test_models_and_losses.py  # 13-stage architecture, parameter counts, PatchNCE, R3GAN, foreground SWD, log-transmittance OD
-├── test_stage_blending.py     # 13-stage divergence profiler, Algorithm 1 presets, SWA-BN, live archive parity
-├── test_tiled_inference.py    # Background envelope, stray-light ceiling, cosine PoU tiled inference, memmap streaming
-├── test_eval_stats_power.py   # KID bootstrap, Wilcoxon/BH-FDR, Cliff's delta, Kish DEFF, patient MDE power
-├── test_figure_builder.py     # 600 DPI pure-black #000000 figure generation and readability assertion gate
-└── test_webapp_e2e.py         # End-to-end HTTP server, live CPU inference, path-traversal/symlink/CORS/RAM security suite
+.
+├── unpaired_virtual_he/                  # FROZEN Baseline 0 (NCKH SV 2026 ResNet-9, untouched)
+├── trust_histology/                      # Standalone LVTN 2026 framework
+│   ├── data/
+│   │   ├── cohort_loader.py              # Patient-disjoint 35/5/6 loader, 1:1 Var(∇²I), Beer-Lambert OD & Δ_heme
+│   │   └── overlap_graph.py              # Strict 3x3 homography (cv2.warpPerspective) & 4,440-edge overlap sampler
+│   ├── eval/
+│   │   └── hallucination_conformal.py    # Zero-GT Δ_overlap sensor, 4-way Sim2Real audit, LOPO Conformal CRC, Cividis contours
+│   ├── track_a_bridge/                   # GPU Slot 1: OverlapStochasticBridgeNet + UOT-CFM v2 + Shortcut Sampler
+│   ├── track_b_sim2real/                 # GPU Slot 2: PR-DegradNet v2 + BioSim2Real-PanopticNet + Ghost-Crypt Controls
+│   ├── track_c_foundation/               # GPU Slot 3: DryBridge-MRL + CALIFUSE-CRC + Uncertainty-Gated WSI ABMIL
+│   └── train_tournament.py               # Unified deterministic CLI dispatcher (--track {a,b,c})
+├── configs/
+│   ├── track_a_stochastic_bridge.yaml
+│   ├── track_b_sim2real_panoptic.yaml
+│   └── track_c_foundation_conformal.yaml
+├── docs/
+│   ├── THESIS_ARCHITECTURE_AND_PLAN.md
+│   ├── THREE_GPU_TRAINING_PROTOCOL.md
+│   └── SEPARATION_FROM_NCKH_BASELINE.md
+└── tests/
+    ├── test_trust_histology_core.py      # Shared data, 3x3 homography, OD, Δ_overlap, 4-way audit, LOPO CRC, Cividis
+    ├── test_track_a_bridge.py            # Track A stochastic bridge & shortcut loss tests
+    ├── test_track_b_sim2real.py          # Track B anti-stego Sim2Real & panoptic morphometry tests
+    ├── test_track_c_foundation.py        # Track C 5-channel Haar stem, Matryoshka alignment & ABMIL tests
+    └── test_*.py                         # Frozen Baseline 0 verification suite (20 tests preserved)
 ```
 
 ---
 
-## 2. 1:1 Paper-to-Code Traceability Matrix
+## 2. Engineering Invariants Enforced
 
-| Paper Element | Description | Code Module & Symbol |
-| :--- | :--- | :--- |
-| **Eq. (1)** | Stray-light observed optical-density ceiling & $1/8$-scale background $L_{\mathrm{bg}}(\mathbf{p})$ | `unpaired_virtual_he/inference/background.py` (`compute_stray_light_od_ceiling`, `estimate_background_transmittance`, `compute_adaptive_tissue_glass_masks`) |
-| **Eq. (2)** | Structure-preserving branch $G_{\mathrm{struct}}$ (stride-4 PatchNCE $l\in\{12,14,17,20\}$, LSGAN + LeCam, $11\times 11$-eroded glass anchor) | `unpaired_virtual_he/models/resnet_generator.py` (`ResnetGenerator`, `PatchSampleMLP`), `models/losses.py` (`PatchNCELoss`, `multilayer_nce`, `eroded_glass_identity_loss`, `LeCamEMA`), `models/train.py` (`DualBranchTrainer(branch="struct")`) |
-| **Eq. (3)** | Detail-sharpening branch $G_{\mathrm{adv}}$ (R3GAN + split-space 0-GP, frozen `Kaiko ViT-B/8` foreground SWD $\bar{M}_{\mathrm{tis}}\ge 0.35$, $4\times$ Haar-wavelet critic) | `unpaired_virtual_he/models/losses.py` (`R3GANLoss`, `ForegroundTokenSWDLoss`), `models/resnet_generator.py` (`HaarWaveletHFDiscriminator`), `models/train.py` (`DualBranchTrainer(branch="adv")`) |
-| **Eq. (4)** | Smooth-shifted log-transmittance optical-density loss ($\delta_{\mathrm{od}}=0.05$, $\operatorname{softplus}_{25}$) | `unpaired_virtual_he/models/losses.py` (`LogTransmittanceODLoss`) |
-| **Eq. (5)–(6) & Algorithm 1** | Resolution-Adaptive Stage-Selective Weight and BatchNorm Statistics Blending | `unpaired_virtual_he/blending/weight_blending.py` (`blend_stage_selective`, `BLEND_PRESETS`, `recalibrate_batchnorm_stats`) |
-| **Table 2 & Fig. 2(b)** | 13-stage parameter breakdown (`11,383,427` total) & exact float64 divergence (`10×`: `3.02°` / `5.28%`, `4×`: `3.99°` / `6.96%`, peak `up1 = 9.03% / 5.18°`) | `unpaired_virtual_he/blending/stage_profiler.py` (`profile_13_stage_divergence`) |
-| **Table 3 & Fig. 2(c)** | 100% raw unguarded unpaired sweep (Phikon-v2 KID + 95% CI, native 1:1 `LapTis`, `GlassErr`) | `unpaired_virtual_he/eval/metrics.py` (`compute_kid_bootstrap`, `tissue_laplacian_var`, `glass_luma_and_chroma_error`), `figures/build_paper_figures.py` |
-| **Table 4** | Paired spatial-block Wilcoxon / BH-FDR, Cliff's $\delta$, Kish cluster `DEFF`, and patient-cluster MDE power ($C\in\{5,6,11,30,46,60\}$) | `unpaired_virtual_he/eval/ablation_stats.py` (`wilcoxon_paired_test`, `benjamini_hochberg_fdr`, `compute_kish_deff`, `compute_patient_power_table`) |
-| **Fig. 2–5** | 600 DPI pure-black `#000000` mechanism plots and native 1:1 raw histology plates | `unpaired_virtual_he/figures/build_paper_figures.py` (`build_mechanism_figure`, `build_multiscale_comparison_plate`) |
-| **NCKH Web Product** | Minimalist big-font single-frame `4×`/`10×` preview application | `unpaired_virtual_he/webapp/app.py` + `webapp/static/` |
+1. **Strict `3x3` Homogeneous Geometric Contract**: All multi-view overlap transforms validate `(3, 3)` finite float64 homographies and execute strictly via `cv2.warpPerspective` (truncated `2x3` affine matrices are rejected).
+2. **Native `1:1` Sensor Focus Sharpness**: Laplacian variance `Var(∇²I)` is computed exclusively on native sensor crops without downsampling or interpolation.
+3. **Memory-Safe Gigapixel Streaming**: Zero monolithic full-WSI contiguous allocations; tiled windowed crop loading and `np.memmap` streaming support `346` multi-megapixel mosaics (`13.95 GP`).
+4. **Beer-Lambert Stain Fidelity & Non-Occluding Overlays**: FP32/FP64 optical-density math calibrated to empirical MKTV8 H&E vectors, with `Cividis` iso-risk deferral contours guaranteeing `0.000` interior pixel `ΔE_00` drift.
+5. **Strict Public-Repository Privacy & Weights Policy**: Binary checkpoints (`*.pth`, `*.pt`, `*.onnx`, `*.safetensors`), raw clinical data (`data/`, `uploads/`), credentials, and account identifiers are strictly excluded via `.gitignore` and verified by automated zero-leak auditing.
 
 ---
 
-## 3. Archived Checkpoints Mapping (`weights_archive/paper_nckh_unpaired_he/`)
-
-All model checkpoints are archived locally at `/home/hongphuoc/Desktop/CTU_P/weights_archive/paper_nckh_unpaired_he/` (full registry in `weights_archive/WEIGHTS_MANIFEST_SHA256.md`):
-
-| Role | Relative Path under `weights_archive/paper_nckh_unpaired_he/` | Preset / Schedule | Verified SHA-256 (prefix) |
-| :--- | :--- | :--- | :--- |
-| `10×` Stage-1 CUT base | `10x/10x_stage1_cut_base.pth` | Base ancestor | `641b27a302af5e50` |
-| `10×` $G_{\mathrm{struct}}$ parent | `10x/10x_g_struct_parent.pth` | $\alpha = 0.00$ | `df3153862d9cdd2d` |
-| `10×` $G_{\mathrm{adv}}$ child | `10x/10x_g_adv_child.pth` | $\alpha = 1.00$ | `435f111312d53532` |
-| `10×` `#1` Raw Sweep Blend | `10x/10x_blended_u25.safe.pth` | `10x_raw_best` ($\alpha=0.25$) | `c83965bfd04195a6` |
-| `10×` Deployed Blend | `10x/10x_blended_u18_deployed.safe.pth` | `10x_deployed` ($\alpha=0.18$) | `455839a5940d4789` |
-| `4×` Stage-1 CUT base | `4x/4x_stage1_cut_base.pth` | Base ancestor | `a77faa3532aed2cf` |
-| `4×` 15k Fork Ancestor | `4x/4x_15k_fork_ancestor.pth` | Shared fork | `2da4c9ee9fd3befe` |
-| `4×` $G_{\mathrm{struct}}$ parent | `4x/4x_g_struct_parent.pth` | $\alpha = 0.00$ | `c787b35e5b09dd73` |
-| `4×` $G_{\mathrm{adv}}$ child | `4x/4x_g_adv_child.pth` | $\alpha = 1.00$ | `ea0648a042509397` |
-| `4×` Deployed Sparse Tail | `4x/4x_blended_tail_v56_deployed.safe.pth` | `4x_deployed` (`res_7=0.75, up2=0.95, head=1.50`) | `61db7d1ca71dab76` |
-
----
-
-## 4. Quickstart Commands
+## 3. Quickstart & Verification Commands
 
 ```bash
-# 1. Profile 13-stage weight divergence between G_struct and G_adv (reproduces Table 2)
-python3 -m unpaired_virtual_he.blending.stage_profiler \
-    --struct /home/hongphuoc/Desktop/CTU_P/weights_archive/paper_nckh_unpaired_he/4x/4x_g_struct_parent.pth \
-    --adv    /home/hongphuoc/Desktop/CTU_P/weights_archive/paper_nckh_unpaired_he/4x/4x_g_adv_child.pth
+# 1. Bytecode compile check across frozen Baseline 0, trust_histology, and tests
+python3 -m compileall -q unpaired_virtual_he trust_histology tests
 
-# 2. Materialize stage-selective blended checkpoint via Algorithm 1 (Zero-RCE .safe.pth)
-python3 -m unpaired_virtual_he.blending.weight_blending \
-    --struct /home/hongphuoc/Desktop/CTU_P/weights_archive/paper_nckh_unpaired_he/4x/4x_g_struct_parent.pth \
-    --adv    /home/hongphuoc/Desktop/CTU_P/weights_archive/paper_nckh_unpaired_he/4x/4x_g_adv_child.pth \
-    --preset 4x_deployed \
-    --out /tmp/blended_4x_repro.safe.pth
+# 2. Full unit + E2E CPU test suite under strict RuntimeWarning-as-error
+python3 -W error::RuntimeWarning -m unittest discover -s tests -p "test_*.py" -v
 
-# 3. Run pure raw cosine-windowed tiled inference on an unstained brightfield frame
-python3 -m unpaired_virtual_he.inference.tiled_infer \
-    --ckpt /home/hongphuoc/Desktop/CTU_P/weights_archive/paper_nckh_unpaired_he/10x/10x_blended_u18_deployed.safe.pth \
-    --input /path/to/unstained_10x.png \
-    --out   /tmp/virtual_he_10x.png
+# 3. Run fast deterministic 2-step smoke tests via the unified tournament dispatcher
+python3 -m trust_histology.train_tournament --track a --smoke-test --out-dir /tmp/smoke_a --device cpu
+python3 -m trust_histology.train_tournament --track b --smoke-test --out-dir /tmp/smoke_b --device cpu
+python3 -m trust_histology.train_tournament --track c --smoke-test --out-dir /tmp/smoke_c --device cpu
 
-# 4. Build 600 DPI pure-black mechanism figures
-python3 -m unpaired_virtual_he.figures.build_paper_figures --out-dir /tmp/paper_figs --lang en
-
-# 5. Launch minimalist single-frame 4x/10x Web Preview App
-python3 -m unpaired_virtual_he.webapp.app --host 127.0.0.1 --port 8096
-
-# 6. Verify compilation and full unit + E2E test suite
-python3 -m compileall -q unpaired_virtual_he tests
-python3 -m unittest discover -s tests -p "test_*.py" -v
+# 4. Launch full GPU training on a cloud GPU node (pass unpacked cohort + overlap manifest)
+python3 -m trust_histology.train_tournament \
+    --track a \
+    --config configs/track_a_stochastic_bridge.yaml \
+    --data-root /content/cohort_10x \
+    --overlap-manifest /content/ctup_overlap_manifest.json \
+    --out-dir /content/runs/track_a_v1 \
+    --device cuda
 ```
+
+---
+
+## 4. Documentation Index
+
+- **[Thesis Architecture & Master Plan](docs/THESIS_ARCHITECTURE_AND_PLAN.md)** — Unified mathematical formulation, 3-track design, 7-chapter graduation thesis outline, and non-circular evaluation matrix.
+- **[3-GPU Parallel Training Protocol](docs/THREE_GPU_TRAINING_PROTOCOL.md)** — Slot-by-slot cloud GPU training specifications, public/internal dataset alignment, convergence gates, and tournament selection rubric.
+- **[Separation from NCKH Baseline](docs/SEPARATION_FROM_NCKH_BASELINE.md)** — Formal audit against the 6 Ironclad Thesis Separation Criteria (`C1–C6`) proving 0% duplication of `unpaired_virtual_he/` and clean exclusion of legacy wrapper extensions.

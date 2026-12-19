@@ -1,0 +1,54 @@
+# =============================================================================
+# Track C (GPU Slot 3): Stain-Free Foundation Alignment + Conformal Risk Control
+# =============================================================================
+track: c
+name: track_c_foundation_conformal
+seed: 2026
+
+data:
+  cohort_split: "35/5/6"
+  magnifications: ["10X", "4X"]
+  input_channels: 5  # L_bg-normalized sRGB (3) + intrinsic heme Q-band Δ_heme (1) + M_tis (1)
+  crop_size: 224
+  wsi_strip_count: 346
+  overlap_edges_train: 3376
+  overlap_edges_val: 428
+  overlap_edges_test: 636
+  public_cohorts: ["NCT-CRC-HE-100K", "Chaoyang", "GlaS", "GastritisMIL", "HiESD"]
+
+model:
+  architecture: DryBridge-MRL-CALIFUSE
+  stem: Haar2D_FrequencyGatedDeGritStem
+  backbone: ConvNeXt_Stride4_MRL
+  matryoshka_dims: [64, 128, 256, 384, 768]
+  frozen_pfm_teachers: ["kaiko_vitb8", "ctranspath_swin_1mpp"]
+  held_out_external_judge: phikon_v2  # Strictly untouched during training (LAW-04)
+  whole_strip_mil_head: UncertaintyGatedABMIL
+  ood_subspace_rank: 64
+
+loss:
+  lambda_mrl_align: 1.0
+  lambda_overlap_equivariance: 0.75
+  lambda_intra_patient_hard_nce: 0.50
+  lambda_ood_subspace: 0.25
+  lambda_abmil_triage: 0.50
+
+training:
+  epochs: 1
+  max_steps: 12000
+  batch_size: 32
+  lr: 0.0002
+  weight_decay: 0.0005
+  amp_dtype: bfloat16
+  save_every: 1000
+  val_every: 500
+
+evaluation:
+  patient_id_probe_kill_switch: true
+  conformal_alpha: 0.05
+  cividis_risk_thresholds: [0.50, 0.75, 0.90]
+  ablation_arms:
+    - Arm_A_Raw_Unstained_ZeroShot
+    - Arm_B_NCKH_ResNet9_Cascade_Baseline0
+    - Arm_C_DryBridge_MRL_Direct_StainFree
+    - Arm_D_Calibrated_Fusion

@@ -3,9 +3,9 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "unpaired-virtual-he"
-version = "1.0.0"
-description = "Virtual H&E Staining of Gastrointestinal Biopsies via Unpaired Deep Image Generation (Resolution-Adaptive Stage-Selective Weight Blending)"
+name = "trust-calibrated-histology"
+version = "0.1.0"
+description = "Trust-Calibrated & Morphometry-Verified Generative/Computational Histology (3-Track Graduation Thesis Framework + Frozen NCKH Baseline)"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
@@ -17,7 +17,8 @@ dependencies = [
     "Pillow>=10.0.0",
     "tifffile>=2023.7.10",
     "matplotlib>=3.8.0",
+    "PyYAML>=6.0",
 ]
 
 [tool.setuptools.packages.find]
-include = ["unpaired_virtual_he*"]
+include = ["unpaired_virtual_he*", "trust_histology*"]

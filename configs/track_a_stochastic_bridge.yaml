@@ -1,0 +1,52 @@
+# =============================================================================
+# Track A (GPU Slot 1): Overlap-Equivariant Stochastic Flow Bridge + Shortcut
+# =============================================================================
+track: a
+name: track_a_stochastic_bridge
+seed: 2026
+
+data:
+  cohort_split: "35/5/6"
+  magnifications: ["10X", "4X"]
+  crop_size: 256
+  overlap_edges_train: 3376
+  overlap_edges_val: 428
+  overlap_edges_test: 636
+  homography_matrix_shape: [3, 3]
+  stray_light_od_ceiling: [1.860, 1.667, 1.860]
+
+model:
+  architecture: OverlapStochasticBridgeNet
+  od_channels: 2
+  base_channels: 64
+  norm_type: PixelLayerNorm2d
+  zero_1to1_raw_skip: true
+  shortcut_step_conditioning: true
+  posterior_samples_k: 4
+  inference_nfe: 2
+
+loss:
+  uot_sinkhorn_eps: 0.04
+  uot_sinkhorn_tau: 0.30
+  lambda_cfm: 1.0
+  lambda_shortcut: 0.50
+  lambda_overlap_equivariance: 0.75
+  lambda_variance_calibration: 0.25
+  lambda_clean_glass_od: 0.50
+
+training:
+  epochs: 1
+  max_steps: 15000
+  batch_size: 16
+  lr: 0.0002
+  weight_decay: 0.0001
+  amp_dtype: bfloat16
+  od_math_fp32: true
+  ema_decay: 0.999
+  save_every: 1000
+  val_every: 500
+
+evaluation:
+  conformal_alpha: 0.05
+  cividis_risk_thresholds: [0.50, 0.75, 0.90]
+  held_out_external_judge: phikon_v2
