@@ -67,6 +67,7 @@ def compute_overlap_hallucination_sensor(
     class_map_a: Optional[np.ndarray] = None,
     class_map_b_warped: Optional[np.ndarray] = None,
     stain_matrix: np.ndarray = CTUMP_10X_HE_VECTORS,
+    i0: Union[float, Sequence[float], np.ndarray] = 1.0,
 ) -> Dict[str, Any]:
     """Compute zero-GT same-cell overlap divergence ``Δ_overlap`` and optional label flip rate.
 
@@ -103,8 +104,8 @@ def compute_overlap_hallucination_sensor(
     else:
         eval_mask = vm
 
-    od_a = rgb_to_optical_density(a)
-    od_b = rgb_to_optical_density(b)
+    od_a = rgb_to_optical_density(a, i0=i0)
+    od_b = rgb_to_optical_density(b, i0=i0)
     ch_a, ce_a, res_a = unmix_he_concentrations(od_a, stain_matrix=stain_matrix)
     ch_b, ce_b, res_b = unmix_he_concentrations(od_b, stain_matrix=stain_matrix)
 
@@ -259,6 +260,7 @@ def audit_sim2real_cellular_hallucination(
             tp_misclass += 1
 
     fp_phantom_ids = [pid for pid in pr_ids if pid not in matched_pr]
+    fp_phantom_set = set(fp_phantom_ids)
     fn_missed_ids = [gid for gid in gt_ids if gid not in matched_gt]
     tp_total = tp_correct + tp_misclass
     fp_phantom = len(fp_phantom_ids)
@@ -278,19 +280,28 @@ def audit_sim2real_cellular_hallucination(
     pq_cls = dq_cls * sq_cls
 
     # Per-class stratified PQ (4-major optical-resolvable vs 2-rare optical-cutoff classes)
+    # Uses per-class optimal matching (CoNIC/HoVer-Net standard) so a cross-class overlap cannot
+    # rob a valid same-class match when iou_thresh <= 0.5.
     all_classes = sorted(set(major_classes) | set(rare_classes))
     per_class_pq: Dict[int, Optional[float]] = {}
     for cid in all_classes:
-        c_gt = [gid for gid in gt_ids if gt_cls[gid] == cid]
-        c_pr = [pid for pid in pr_ids if pr_cls[pid] == cid]
-        if not c_gt and not c_pr:
+        c_gt_idx = [i for i, gid in enumerate(gt_ids) if gt_cls[gid] == cid]
+        c_pr_idx = [j for j, pid in enumerate(pr_ids) if pr_cls[pid] == cid]
+        if not c_gt_idx and not c_pr_idx:
             per_class_pq[int(cid)] = None
             continue
-        c_tp = [(gid, pid, sc) for gid, pid, sc in matched_pairs if gt_cls[gid] == cid and pr_cls[pid] == cid]
-        c_fp = len(c_pr) - len(c_tp)
-        c_fn = len(c_gt) - len(c_tp)
-        c_dq = (2.0 * len(c_tp)) / float(max(2 * len(c_tp) + c_fp + c_fn, 1))
-        c_sq = (sum(sc for _, _, sc in c_tp) / float(len(c_tp))) if c_tp else 0.0
+        c_tp_scores: List[float] = []
+        if c_gt_idx and c_pr_idx:
+            sub_iou = iou_mat[np.ix_(c_gt_idx, c_pr_idx)]
+            r_sub, c_sub = linear_sum_assignment(-sub_iou)
+            for rr, cc in zip(r_sub, c_sub):
+                sc = float(sub_iou[rr, cc])
+                if sc >= float(iou_thresh):
+                    c_tp_scores.append(sc)
+        c_fp = len(c_pr_idx) - len(c_tp_scores)
+        c_fn = len(c_gt_idx) - len(c_tp_scores)
+        c_dq = (2.0 * len(c_tp_scores)) / float(max(2 * len(c_tp_scores) + c_fp + c_fn, 1))
+        c_sq = (sum(c_tp_scores) / float(len(c_tp_scores))) if c_tp_scores else 0.0
         per_class_pq[int(cid)] = float(c_dq * c_sq)
 
     major_vals = [per_class_pq[c] for c in major_classes if per_class_pq.get(c) is not None]
@@ -307,7 +318,7 @@ def audit_sim2real_cellular_hallucination(
             pm = pr_inst == pid
             if float(np.mean(gcm[pm])) >= 0.5:
                 ghost_total_pred += 1
-                if pid in fp_phantom_ids:
+                if pid in fp_phantom_set:
                     ghost_fp_count += 1
 
     return {
@@ -330,6 +341,7 @@ def audit_sim2real_cellular_hallucination(
         "mpq_4major": float(np.mean(major_vals)) if major_vals else None,
         "mpq_2rare": float(np.mean(rare_vals)) if rare_vals else None,
         "ghost_crypt_fp_count": ghost_fp_count,
+        "ghost_total_pred": ghost_total_pred,
         "ghost_crypt_hallucination_rate": float(ghost_fp_count / max(n_pr, 1)) if ghost_crypt_mask is not None else None,
     }
 
@@ -555,8 +567,10 @@ def calibrate_patient_cluster_conformal_threshold(
     min_achievable_alpha = float(loss_bound) / float(n_clusters + 1)
 
     if min_achievable_alpha > float(alpha) + 1e-12:
+        # Finite JSON-safe reject-all threshold strictly below all calibration & bounded test scores
+        reject_all_tau = min(-1e9, float(np.nextafter(float(np.min(s)), -np.inf)) - 1.0)
         return {
-            "tau_hat": float("-inf"),
+            "tau_hat": reject_all_tau,
             "feasible": False,
             "alpha": float(alpha),
             "loss_bound": float(loss_bound),
@@ -567,24 +581,33 @@ def calibrate_patient_cluster_conformal_threshold(
             "cal_coverage": 0.0,
         }
 
-    # Candidate thresholds sorted descending so the first valid one maximizes coverage
+    # L̄_c(tau) is monotone non-decreasing in tau, so the CRC upper bound is too: binary-search the
+    # largest valid candidate (O(N log N)) instead of an O(U * N) linear scan. The reject-all
+    # fallback uses np.nextafter so it stays strictly below min(score) for any score magnitude
+    # (a fixed `- 1e-9` offset is swallowed by float64 rounding once |score| > ~1e7).
     unique_scores = np.unique(s)
-    candidates = [float(v) for v in unique_scores[::-1]] + [float(unique_scores[0]) - 1e-9]
+    reject_all_tau = min(-1e9, float(np.nextafter(float(unique_scores[0]), -np.inf)) - 1.0)
+    candidates = [reject_all_tau] + [float(v) for v in unique_scores]
 
-    chosen_tau = float("-inf")
-    chosen_upper = min_achievable_alpha
-    chosen_emp = 0.0
-    chosen_cov = 0.0
+    def _upper(tau_val: float) -> Tuple[float, float, float, int]:
+        emp_r, cov_r, c_cnt_r = _cluster_accepted_risk(s, ell, pids, tau_val)
+        return (emp_r * float(c_cnt_r) + float(loss_bound)) / float(c_cnt_r + 1), emp_r, cov_r, c_cnt_r
 
-    for tau in candidates:
-        emp_risk, cov, c_cnt = _cluster_accepted_risk(s, ell, pids, tau)
-        upper_bound = (emp_risk * float(c_cnt) + float(loss_bound)) / float(c_cnt + 1)
+    chosen_tau = candidates[0]
+    chosen_upper, chosen_emp, chosen_cov, _ = _upper(chosen_tau)
+
+    lo, hi = 1, len(candidates) - 1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        upper_bound, emp_risk, cov, _ = _upper(candidates[mid])
         if upper_bound <= float(alpha) + 1e-12:
-            chosen_tau = tau
+            chosen_tau = candidates[mid]
             chosen_upper = upper_bound
             chosen_emp = emp_risk
             chosen_cov = cov
-            break
+            lo = mid + 1
+        else:
+            hi = mid - 1
 
     return {
         "tau_hat": float(chosen_tau),
@@ -611,6 +634,10 @@ def evaluate_lopo_conformal_risk_control(
     s = np.asarray(scores, dtype=np.float64).reshape(-1)
     ell = np.asarray(losses, dtype=np.float64).reshape(-1)
     pids = [str(p) for p in patient_ids]
+    if not (s.size == ell.size == len(pids)) or s.size == 0:
+        raise ValueError("scores, losses, and patient_ids must have identical non-empty lengths")
+    if not (bool(np.isfinite(s).all()) and bool(np.isfinite(ell).all())):
+        raise ValueError("scores and losses must contain only finite numbers")
     unique_pats = sorted(set(pids))
     if len(unique_pats) < 2:
         raise ValueError("LOPO evaluation requires at least 2 distinct patients")
@@ -627,9 +654,12 @@ def evaluate_lopo_conformal_risk_control(
             s[cal_mask], ell[cal_mask], cal_pids, alpha=alpha, loss_bound=loss_bound
         )
         tau = float(cal["tau_hat"])
-        eval_risk, eval_cov, _ = _cluster_accepted_risk(
-            s[eval_mask], ell[eval_mask], eval_pids, tau
-        )
+        if bool(cal["feasible"]):
+            eval_risk, eval_cov, _ = _cluster_accepted_risk(
+                s[eval_mask], ell[eval_mask], eval_pids, tau
+            )
+        else:
+            eval_risk, eval_cov = 0.0, 0.0
         fold_results.append(
             {
                 "held_out_patient": held_out,
@@ -642,15 +672,25 @@ def evaluate_lopo_conformal_risk_control(
 
     mean_risk = float(np.mean([f["eval_cluster_risk"] for f in fold_results]))
     mean_cov = float(np.mean([f["eval_coverage"] for f in fold_results]))
+    n_feasible_folds = sum(1 for f in fold_results if bool(f["feasible"]))
+    all_folds_feasible = n_feasible_folds == len(fold_results)
+    # Each LOPO fold calibrates on C_cal = n_patients - 1 clusters -> min alpha = B / (C_cal + 1) = B / n_patients.
+    min_achievable_alpha = float(loss_bound) / float(len(unique_pats))
+    vacuous_zero_coverage = bool(mean_cov <= 1e-12)
     rc_summary = compute_selective_risk_coverage(s, ell)
 
     return {
         "n_patients": len(unique_pats),
         "alpha": float(alpha),
         "loss_bound": float(loss_bound),
+        "min_achievable_alpha": min_achievable_alpha,
+        "n_feasible_folds": int(n_feasible_folds),
+        "all_folds_feasible": bool(all_folds_feasible),
+        "vacuous_zero_coverage": vacuous_zero_coverage,
         "lopo_mean_cluster_risk": mean_risk,
         "lopo_mean_coverage": mean_cov,
-        "risk_controlled": bool(mean_risk <= float(alpha) + 1e-12),
+        # Honest CRC check: infeasible alpha (< B / n_patients -> 0% coverage) must NEVER report risk_controlled=True
+        "risk_controlled": bool(all_folds_feasible and mean_risk <= float(alpha) + 1e-12),
         "aurc": float(rc_summary["aurc"]),
         "oracle_aurc": float(rc_summary["oracle_aurc"]),
         "e_aurc": float(rc_summary["e_aurc"]),
@@ -699,20 +739,30 @@ def render_non_occluding_cividis_contours(
     overlay = img_u8.copy()
     contour_mask = np.zeros(img_u8.shape[:2], dtype=bool)
     thickness = max(1, int(contour_thickness))
+    k_diam = 2 * thickness + 1
+    dil_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_diam, k_diam))
 
     for level in levels:
-        binary = (rmap >= level).astype(np.uint8) * 255
-        contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        binary = (rmap >= level).astype(np.uint8)
+        if not bool(np.any(binary)):
+            continue
+        # Strictly exterior contour ring (captures outer boundaries AND inner holes via CCOMP/morphology):
+        # never encroaches inward into `rmap >= level`, guaranteeing zero interior occlusion of that level.
+        contours, _ = cv2.findContours(binary * 255, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
         if not contours:
             continue
-        level_mask = np.zeros(img_u8.shape[:2], dtype=np.uint8)
-        cv2.drawContours(level_mask, contours, -1, 255, thickness=thickness)
-        draw_bool = level_mask > 0
+        dilated = cv2.dilate(binary, dil_kernel, iterations=1)
+        draw_bool = (dilated > 0) & (binary == 0)
+        if not bool(np.any(draw_bool)):
+            # Fallback if region fills the entire image border-to-border: draw 1px perimeter only
+            eroded = cv2.erode(binary, np.ones((3, 3), dtype=np.uint8), iterations=1)
+            draw_bool = (binary > 0) & (eroded == 0)
         color = _cividis_rgb_u8(level)
         overlay[draw_bool] = np.asarray(color, dtype=np.uint8)
         contour_mask |= draw_bool
 
     high_risk_union = rmap >= levels[0]
+    highest_level_mask = rmap >= levels[-1]
     interior_unchanged_mask = high_risk_union & (~contour_mask)
     if bool(np.any(interior_unchanged_mask)):
         interior_diff = np.abs(
@@ -723,6 +773,21 @@ def render_non_occluding_cividis_contours(
     else:
         interior_max_abs_diff = 0
 
+    # Non-tautological check on the highest-risk core (NO `~contour_mask` subtraction!):
+    if bool(np.any(highest_level_mask)):
+        core_diff = np.abs(
+            overlay[highest_level_mask].astype(np.int32)
+            - img_u8[highest_level_mask].astype(np.int32)
+        )
+        highest_level_interior_max_abs_diff = int(np.max(core_diff))
+    else:
+        highest_level_interior_max_abs_diff = 0
+
+    n_union = int(np.sum(high_risk_union))
+    interior_occlusion_fraction = (
+        float(np.sum(high_risk_union & contour_mask)) / float(n_union) if n_union > 0 else 0.0
+    )
+
     return {
         "overlay_u8": overlay,
         "contour_mask": contour_mask,
@@ -730,5 +795,7 @@ def render_non_occluding_cividis_contours(
         "contour_pixel_count": int(np.sum(contour_mask)),
         "interior_pixel_count": int(np.sum(interior_unchanged_mask)),
         "interior_max_abs_diff": interior_max_abs_diff,
+        "highest_level_interior_max_abs_diff": highest_level_interior_max_abs_diff,
+        "interior_occlusion_fraction": interior_occlusion_fraction,
         "thresholds": levels,
     }

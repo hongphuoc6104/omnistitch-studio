@@ -345,6 +345,56 @@ class TestHallucinationSensorsAndConformalControl(unittest.TestCase):
         self.assertEqual(rendered["interior_max_abs_diff"], 0)
         interior = rendered["interior_unchanged_mask"]
         np.testing.assert_array_equal(rendered["overlay_u8"][interior], rgb[interior])
+        self.assertEqual(rendered["highest_level_interior_max_abs_diff"], 0)
+
+    def test_conformal_infeasible_vacuous_guard_exterior_cividis_and_native_focus(self) -> None:
+        import math
+        from trust_histology.data.cohort_loader import compute_native_laplacian_variance
+        from trust_histology.data.overlap_graph import extract_aligned_overlap_crop_pair
+
+        # 1. Infeasible finite-sample alpha (C=5 -> min_alpha=1/6=0.1667 > 0.10): finite JSON-safe tau_hat,
+        # and LOPO (6 patients -> C_cal=5, alpha=0.15 < 1/6) must NOT report risk_controlled=True at 0% cov.
+        pids_5 = [f"P{i}" for i in range(5) for _ in range(4)]
+        sc_5 = np.linspace(0.1, 0.9, 20)
+        lo_5 = np.clip(sc_5 * 0.8, 0.0, 1.0)
+        cal_inf = calibrate_patient_cluster_conformal_threshold(sc_5, lo_5, pids_5, alpha=0.10, loss_bound=1.0)
+        self.assertFalse(cal_inf["feasible"])
+        self.assertTrue(math.isfinite(cal_inf["tau_hat"]))
+        self.assertLess(cal_inf["tau_hat"], float(sc_5.min()))
+        json.dumps(cal_inf, allow_nan=False)
+
+        pids_6 = [f"P{i}" for i in range(6) for _ in range(4)]
+        sc_6 = np.linspace(0.1, 0.9, 24)
+        lo_6 = np.clip(sc_6 * 0.8, 0.0, 1.0)
+        lopo_inf = evaluate_lopo_conformal_risk_control(sc_6, lo_6, pids_6, alpha=0.15, loss_bound=1.0)
+        self.assertFalse(lopo_inf["all_folds_feasible"])
+        self.assertTrue(lopo_inf["vacuous_zero_coverage"])
+        self.assertFalse(lopo_inf["risk_controlled"])
+        self.assertAlmostEqual(lopo_inf["min_achievable_alpha"], 1.0 / 6.0, places=6)
+
+        # 2. Exterior-only Cividis ring preserves inner holes (RETR_CCOMP) & core even at large thickness
+        rng = np.random.default_rng(7)
+        rgb = rng.integers(30, 220, size=(80, 80, 3), dtype=np.uint8)
+        yy, xx = np.mgrid[0:80, 0:80].astype(np.float32)
+        dist = np.sqrt((yy - 40.0) ** 2 + (xx - 40.0) ** 2)
+        ring_risk = ((dist >= 12.0) & (dist <= 26.0)).astype(np.float32)
+        res_ring = render_non_occluding_cividis_contours(rgb, ring_risk, thresholds=(0.50,), contour_thickness=6)
+        self.assertEqual(res_ring["highest_level_interior_max_abs_diff"], 0)
+        self.assertAlmostEqual(res_ring["interior_occlusion_fraction"], 0.0, places=6)
+        # Inner hole boundary pixel (inside dist < 12, adjacent to ring) must be drawn!
+        self.assertTrue(bool(res_ring["contour_mask"][40, 29]))
+
+        # 3. Overlap focus_var_b is computed on native unwarped img_b ROI (AGENTS.md §2.2), not bilinear warp
+        sharp_tex = rng.integers(20, 235, size=(96, 96, 3), dtype=np.uint8)
+        H_shift = np.array([[1.0, 0.0, 3.5], [0.0, 1.0, 2.5], [0.0, 0.0, 1.0]], dtype=np.float64)
+        ov = extract_aligned_overlap_crop_pair(sharp_tex, sharp_tex, H_shift, crop_size=48)
+        native_full_var = compute_native_laplacian_variance(sharp_tex)
+        # Unwarped native ROI stays within ~20% of native full variance (bilinear warp would drop ~45-65% on white noise!)
+        self.assertGreater(ov["focus_var_b"], 0.70 * native_full_var)
+        self.assertIn("ghost_total_pred", audit_sim2real_cellular_hallucination(
+            np.zeros((16, 16), dtype=np.int64), np.zeros((16, 16), dtype=np.int64),
+            np.zeros((16, 16), dtype=np.int64), np.zeros((16, 16), dtype=np.int64),
+        ))
 
 
 class TestTournamentDispatcherAndConfigs(unittest.TestCase):

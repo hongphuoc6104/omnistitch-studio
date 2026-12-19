@@ -123,11 +123,32 @@ class OrthogonalSubspaceOODDetector:
         return torch.norm(perp, p=2, dim=-1) / max(self.sigma_perp_, self.eps)
 
 
+def _tie_averaged_sorted_losses(order_scores: np.ndarray, losses: np.ndarray) -> np.ndarray:
+    """Sort `losses` by ascending `order_scores`, replacing each tied-score group by its mean.
+
+    Makes `AURC` invariant to the arbitrary input order of samples sharing an identical score
+    (e.g. a saturated `tanh` OOD residual or constant JSD), which plain `argsort` does not.
+    """
+    order = np.argsort(order_scores, kind="mergesort")
+    s_sorted = order_scores[order]
+    l_sorted = losses[order].astype(np.float64, copy=True)
+    n = int(l_sorted.size)
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and s_sorted[j] == s_sorted[i]:
+            j += 1
+        if j - i > 1:
+            l_sorted[i:j] = float(np.mean(l_sorted[i:j]))
+        i = j
+    return l_sorted
+
+
 def compute_selective_risk_coverage_metrics(
     scores: Sequence[float],
     losses: Sequence[float],
 ) -> Dict[str, float]:
-    """Compute exact Area Under the Risk-Coverage Curve (`AURC`) and Excess AURC (`E-AURC`)."""
+    """Compute exact tie-averaged `AURC`, `Oracle-AURC`, and Excess AURC (`E-AURC`)."""
     s = np.asarray(scores, dtype=np.float64).reshape(-1)
     ell = np.asarray(losses, dtype=np.float64).reshape(-1)
     if s.size == 0 or s.size != ell.size:
@@ -136,13 +157,11 @@ def compute_selective_risk_coverage_metrics(
         raise ValueError("scores and losses must be finite")
 
     n = s.size
-    order = np.argsort(s, kind="mergesort")
-    sorted_losses = ell[order]
-    cum_risks = np.cumsum(sorted_losses) / np.arange(1, n + 1, dtype=np.float64)
+    ks = np.arange(1, n + 1, dtype=np.float64)
+    cum_risks = np.cumsum(_tie_averaged_sorted_losses(s, ell)) / ks
     aurc = float(np.mean(cum_risks))
 
-    oracle_order = np.argsort(ell, kind="mergesort")
-    oracle_risks = np.cumsum(ell[oracle_order]) / np.arange(1, n + 1, dtype=np.float64)
+    oracle_risks = np.cumsum(np.sort(ell, kind="mergesort")) / ks
     oracle_aurc = float(np.mean(oracle_risks))
     return {
         "aurc": aurc,
@@ -168,7 +187,9 @@ class CalifuseConformalGate:
         self.ood_detector = OrthogonalSubspaceOODDetector(subspace_dim=subspace_dim)
         self.tau_hat_: Optional[float] = None
         self.cal_patients_: Tuple[str, ...] = ()
+        self.cal_feasible_: bool = False
         self.target_alpha_: float = 0.10
+        self.loss_bound_: float = 1.0
 
     def fit_ood_subspace(self, z_cal_in_dist: torch.Tensor) -> None:
         self.ood_detector.fit(z_cal_in_dist)
@@ -177,23 +198,70 @@ class CalifuseConformalGate:
     def compute_nonconformity_score(
         self,
         z_shared: torch.Tensor,
-        teacher_logits: Mapping[str, torch.Tensor],
+        teacher_logits: Optional[Mapping[str, torch.Tensor]] = None,
         z_counterfactual_view: Optional[torch.Tensor] = None,
+        teacher_embeddings: Optional[Mapping[str, torch.Tensor]] = None,
+        teacher_embeddings_cf: Optional[Mapping[str, torch.Tensor]] = None,
     ) -> torch.Tensor:
-        """Compute composite `CALIFUSE-CRC` non-conformity score `S_total(x)`."""
-        jsd = compute_califuse_jsd(teacher_logits)
+        """Compute composite `CALIFUSE-CRC` non-conformity score `S_total(x)`.
+
+        When `teacher_logits` is omitted or `w_jsd == 0` (e.g., Stage-1 self-supervised checkpoints
+        where `califuse_classifiers` are untrained), skips untrained-classifier JSD noise and
+        combines the orthogonal subspace OOD residual with shared + multi-teacher counterfactual
+        embedding dispersion.
+        """
         orth = self.ood_detector.score(z_shared)
         # Squash normalized orthogonal residual smoothly to [0, 2] scale while preserving monotonicity
         orth_scaled = torch.tanh(0.35 * orth) * 2.0
 
+        use_jsd = (self.w_jsd > 0.0) and (teacher_logits is not None) and (len(teacher_logits) > 0)
+        jsd = compute_califuse_jsd(teacher_logits) if use_jsd else torch.zeros_like(orth_scaled)  # type: ignore[arg-type]
+
+        disp_terms: List[torch.Tensor] = []
         if z_counterfactual_view is not None:
             u1 = F.normalize(z_shared.float(), p=2, dim=-1, eps=1e-6)
             u2 = F.normalize(z_counterfactual_view.float(), p=2, dim=-1, eps=1e-6)
-            disp = (1.0 - (u1 * u2).sum(dim=-1)).clamp(0.0, 2.0)
+            disp_terms.append((1.0 - (u1 * u2).sum(dim=-1)).clamp(0.0, 2.0))
+        if teacher_embeddings is not None and teacher_embeddings_cf is not None:
+            for k, ea in teacher_embeddings.items():
+                if k in teacher_embeddings_cf:
+                    ua = F.normalize(ea.float(), p=2, dim=-1, eps=1e-6)
+                    ub = F.normalize(teacher_embeddings_cf[k].float(), p=2, dim=-1, eps=1e-6)
+                    disp_terms.append((1.0 - (ua * ub).sum(dim=-1)).clamp(0.0, 2.0))
+        if disp_terms:
+            disp = torch.stack(disp_terms, dim=0).mean(dim=0)
         else:
-            disp = torch.zeros_like(jsd)
+            disp = torch.zeros_like(orth_scaled)
 
-        return self.w_jsd * jsd + self.w_orth * orth_scaled + self.w_disp * disp
+        if use_jsd:
+            return self.w_jsd * jsd + self.w_orth * orth_scaled + self.w_disp * disp
+        denom = max(self.w_orth + self.w_disp, 1e-8)
+        return (self.w_orth / denom) * orth_scaled + (self.w_disp / denom) * disp
+
+    @staticmethod
+    def _cluster_crc_stats(
+        s_arr: np.ndarray,
+        e_arr: np.ndarray,
+        pat_index: Sequence[np.ndarray],
+        tau: float,
+    ) -> Tuple[float, float, float]:
+        """Return `(mean_c L_c(tau), mean_c coverage_c, mean_c conditional selective risk_c)`.
+
+        `L_c(tau) = mean_i(e_i * 1{s_i <= tau})` (deferred samples incur 0 loss) is monotone
+        non-decreasing in `tau`, which is exactly what Conformal Risk Control requires. The
+        conditional selective risk `mean(e | accepted)` is reported for transparency only (it is
+        NOT monotone in `tau` and cannot carry a CRC guarantee).
+        """
+        crc_losses: List[float] = []
+        covs: List[float] = []
+        sel_risks: List[float] = []
+        for idx in pat_index:
+            acc = s_arr[idx] <= tau
+            e_c = e_arr[idx]
+            crc_losses.append(float(np.mean(np.where(acc, e_c, 0.0))))
+            covs.append(float(np.mean(acc)))
+            sel_risks.append(float(np.mean(e_c[acc])) if bool(np.any(acc)) else 0.0)
+        return float(np.mean(crc_losses)), float(np.mean(covs)), float(np.mean(sel_risks))
 
     def calibrate_patient_clusters(
         self,
@@ -203,58 +271,84 @@ class CalifuseConformalGate:
         alpha: float = 0.10,
         loss_bound: float = 1.0,
     ) -> Dict[str, object]:
-        """Calibrate threshold `tau_hat` across patient clusters (`E[R_cluster(tau)] <= alpha`)."""
+        """Calibrate finite-sample patient-cluster Conformal Risk Control threshold `tau_hat`.
+
+        Selects the largest `tau` (max clinical acceptance) such that
+            `(sum_c L_c(tau) + B) / (C + 1) <= alpha`,  `L_c(tau) = mean(e * 1{s <= tau})`,
+        guaranteeing `E[L_test(tau_hat)] <= alpha` under patient-level exchangeability
+        (Angelopoulos et al., CRC). When `B / (C + 1) > alpha` no threshold can certify the
+        target with only `C` calibration patients: `feasible=False`, every sample is deferred
+        (`tau_hat` below the minimum score) and `min_achievable_alpha` is reported honestly.
+        """
         s_arr = np.asarray(scores, dtype=np.float64).reshape(-1)
         e_arr = np.asarray(errors, dtype=np.float64).reshape(-1)
         p_arr = np.asarray([str(p) for p in patient_ids])
         if not (s_arr.size == e_arr.size == p_arr.size and s_arr.size > 0):
             raise ValueError("scores, errors, and patient_ids must have identical non-zero length")
-        if not (0.0 < alpha < 1.0):
-            raise ValueError(f"alpha must lie in (0, 1), got {alpha}")
+        if not (np.isfinite(s_arr).all() and np.isfinite(e_arr).all()):
+            raise ValueError("scores and errors must contain only finite numbers")
+        bound = float(loss_bound)
+        if not bound > 0.0:
+            raise ValueError(f"loss_bound must be > 0, got {loss_bound}")
+        if float(np.min(e_arr)) < 0.0 or float(np.max(e_arr)) > bound + 1e-12:
+            raise ValueError(f"errors must lie in [0, loss_bound={bound}] for a valid CRC bound")
+        if not (0.0 < float(alpha) < bound):
+            raise ValueError(f"alpha must lie in (0, loss_bound), got {alpha}")
 
         unique_pats = sorted(set(p_arr.tolist()))
         c_clusters = len(unique_pats)
+        pat_index = [np.flatnonzero(p_arr == pat) for pat in unique_pats]
         self.cal_patients_ = tuple(unique_pats)
         self.target_alpha_ = float(alpha)
+        self.loss_bound_ = bound
 
-        candidates = np.unique(np.concatenate([s_arr, [float(np.min(s_arr)) - 1e-6]]))
-        candidates.sort()
+        min_achievable_alpha = bound / float(c_clusters + 1)
+        feasible = bool(min_achievable_alpha <= float(alpha) + 1e-12)
 
-        chosen_tau = float(candidates[0])
+        # Reject-all threshold strictly below all calibration & bounded unseen test scores (JSON-safe).
+        reject_all_tau = min(-1e9, float(np.nextafter(float(np.min(s_arr)), -np.inf)) - 1.0)
+        chosen_tau = reject_all_tau
+        chosen_upper_risk = min_achievable_alpha
+        chosen_emp_risk = 0.0
         chosen_cov = 0.0
-        chosen_upper_risk = 0.0
-        feasible = False
+        chosen_sel_risk = 0.0
 
-        for tau in candidates:
-            pat_risks: List[float] = []
-            pat_covs: List[float] = []
-            for pat in unique_pats:
-                idx = p_arr == pat
-                acc = s_arr[idx] <= tau
-                cov_p = float(np.mean(acc))
-                pat_covs.append(cov_p)
-                if np.any(acc):
-                    pat_risks.append(float(np.mean(e_arr[idx][acc])))
+        if feasible:
+            # L_c(tau) is monotone non-decreasing in tau -> binary search the largest valid tau.
+            uniq = np.unique(s_arr)
+            lo, hi = 0, int(uniq.size) - 1
+            best = -1
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                emp, _, _ = self._cluster_crc_stats(s_arr, e_arr, pat_index, float(uniq[mid]))
+                upper = (emp * float(c_clusters) + bound) / float(c_clusters + 1)
+                if upper <= float(alpha) + 1e-12:
+                    best = mid
+                    lo = mid + 1
                 else:
-                    pat_risks.append(0.0)
-
-            # Angelopoulos et al. finite-sample Conformal Risk Control upper expectation across C clusters
-            emp_sum = float(np.sum(pat_risks))
-            upper_risk = (emp_sum + float(loss_bound)) / float(c_clusters + 1)
-            if upper_risk <= float(alpha):
-                feasible = True
-                chosen_tau = float(tau)
-                chosen_cov = float(np.mean(pat_covs))
-                chosen_upper_risk = upper_risk
+                    hi = mid - 1
+            if best >= 0:
+                chosen_tau = float(uniq[best])
+                chosen_emp_risk, chosen_cov, chosen_sel_risk = self._cluster_crc_stats(
+                    s_arr, e_arr, pat_index, chosen_tau
+                )
+                chosen_upper_risk = (chosen_emp_risk * float(c_clusters) + bound) / float(c_clusters + 1)
 
         self.tau_hat_ = chosen_tau
+        self.cal_feasible_ = bool(feasible)
         rc_metrics = compute_selective_risk_coverage_metrics(s_arr, e_arr)
         return {
             "tau_hat": chosen_tau,
             "feasible": feasible,
+            "vacuous_zero_coverage": bool(chosen_cov <= 1e-12),
             "num_calibration_patients": c_clusters,
+            "num_calibration_samples": int(s_arr.size),
             "target_alpha": float(alpha),
+            "loss_bound": bound,
+            "min_achievable_alpha": min_achievable_alpha,
             "calibrated_cluster_coverage": chosen_cov,
+            "calibrated_cluster_crc_risk": chosen_emp_risk,
+            "calibrated_cluster_selective_risk": chosen_sel_risk,
             "finite_sample_upper_risk": chosen_upper_risk,
             **rc_metrics,
         }
@@ -278,25 +372,30 @@ class CalifuseConformalGate:
         s_arr = np.asarray(scores, dtype=np.float64).reshape(-1)
         e_arr = np.asarray(errors, dtype=np.float64).reshape(-1)
         p_arr = np.asarray([str(p) for p in patient_ids])
-        accepted = s_arr <= float(self.tau_hat_)
-
-        pat_risks: List[float] = []
-        for pat in sorted(test_pats):
-            idx = (p_arr == pat) & accepted
-            if np.any(idx):
-                pat_risks.append(float(np.mean(e_arr[idx])))
-            else:
-                pat_risks.append(0.0)
+        if not (s_arr.size == e_arr.size == p_arr.size and s_arr.size > 0):
+            raise ValueError("scores, errors, and patient_ids must have identical non-zero length")
+        if self.cal_feasible_:
+            accepted = s_arr <= float(self.tau_hat_)
+            pat_index = [np.flatnonzero(p_arr == pat) for pat in sorted(test_pats)]
+            crc_risk, cov, sel_risk = self._cluster_crc_stats(s_arr, e_arr, pat_index, float(self.tau_hat_))
+        else:
+            accepted = np.zeros(s_arr.shape, dtype=bool)
+            crc_risk, cov, sel_risk = 0.0, 0.0, 0.0
 
         rc = compute_selective_risk_coverage_metrics(s_arr, e_arr)
-        emp_cluster_risk = float(np.mean(pat_risks)) if pat_risks else 0.0
         return {
             "tau_hat": float(self.tau_hat_),
+            "calibration_feasible": bool(self.cal_feasible_),
+            "vacuous_zero_coverage": bool(cov <= 1e-12),
             "num_test_patients": len(test_pats),
             "accepted_fraction": float(np.mean(accepted)),
             "deferred_fraction": float(1.0 - np.mean(accepted)),
-            "empirical_cluster_selective_risk": emp_cluster_risk,
-            "risk_bound_satisfied": bool(emp_cluster_risk <= self.target_alpha_ + 1e-12),
+            "cluster_coverage": cov,
+            # CRC-guaranteed quantity: mean_c mean_i(e_i * 1{accepted_i}) (deferred incur 0 loss)
+            "empirical_cluster_crc_risk": crc_risk,
+            # Transparency only: mean_c E[e | accepted] (not CRC-certified, not monotone in tau)
+            "empirical_cluster_selective_risk": sel_risk,
+            "risk_bound_satisfied": bool(self.cal_feasible_ and crc_risk <= self.target_alpha_ + 1e-12),
             **rc,
         }
 

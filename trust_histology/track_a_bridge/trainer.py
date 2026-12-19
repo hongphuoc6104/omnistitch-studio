@@ -1303,11 +1303,20 @@ class TrackATrainer:
             tho_paths, he_paths = _discover_unpaired_slides(
                 self.cfg.data_root, mag=self.cfg.mag, excluded_hashes=excluded
             )
-            # Also discover held-out val THO slides (zero train leakage) for diverse visual panels
+            # Also discover held-out val THO slides & val overlap edges (zero train leakage!)
+            val_overlap_edges: List[Dict[str, Any]] = []
             if splits["val"]:
                 val_excl = splits["train"] | splits["test"]
                 val_tho_pool, _ = _discover_unpaired_slides(
                     self.cfg.data_root, mag=self.cfg.mag, excluded_hashes=val_excl
+                )
+                val_overlap_edges = load_overlap_manifest(
+                    self.cfg.overlap_manifest,
+                    data_root=self.cfg.data_root,
+                    excluded_hashes=val_excl,
+                    allowed_split="val",
+                    mag=self.cfg.mag,
+                    tho_paths=val_tho_pool,
                 )
             overlap_edges = load_overlap_manifest(
                 self.cfg.overlap_manifest,
@@ -1317,7 +1326,7 @@ class TrackATrainer:
                 mag=self.cfg.mag,
                 tho_paths=tho_paths,
             )
-            overlap_edges_for_val = overlap_edges
+            overlap_edges_for_val = val_overlap_edges if val_overlap_edges else overlap_edges
             he_paths_for_val = he_paths
             if overlap_edges:
                 self.overlap_source = f"physical_manifest({len(overlap_edges)}_edges)"
@@ -1558,6 +1567,10 @@ class TrackATrainer:
                 tau_b=post_b["tau_gate"],
                 H_a_to_b=H_ab,
                 cal_weight=0.35,
+                mc_var_a=post_a["mc_var_od"],
+                mc_var_b=post_b["mc_var_od"],
+                base_var_a=post_a["base_var_od"],
+                base_var_b=post_b["base_var_od"],
             )
             # Couple MVO posterior means directly into 2D real-H&E distribution/sharpness supervision
             # so L_mvo can NEVER collapse post_a/post_b toward zero or constant color!
@@ -1710,12 +1723,27 @@ class TrackATrainer:
             json.dump(summary, f, indent=2)
         return summary
 
-    def save_checkpoints(self, step: int, metrics: Dict[str, Any], val_summary: Optional[Dict[str, Any]] = None) -> None:
-        full_ckpt = build_safe_checkpoint(
-            self.model, self.ema, step=step, cfg=self.cfg, metrics=metrics, optimizer=self.optimizer, include_optimizer=True
-        )
-        _atomic_torch_save(full_ckpt, self.ckpt_dir / "last.pt")
+    @staticmethod
+    def _compute_best_checkpoint_score(
+        metrics: Dict[str, Any],
+        val_summary: Optional[Dict[str, Any]] = None,
+    ) -> float:
+        """Selection score balancing overlap MAE, glass leak, and uncertainty calibration rank."""
+        if val_summary is not None:
+            mae = float(val_summary["overlap_od_mae"])
+            leak = float(val_summary["glass_od_leak"])
+            spearman = max(0.0, float(val_summary.get("var_error_spearman", 0.0)))
+            return mae + leak - 0.10 * spearman
+        return float(metrics.get("loss_total", float("inf")))
 
+    def save_checkpoints(
+        self,
+        step: int,
+        metrics: Dict[str, Any],
+        val_summary: Optional[Dict[str, Any]] = None,
+        *,
+        save_best_only: bool = False,
+    ) -> None:
         weights_ckpt = build_safe_checkpoint(
             self.model,
             self.ema,
@@ -1724,13 +1752,20 @@ class TrackATrainer:
             metrics=val_summary if val_summary is not None else metrics,
             include_optimizer=False,
         )
-        _atomic_torch_save(weights_ckpt, self.ckpt_dir / f"safe_weights_step_{step:06d}.pt")
+        if not save_best_only:
+            full_ckpt = build_safe_checkpoint(
+                self.model,
+                self.ema,
+                step=step,
+                cfg=self.cfg,
+                metrics=metrics,
+                optimizer=self.optimizer,
+                include_optimizer=True,
+            )
+            _atomic_torch_save(full_ckpt, self.ckpt_dir / "last.pt")
+            _atomic_torch_save(weights_ckpt, self.ckpt_dir / f"safe_weights_step_{step:06d}.pt")
 
-        score = (
-            float(val_summary["overlap_od_mae"]) + float(val_summary["glass_od_leak"])
-            if val_summary is not None
-            else float(metrics.get("loss_total", float("inf")))
-        )
+        score = self._compute_best_checkpoint_score(metrics, val_summary)
         if score <= self.best_val_score:
             self.best_val_score = score
             _atomic_torch_save(weights_ckpt, self.ckpt_dir / "best_safe_weights.pt")
@@ -1792,14 +1827,19 @@ class TrackATrainer:
                 t_log_win = time.perf_counter()
                 steps_in_win = 0
 
-            do_val = (self.cfg.val_every > 0 and self.step % self.cfg.val_every == 0) or (self.step == self.cfg.iters)
+            # Bug A3 fix: always run fresh validation before saving checkpoints (even when
+            # save_every is not a multiple of val_every) AND evaluate best_safe_weights.pt on every
+            # validation step so best_safe_weights never freezes on an early stale step!
+            do_save = (self.cfg.save_every > 0 and self.step % self.cfg.save_every == 0) or (self.step == self.cfg.iters)
+            do_val = (self.cfg.val_every > 0 and self.step % self.cfg.val_every == 0) or do_save
             if do_val:
                 last_val = self.run_validation(self.step)
                 self.model.train()
 
-            do_save = (self.cfg.save_every > 0 and self.step % self.cfg.save_every == 0) or (self.step == self.cfg.iters)
             if do_save:
-                self.save_checkpoints(self.step, last_metrics, val_summary=last_val)
+                self.save_checkpoints(self.step, last_metrics, val_summary=last_val, save_best_only=False)
+            elif do_val:
+                self.save_checkpoints(self.step, last_metrics, val_summary=last_val, save_best_only=True)
 
         elapsed_s = round(time.perf_counter() - t0, 3)
         return {

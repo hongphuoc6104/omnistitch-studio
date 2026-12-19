@@ -1037,7 +1037,7 @@ class TrackBTrainer:
 
         # Loss suites.
         self.swd_loss = TissueStratifiedPatchSWDLoss(patch_size=5, num_projections=32, num_samples=192)
-        self.od_loss = HeteroscedasticBeerLambertODLoss()
+        self.od_loss = HeteroscedasticBeerLambertODLoss(magnification=cfg.magnification)
         self.inst_loss = HoVerNeXtInstanceLoss(phantom_weight=3.0)
         self.edl_loss = EvidentialDirichletLoss(num_classes=6, kl_weight=0.15, uncertain_weight=1.5)
         self.gland_loss = DifferentiableBettiGlandLoss(topo_weight=0.25, enclosure_weight=0.50)
@@ -1234,34 +1234,66 @@ class TrackBTrainer:
         self.panoptic_net.train()
         self.he_teacher.train()
 
-        # 1. Sample 0.00-px labeled GI batch + inject hard negative controls on a subset.
+        # 1. Sample 0.00-px labeled GI batch + inject per-sample hard negative controls every batch.
+        # Bug B1/B3 fix: instead of rolling one batch-level coin (5% per mode, immediately overwritten
+        # by the next 19 steps), apply negative controls per-sample cycling across all 3 modes
+        # (ghost_crypt, anucleate_rbc, defocus_oob) so vacuity & anti-phantom losses stay active!
         gi = self._sample_labeled_gi_batch(self.cfg.batch_size)
-        he_gt = gi["he_rgb_01"]
-        np_gt = gi["np_mask"]
-        hv_gt = gi["hv_map"]
-        ct_gt = gi["ct_label"]
-        gl_gt = gi["gland_mask"]
-        tis_gt = gi["tissue_mask"]
+        he_gt = gi["he_rgb_01"].clone()
+        np_gt = gi["np_mask"].clone()
+        hv_gt = gi["hv_map"].clone()
+        ct_gt = gi["ct_label"].clone()
+        gl_gt = gi["gland_mask"].clone()
+        tis_gt = gi["tissue_mask"].clone()
         ghost_mask = torch.zeros_like(np_gt)
-        uncertain_mask = torch.zeros_like(np_gt)
+        # Bug B1 fix: clean open glass (1 - tis_gt) is acellular -> high epistemic vacuity target
+        uncertain_mask = (1.0 - tis_gt).clamp(0.0, 1.0)
+        rbc_mask = torch.zeros_like(np_gt)
 
-        if float(self.rng.random()) < self.cfg.neg_control_prob:
-            mode = str(self.rng.choice(["ghost_crypt", "anucleate_rbc", "defocus_oob"]))
-            nc = self.neg_synth.apply(he_gt, np_gt, ct_gt, gl_gt, mode=mode, seed=self.cfg.seed + step)
-            he_gt = nc["he_rgb_01"]
-            np_gt = nc["np_mask"]
-            ct_gt = nc["ct_label"]
-            gl_gt = nc["gland_mask"]
-            ghost_mask = nc["ghost_mask"]
-            uncertain_mask = nc["uncertain_mask"]
-            if mode in ("ghost_crypt", "anucleate_rbc"):
-                hv_gt = hv_gt * (1.0 - ghost_mask)
+        bsz = he_gt.shape[0]
+        nc_modes = ("ghost_crypt", "anucleate_rbc", "defocus_oob")
+        if self.cfg.neg_control_prob > 0.0 and bsz > 0:
+            for bi in range(bsz):
+                # Guarantee at least 1 negative-control sample whenever bsz >= 2 (cycling all 3 modes),
+                # plus independent per-sample Bernoulli draws for the rest of the batch.
+                force_one = (bsz >= 2) and (bi == bsz - 1)
+                if force_one or (float(self.rng.random()) < self.cfg.neg_control_prob):
+                    mode = nc_modes[(step + bi) % len(nc_modes)]
+                    nc = self.neg_synth.apply(
+                        he_gt[bi : bi + 1],
+                        np_gt[bi : bi + 1],
+                        ct_gt[bi : bi + 1],
+                        gl_gt[bi : bi + 1],
+                        mode=mode,
+                        seed=self.cfg.seed + step * 31 + bi,
+                    )
+                    he_gt[bi : bi + 1] = nc["he_rgb_01"]
+                    np_gt[bi : bi + 1] = nc["np_mask"]
+                    ct_gt[bi : bi + 1] = nc["ct_label"]
+                    gl_gt[bi : bi + 1] = nc["gland_mask"]
+                    ghost_mask[bi : bi + 1] = nc["ghost_mask"]
+                    uncertain_mask[bi : bi + 1] = torch.maximum(
+                        uncertain_mask[bi : bi + 1], nc["uncertain_mask"]
+                    )
+                    rbc_mask[bi : bi + 1] = nc["rbc_mask"]
+                    if mode in ("ghost_crypt", "anucleate_rbc"):
+                        hv_gt[bi : bi + 1] = hv_gt[bi : bi + 1] * (1.0 - nc["ghost_mask"])
 
         # Synthesize 0.00-px CTUMP-calibrated unstained input through frozen PR-DegradNet v2.
         with torch.no_grad():
             phys = self.physics_sim(he_gt, tis_gt, randomize_optics=True, apply_differential_otf=True)
             x_sim_tho = self.degrad_net(phys["tho_phys_01"], phys["tissue_mask"])
-            c_h_gt, c_e_gt, _ = beer_lambert_unmix_torch(he_gt, magnification=self.cfg.magnification)
+            # Bug B3 fix: inject physical unstained erythrocyte hemoglobin Q-band green absorption
+            # (HC-04: R > G) strictly on anucleate_rbc masks AFTER stain-blind PRDegradNetV2 so
+            # BioSim2RealPanopticNet learns the true physical RBC cue without weakening Stage-1 DPI!
+            if float(rbc_mask.sum().item()) > 0.5:
+                heme_scale = torch.tensor([1.02, 0.82, 0.90], device=x_sim_tho.device, dtype=x_sim_tho.dtype).view(1, 3, 1, 1)
+                x_sim_tho = torch.where(rbc_mask > 0.5, (x_sim_tho * heme_scale).clamp(0.0, 1.0), x_sim_tho)
+            # Bug B2 fix: match render i0 to he_gt white-balance (GlaS/CRC bright white ~0.95 vs
+            # CTUMP 0.73) so closed-loop he_teacher sees identical illumination on real & virt H&E!
+            he_gt_q95 = torch.quantile(he_gt.float().flatten(2), 0.95, dim=2).view(bsz, 3, 1, 1)
+            he_gt_i0 = he_gt_q95.clamp(0.70, 0.99)
+            c_h_gt, c_e_gt, _ = beer_lambert_unmix_torch(he_gt, magnification=self.cfg.magnification, i0=he_gt_i0)
 
         # 2. Update CompactHEPanopticTeacher on ground-truth Real H&E (so teacher guides virtual H&E).
         self.opt_teach.zero_grad(set_to_none=True)
@@ -1290,7 +1322,7 @@ class TrackBTrainer:
 
         # Micro-Pass 1: Sim2Real paired supervision + Closed-Loop Teacher gradients -> backward & free graph.
         with self._amp_ctx():
-            out_sim = self.panoptic_net(x_sim_tho)
+            out_sim = self.panoptic_net(x_sim_tho, i0_ref=he_gt_i0)
             l_od = self.od_loss(
                 out_sim["stain_mu_ch"],
                 out_sim["stain_mu_ce"],
@@ -1360,15 +1392,40 @@ class TrackBTrainer:
         with self._amp_ctx():
             out_real_b = self.panoptic_net(real_tho_b)
             l_mvo = self.mvo_loss(out_real_a1, out_real_b, H_a_to_b)
+            m_real_tho_a = estimate_adaptive_tissue_mask(real_tho_a).detach()
+            m_real_glass_a = (1.0 - m_real_tho_a).clamp(0.0, 1.0)
+            # Bug B2/B1 fix on real CTUMP: zero-OD clean-glass lock + high vacuity on real open glass
+            g_den = m_real_glass_a.sum().clamp(min=1.0)
+            l_real_glass = (
+                (out_real_a1["stain_mu_ch"].float().pow(2) + out_real_a1["stain_mu_ce"].float().pow(2))
+                * m_real_glass_a
+            ).sum() / g_den
+            l_real_glass_vac = ((1.0 - out_real_a1["ct_vacuity"].float()).pow(2) * m_real_glass_a).sum() / g_den
             m_real_virt = estimate_adaptive_tissue_mask(out_real_a1["virt_he_01"].detach())
             l_real_swd = self.swd_loss(out_real_a1["virt_he_01"], real_he, m_real_virt, m_real_he)
-            loss_real_tail = 0.50 * l_mvo["mvo_total"] + 0.60 * l_real_swd
+            loss_real_tail = (
+                0.50 * l_mvo["mvo_total"]
+                + 0.60 * l_real_swd
+                + 2.0 * l_real_glass
+                + 0.35 * l_real_glass_vac
+            )
         s2_mvo = float(l_mvo["mvo_total"].detach().item())
         s2_delta_overlap = float(l_mvo["delta_overlap_mean"].detach().item())
         s2_real_swd = float(l_real_swd.detach().item())
         loss_real_tail_val = float(loss_real_tail.detach().item())
         loss_real_tail.backward()
-        del out_real_a1, out_real_b, l_mvo, m_real_virt, l_real_swd, loss_real_tail
+        del (
+            out_real_a1,
+            out_real_b,
+            l_mvo,
+            m_real_tho_a,
+            m_real_glass_a,
+            l_real_glass,
+            l_real_glass_vac,
+            m_real_virt,
+            l_real_swd,
+            loss_real_tail,
+        )
 
         torch.nn.utils.clip_grad_norm_(self.panoptic_net.parameters(), max_norm=2.0)
         self.opt_pan.step()

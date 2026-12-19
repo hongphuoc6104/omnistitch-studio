@@ -72,6 +72,7 @@ class TrackCConfig:
     conformal_alpha: float = 0.10
     log_every: int = 20
     save_every: int = 200
+    val_every: int = 0
     seed: int = 2026
     smoke_test: bool = False
     resume: str = ""
@@ -120,7 +121,14 @@ def stainblind_he_to_dry_bridge(
     dry_rgb = (dry_trans.repeat(1, 3, 1, 1) * dispersion).clamp(0.0, 1.0)
 
     if training:
-        dry_rgb = (dry_rgb + 0.008 * torch.randn_like(dry_rgb)).clamp(0.0, 1.0)
+        # Realistic 1-3px band-limited Mie dry-scatter grit + sensor read noise so HaarDeGritStem
+        # learns genuine HH high-frequency attenuation instead of passing dry grit into z_shared.
+        grit_raw = torch.randn((bsz, 1, h, w), device=he_srgb_01.device, dtype=torch.float32)
+        grit_lp = F.avg_pool2d(F.pad(grit_raw, (1, 1, 1, 1), mode="reflect"), kernel_size=3, stride=1)
+        grit_hf = grit_raw - grit_lp
+        tissue_w = (1.0 - torch.exp(-1.5 * od_1d)).clamp(0.0, 1.0)
+        grit_amp = 0.035 * torch.rand((bsz, 1, 1, 1), device=he_srgb_01.device)
+        dry_rgb = (dry_rgb + grit_amp * grit_hf * tissue_w + 0.008 * torch.randn_like(dry_rgb)).clamp(0.0, 1.0)
     q = torch.round(dry_rgb * 255.0) / 255.0
     return dry_rgb + (q - dry_rgb).detach()
 
@@ -255,21 +263,55 @@ class _DirectoryOrSyntheticBatchSource:
                 self.overlap_records = []
 
     def _discover_files(self, root: Path, manifest_path: str, split: str) -> None:
+        if ".." in Path(str(root)).parts:
+            raise ValueError(f"Path traversal ('..') rejected in data_root: {root}")
         allowed_pats: Optional[set[str]] = None
         if manifest_path and Path(manifest_path).is_file():
+            if ".." in Path(str(manifest_path)).parts:
+                raise ValueError(f"Path traversal ('..') rejected in patient_manifest: {manifest_path}")
             data = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
-            splits = data.get("splits", {})
+            parsed_pats: set[str] = set()
+            has_split_schema = False
+
+            # 1. `splits` schema (`{"splits": {"train": [...], "val": [...], "test": [...]}}`)
+            splits = data.get("splits")
             if isinstance(splits, dict) and split in splits:
+                has_split_schema = True
                 entries = splits[split]
                 if isinstance(entries, list):
-                    allowed_pats = set()
                     for e in entries:
                         if isinstance(e, dict):
                             for k in ("folder_code_sha256_12", "patient_hash", "sha256_12", "patient_uid", "patient_id"):
                                 if e.get(k):
-                                    allowed_pats.add(str(e[k]))
+                                    parsed_pats.add(str(e[k]))
                         else:
-                            allowed_pats.add(str(e))
+                            parsed_pats.add(str(e))
+
+            # 2. `patients` list schema (`cohort_loader.py` format)
+            patients = data.get("patients")
+            if isinstance(patients, list):
+                has_split_schema = True
+                for e in patients:
+                    if isinstance(e, dict) and str(e.get("split", "")).strip().lower() == split.lower():
+                        for k in ("folder_code_sha256_12", "patient_hash", "sha256_12", "patient_uid", "patient_id"):
+                            if e.get(k):
+                                parsed_pats.add(str(e[k]))
+
+            # 3. `hash_to_split` dict schema (`{hash12: "train"|"val"|"test"}`)
+            h2s = data.get("hash_to_split")
+            if isinstance(h2s, dict):
+                has_split_schema = True
+                for h_key, sp_val in h2s.items():
+                    if str(sp_val).strip().lower() == split.lower():
+                        parsed_pats.add(str(h_key))
+
+            # Never silently fall back to `allowed_pats=None` (which leaks all splits) when a manifest exists!
+            if has_split_schema:
+                allowed_pats = parsed_pats
+            else:
+                raise ValueError(
+                    f"Manifest {manifest_path} contains no recognized split schema ('splits'/'patients'/'hash_to_split')"
+                )
 
         for dirpath, _, filenames in os.walk(root):
             rel_parts = Path(dirpath).relative_to(root).parts if Path(dirpath) != root else ()
@@ -381,12 +423,15 @@ class _DirectoryOrSyntheticBatchSource:
         dry_view_a = stainblind_he_to_dry_bridge(he_crops, training=(self.split == "train"))
         h_a_to_b = sample_projective_homography_3x3(bsz, csz, csz, device=device)
         warped_a, valid_b = warp_tensor_homography_3x3(dry_view_a, h_a_to_b)
-        # Simulate second overlapping FOV capture under shifted corner vignetting + exposure drift
+        # Simulate second overlapping FOV capture under shifted corner vignetting + exposure drift.
+        # Fill out-of-bounds pixels with neutral brightfield gray glass instead of unwarped view A
+        # to avoid sharp artificial tissue seams at the warp boundary.
         gain_jitter = 0.88 + 0.20 * torch.rand((bsz, 1, 1, 1), device=device)
+        border_glass = (0.70 * gain_jitter).clamp(0.0, 1.0).expand_as(dry_view_a)
         dry_view_b = torch.where(
             valid_b > 0.5,
             (warped_a * gain_jitter).clamp(0.0, 1.0),
-            dry_view_a,
+            border_glass,
         )
 
         serial_dry: Optional[torch.Tensor] = None
@@ -612,8 +657,26 @@ class TrackCTrainer:
                 ):
                     self.save_checkpoint(out_dir / "checkpoint_latest.pt")
 
+                if (
+                    self.cfg.val_every > 0
+                    and self.step_count < total_iters
+                    and self.step_count % max(1, self.cfg.val_every) == 0
+                ):
+                    self.calibrate_validation_conformal(
+                        val_source,
+                        out_dir,
+                        fit_source=train_source,
+                        save_checkpoint=False,
+                        summary_filename=f"val_conformal_step_{self.step_count:06d}.json",
+                    )
+
         # Post-training DELTA counterfactual debiasing + CALIFUSE-CRC validation calibration
-        val_summary = self.calibrate_validation_conformal(val_source, out_dir)
+        val_summary = self.calibrate_validation_conformal(
+            val_source,
+            out_dir,
+            fit_source=train_source,
+            save_checkpoint=True,
+        )
         return {
             "final_step": self.step_count,
             "device": str(self.device),
@@ -624,22 +687,24 @@ class TrackCTrainer:
         }
 
     @torch.no_grad()
-    def calibrate_validation_conformal(
+    def _collect_conformal_features(
         self,
-        val_source: _DirectoryOrSyntheticBatchSource,
-        out_dir: Path,
+        source: _DirectoryOrSyntheticBatchSource,
+        num_batches: int,
     ) -> Dict[str, object]:
-        self.student.eval()
-        num_val_batches = 2 if self.cfg.smoke_test else 8
-
-        z_a_all: List[torch.Tensor] = []
-        z_b_all: List[torch.Tensor] = []
+        """Run student + frozen teachers on `num_batches` batches of `source` (eval mode, no grad)."""
+        z_raw_a_all: List[torch.Tensor] = []
+        z_raw_b_all: List[torch.Tensor] = []
+        z_shared_a_all: List[torch.Tensor] = []
+        z_shared_b_all: List[torch.Tensor] = []
+        emb_a_all: Dict[str, List[torch.Tensor]] = {k: [] for k in self.teachers.teacher_dims}
+        emb_b_all: Dict[str, List[torch.Tensor]] = {k: [] for k in self.teachers.teacher_dims}
         logits_all: Dict[str, List[torch.Tensor]] = {k: [] for k in self.teachers.teacher_dims}
         errors_all: List[float] = []
         pats_all: List[str] = []
 
-        for _ in range(num_val_batches):
-            batch = val_source.next_batch(self.device)
+        for _ in range(max(1, int(num_batches))):
+            batch = source.next_batch(self.device)
             he_crops: torch.Tensor = batch["he_crops"]  # type: ignore[assignment]
             dry_a: torch.Tensor = batch["dry_view_a"]  # type: ignore[assignment]
             dry_b: torch.Tensor = batch["dry_view_b"]  # type: ignore[assignment]
@@ -656,53 +721,242 @@ class TrackCTrainer:
                 out_a = self.student(dry_a)
                 out_b = self.student(dry_b)
 
-            z_a_all.append(out_a["z_raw"].float().cpu())  # type: ignore[union-attr]
-            z_b_all.append(out_b["z_raw"].float().cpu())  # type: ignore[union-attr]
+            z_raw_a_all.append(out_a["z_raw"].float().cpu())  # type: ignore[union-attr]
+            z_raw_b_all.append(out_b["z_raw"].float().cpu())  # type: ignore[union-attr]
+            z_shared_a_all.append(out_a["z_shared"].float().cpu())  # type: ignore[union-attr]
+            z_shared_b_all.append(out_b["z_shared"].float().cpu())  # type: ignore[union-attr]
             for k in logits_all:
                 logits_all[k].append(out_a["teacher_logits"][k].float().cpu())  # type: ignore[index]
+                emb_a_all[k].append(out_a["teacher_embeddings"][k].float().cpu())  # type: ignore[index]
+                emb_b_all[k].append(out_b["teacher_embeddings"][k].float().cpu())  # type: ignore[index]
 
-            # Proxy cross-modal representation error in [0, 1] against frozen H&E teacher oracle
-            first_t = next(iter(t_targets.keys()))
-            su = F.normalize(out_a["teacher_embeddings"][first_t].float(), p=2, dim=-1)  # type: ignore[index]
-            tu = F.normalize(t_targets[first_t].float(), p=2, dim=-1)
-            cos_err = (0.5 * (1.0 - (su * tu).sum(dim=-1))).clamp(0.0, 1.0)
+            # Multi-teacher mean cross-modal representation error in [0, 1] across ALL active teachers
+            per_t_errs: List[torch.Tensor] = []
+            for t_key, t_vec in t_targets.items():
+                su = F.normalize(out_a["teacher_embeddings"][t_key].float(), p=2, dim=-1)  # type: ignore[index]
+                tu = F.normalize(t_vec.float(), p=2, dim=-1)
+                per_t_errs.append((0.5 * (1.0 - (su * tu).sum(dim=-1))).clamp(0.0, 1.0))
+            cos_err = torch.stack(per_t_errs, dim=0).mean(dim=0)
             errors_all.extend(cos_err.cpu().tolist())
             pats_all.extend(pat_ids)
 
-        z_a_cat = torch.cat(z_a_all, dim=0)
-        z_b_cat = torch.cat(z_b_all, dim=0)
+        return {
+            "z_raw_a": torch.cat(z_raw_a_all, dim=0),
+            "z_raw_b": torch.cat(z_raw_b_all, dim=0),
+            "z_shared_a": torch.cat(z_shared_a_all, dim=0),
+            "z_shared_b": torch.cat(z_shared_b_all, dim=0),
+            "emb_a": {k: torch.cat(v, dim=0) for k, v in emb_a_all.items()},
+            "emb_b": {k: torch.cat(v, dim=0) for k, v in emb_b_all.items()},
+            "logits": {k: torch.cat(v, dim=0) for k, v in logits_all.items()},
+            "errors": errors_all,
+            "patient_ids": pats_all,
+        }
 
-        # Install DELTA counterfactual optical-nuisance basis onto student and re-save checkpoint
-        delta_basis = fit_delta_counterfactual_basis(
-            z_a_cat,
-            z_b_cat,
-            rank=min(self.student.delta_rank, max(1, z_a_cat.shape[0] // 2)),
-        )
-        self.student.set_delta_nuisance_basis(delta_basis.to(self.device))
-        self.save_checkpoint(out_dir / "checkpoint_latest.pt")
+    @torch.no_grad()
+    def calibrate_validation_conformal(
+        self,
+        val_source: _DirectoryOrSyntheticBatchSource,
+        out_dir: Path,
+        *,
+        fit_source: Optional[_DirectoryOrSyntheticBatchSource] = None,
+        save_checkpoint: bool = True,
+        num_val_batches: Optional[int] = None,
+        test_source: Optional[_DirectoryOrSyntheticBatchSource] = None,
+        num_test_batches: Optional[int] = None,
+        summary_filename: str = "val_conformal_summary.json",
+        use_classifier_jsd: bool = False,
+    ) -> Dict[str, object]:
+        """Patient-disjoint DELTA debiasing + `CALIFUSE-CRC` calibration on `val` (& optional `test`).
 
-        z_clean_a = self.student.apply_delta_debiasing(z_a_cat.to(self.device)).cpu()
-        z_clean_b = self.student.apply_delta_debiasing(z_b_cat.to(self.device)).cpu()
-        logits_cat = {k: torch.cat(v, dim=0) for k, v in logits_all.items()}
+        Fixes three methodological pitfalls:
+        1. **Patient-disjoint score fitting**: When `fit_source` (`train` split) is supplied, DELTA
+           counterfactual SVD and the OOD orthogonal subspace are fit exclusively on `fit_source`
+           (zero patient overlap with `val`, keeping 100% of `val` patients for CRC calibration).
+           Without `fit_source`, splits strictly by patient IDs when >= 4 val patients exist.
+        2. **Pre/post-DELTA symmetry**: Installs the DELTA nuisance basis BEFORE running both
+           `val` calibration and `test` evaluation so `errors`, `teacher_embeddings`, and `z_shared`
+           come from the exact same post-DELTA forward pass. Restores original student buffers in
+           `finally` whenever `save_checkpoint=False` (non-destructive periodic/offline eval).
+        3. **No untrained-classifier JSD noise**: `califuse_classifiers` receive zero supervised
+           labels during Stage-1 pretraining; by default (`use_classifier_jsd=False`), sets
+           `w_jsd=0.0` and uses orthogonal subspace OOD + multi-teacher counterfactual dispersion.
+        """
+        was_training = (self.student.training, self.mil_head.training)
+        orig_delta_basis = self.student.delta_nuisance_basis.detach().clone()
+        orig_delta_active = self.student.delta_basis_active.detach().clone()
+        self.student.eval()
+        self.mil_head.eval()
+        try:
+            n_batches = (
+                int(num_val_batches)
+                if num_val_batches is not None
+                else (2 if self.cfg.smoke_test else 8)
+            )
+            score_fit_patient_disjoint = False
+            score_fit_origin = "val_in_sample"
 
-        gate = CalifuseConformalGate(
-            subspace_dim=min(16, max(2, z_clean_a.shape[0] // 2))
-        )
-        gate.fit_ood_subspace(z_clean_a)
-        scores = gate.compute_nonconformity_score(
-            z_shared=z_clean_a,
-            teacher_logits=logits_cat,
-            z_counterfactual_view=z_clean_b,
-        )
-        summary = gate.calibrate_patient_clusters(
-            scores=scores.numpy().tolist(),
-            errors=errors_all,
-            patient_ids=pats_all,
-            alpha=self.cfg.conformal_alpha,
-        )
-        summary_path = out_dir / "val_conformal_summary.json"
-        summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-        return summary
+            if fit_source is not None:
+                # Step 1: Fit DELTA basis strictly on patient-disjoint fit_source (e.g. train split)
+                fit_raw = self._collect_conformal_features(fit_source, n_batches)
+                fit_z_raw_a: torch.Tensor = fit_raw["z_raw_a"]  # type: ignore[assignment]
+                fit_z_raw_b: torch.Tensor = fit_raw["z_raw_b"]  # type: ignore[assignment]
+                fit_pats = set(str(p) for p in fit_raw["patient_ids"])  # type: ignore[arg-type]
+                n_fit = int(fit_z_raw_a.shape[0])
+
+                delta_basis = fit_delta_counterfactual_basis(
+                    fit_z_raw_a,
+                    fit_z_raw_b,
+                    rank=min(self.student.delta_rank, max(1, n_fit // 2)),
+                )
+                self.student.set_delta_nuisance_basis(delta_basis.to(self.device))
+                if save_checkpoint:
+                    self.save_checkpoint(out_dir / "checkpoint_latest.pt")
+
+                # Step 2: Fit OOD subspace on post-DELTA fit_source embeddings
+                z_fit_clean = self.student.apply_delta_debiasing(fit_z_raw_a.to(self.device)).cpu()
+
+                # Step 3: Collect val calibration features AFTER DELTA is active (symmetric with test!)
+                cal_feats = self._collect_conformal_features(val_source, n_batches)
+                cal_z_a: torch.Tensor = cal_feats["z_shared_a"]  # type: ignore[assignment]
+                cal_z_b: torch.Tensor = cal_feats["z_shared_b"]  # type: ignore[assignment]
+                cal_emb_a: Dict[str, torch.Tensor] = cal_feats["emb_a"]  # type: ignore[assignment]
+                cal_emb_b: Dict[str, torch.Tensor] = cal_feats["emb_b"]  # type: ignore[assignment]
+                cal_logits: Dict[str, torch.Tensor] = cal_feats["logits"]  # type: ignore[assignment]
+                cal_errors: List[float] = cal_feats["errors"]  # type: ignore[assignment]
+                cal_pats: List[str] = cal_feats["patient_ids"]  # type: ignore[assignment]
+                score_fit_patient_disjoint = len(fit_pats.intersection(set(cal_pats))) == 0
+                score_fit_origin = "fit_source"
+                n_val_total = int(cal_z_a.shape[0])
+            else:
+                # No external fit_source: collect val features, split strictly by patient IDs if possible
+                pre_feats = self._collect_conformal_features(val_source, n_batches)
+                z_raw_a_all: torch.Tensor = pre_feats["z_raw_a"]  # type: ignore[assignment]
+                z_raw_b_all: torch.Tensor = pre_feats["z_raw_b"]  # type: ignore[assignment]
+                pats_all: List[str] = pre_feats["patient_ids"]  # type: ignore[assignment]
+                uniq_pats = sorted(set(pats_all))
+                n_val_total = int(z_raw_a_all.shape[0])
+
+                fit_idx: List[int]
+                cal_idx: List[int]
+                if len(uniq_pats) >= 4:
+                    fit_pat_set = set(uniq_pats[: max(1, len(uniq_pats) // 3)])
+                    fit_idx = [i for i, p in enumerate(pats_all) if p in fit_pat_set]
+                    cal_idx = [i for i, p in enumerate(pats_all) if p not in fit_pat_set]
+                    if len(fit_idx) >= 4 and len(cal_idx) >= 2:
+                        score_fit_patient_disjoint = True
+                        score_fit_origin = "val_patient_split"
+                    else:
+                        fit_idx = list(range(n_val_total))
+                        cal_idx = list(range(n_val_total))
+                else:
+                    fit_idx = list(range(n_val_total))
+                    cal_idx = list(range(n_val_total))
+
+                n_fit = len(fit_idx)
+                delta_basis = fit_delta_counterfactual_basis(
+                    z_raw_a_all[fit_idx],
+                    z_raw_b_all[fit_idx],
+                    rank=min(self.student.delta_rank, max(1, n_fit // 2)),
+                )
+                self.student.set_delta_nuisance_basis(delta_basis.to(self.device))
+                if save_checkpoint:
+                    self.save_checkpoint(out_dir / "checkpoint_latest.pt")
+
+                z_fit_clean = self.student.apply_delta_debiasing(z_raw_a_all[fit_idx].to(self.device)).cpu()
+                # Re-collect val post-DELTA so calibration & test are strictly symmetric
+                post_feats = self._collect_conformal_features(val_source, n_batches)
+                if score_fit_patient_disjoint:
+                    post_pats: List[str] = post_feats["patient_ids"]  # type: ignore[assignment]
+                    fit_pat_set_v = {pats_all[i] for i in fit_idx}
+                    post_cal_idx = [i for i, p in enumerate(post_pats) if p not in fit_pat_set_v]
+                    if len(post_cal_idx) < 2:
+                        post_cal_idx = list(range(len(post_pats)))
+                        score_fit_patient_disjoint = False
+                        score_fit_origin = "val_in_sample"
+                else:
+                    post_cal_idx = list(range(len(post_feats["patient_ids"])))  # type: ignore[arg-type]
+
+                cal_z_a = post_feats["z_shared_a"][post_cal_idx]  # type: ignore[index]
+                cal_z_b = post_feats["z_shared_b"][post_cal_idx]  # type: ignore[index]
+                cal_emb_a = {k: v[post_cal_idx] for k, v in post_feats["emb_a"].items()}  # type: ignore[union-attr]
+                cal_emb_b = {k: v[post_cal_idx] for k, v in post_feats["emb_b"].items()}  # type: ignore[union-attr]
+                cal_logits = {k: v[post_cal_idx] for k, v in post_feats["logits"].items()}  # type: ignore[union-attr]
+                cal_errors = [post_feats["errors"][i] for i in post_cal_idx]  # type: ignore[index]
+                cal_pats = [post_feats["patient_ids"][i] for i in post_cal_idx]  # type: ignore[index]
+
+            gate = CalifuseConformalGate(
+                w_jsd=0.45 if use_classifier_jsd else 0.0,
+                w_orth=0.35 if use_classifier_jsd else 0.60,
+                w_disp=0.20 if use_classifier_jsd else 0.40,
+                subspace_dim=min(16, max(2, n_fit // 2)),
+            )
+            gate.fit_ood_subspace(z_fit_clean)
+            scores = gate.compute_nonconformity_score(
+                z_shared=cal_z_a,
+                teacher_logits=cal_logits if use_classifier_jsd else None,
+                z_counterfactual_view=cal_z_b,
+                teacher_embeddings=cal_emb_a,
+                teacher_embeddings_cf=cal_emb_b,
+            )
+            summary: Dict[str, object] = dict(
+                gate.calibrate_patient_clusters(
+                    scores=scores.numpy().tolist(),
+                    errors=cal_errors,
+                    patient_ids=cal_pats,
+                    alpha=self.cfg.conformal_alpha,
+                )
+            )
+            summary.update(
+                {
+                    "step": int(self.step_count),
+                    "score_fit_disjoint": bool(score_fit_patient_disjoint),
+                    "score_fit_patient_disjoint": bool(score_fit_patient_disjoint),
+                    "score_fit_origin": score_fit_origin,
+                    "post_delta_symmetric": True,
+                    "jsd_mode": "trained_classifiers" if use_classifier_jsd else "disabled_untrained_classifiers",
+                    "num_score_fit_samples": int(n_fit),
+                    "num_val_samples": int(n_val_total),
+                    "num_val_batches": int(n_batches),
+                    "val_data_source": "real" if val_source.he_files else "synthetic_phantom",
+                    "val_bridge_note": "synthetic_stainblind_he_to_dry_bridge_proxy",
+                    "loss_teachers": sorted(self.teachers.teacher_dims.keys()),
+                    "using_pretrained_teachers": dict(self.teachers.using_pretrained),
+                    "all_teachers_pretrained": bool(all(self.teachers.using_pretrained.values())),
+                    "loss_definition": "mean_over_teachers(0.5*(1-cos(student_emb, frozen_HE_teacher_emb))) in [0,1]",
+                }
+            )
+
+            if test_source is not None:
+                n_tb = int(num_test_batches) if num_test_batches is not None else n_batches
+                t_feats = self._collect_conformal_features(test_source, n_tb)
+                t_scores = gate.compute_nonconformity_score(
+                    z_shared=t_feats["z_shared_a"],  # type: ignore[arg-type]
+                    teacher_logits=t_feats["logits"] if use_classifier_jsd else None,  # type: ignore[arg-type]
+                    z_counterfactual_view=t_feats["z_shared_b"],  # type: ignore[arg-type]
+                    teacher_embeddings=t_feats["emb_a"],  # type: ignore[arg-type]
+                    teacher_embeddings_cf=t_feats["emb_b"],  # type: ignore[arg-type]
+                )
+                test_eval = dict(
+                    gate.evaluate_heldout_patients(
+                        scores=t_scores.numpy().tolist(),
+                        errors=t_feats["errors"],  # type: ignore[arg-type]
+                        patient_ids=t_feats["patient_ids"],  # type: ignore[arg-type]
+                    )
+                )
+                test_eval["test_data_source"] = "real" if test_source.he_files else "synthetic_phantom"
+                test_eval["num_test_samples"] = int(len(t_feats["errors"]))  # type: ignore[arg-type]
+                summary["heldout_test"] = test_eval
+
+            out_dir.mkdir(parents=True, exist_ok=True)
+            summary_path = out_dir / summary_filename
+            summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+            return summary
+        finally:
+            if not save_checkpoint:
+                self.student.delta_nuisance_basis.copy_(orig_delta_basis)
+                self.student.delta_basis_active.copy_(orig_delta_active)
+            self.student.train(was_training[0])
+            self.mil_head.train(was_training[1])
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
@@ -728,6 +982,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--conformal-alpha", type=float, default=0.10)
     parser.add_argument("--log-every", type=int, default=20)
     parser.add_argument("--save-every", type=int, default=200)
+    parser.add_argument("--val-every", type=int, default=0, help="Run periodic non-destructive val conformal eval every N steps (0=end only)")
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--resume", type=str, default="")
     parser.add_argument("--smoke-test", action="store_true")
@@ -752,6 +1007,7 @@ def run_track_c_cli(argv: Optional[Sequence[str]] = None) -> Dict[str, object]:
         conformal_alpha=args.conformal_alpha,
         log_every=args.log_every,
         save_every=args.save_every,
+        val_every=args.val_every,
         seed=args.seed,
         smoke_test=bool(args.smoke_test),
         resume=args.resume,

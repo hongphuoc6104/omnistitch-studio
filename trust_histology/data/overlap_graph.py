@@ -491,9 +491,30 @@ def extract_aligned_overlap_crop_pair(
         raise ValueError("Extracted crop has negligible valid overlap pixels")
 
     focus_a = compute_native_laplacian_variance(crop_a, tissue_mask=valid_mask.astype(np.float64))
-    focus_b = compute_native_laplacian_variance(
-        crop_b_warped, tissue_mask=valid_mask.astype(np.float64)
+    # AGENTS.md §2.2: measure focus_b strictly on unwarped native 1:1 sensor pixels of img_b
+    # (never on bilinearly interpolated crop_b_warped, which suppresses Laplacian variance ~15%).
+    H_a_crop_to_b = np.linalg.inv(H_crop)
+    mask_b_full = (
+        warp_perspective_3x3(
+            (valid_mask.astype(np.uint8) * 255),
+            H_a_crop_to_b,
+            (wb, hb),
+            interpolation=cv2.INTER_NEAREST,
+            border_value=0,
+        )
+        > 127
     )
+    ys_b, xs_b = np.nonzero(mask_b_full)
+    if ys_b.size >= 16:
+        y0_b = max(0, int(ys_b.min()) - 1)
+        y1_b = min(hb, int(ys_b.max()) + 2)
+        x0_b = max(0, int(xs_b.min()) - 1)
+        x1_b = min(wb, int(xs_b.max()) + 2)
+        native_b_roi = np.ascontiguousarray(img_b[y0_b:y1_b, x0_b:x1_b])
+        mask_b_roi = mask_b_full[y0_b:y1_b, x0_b:x1_b].astype(np.float64)
+        focus_b = compute_native_laplacian_variance(native_b_roi, tissue_mask=mask_b_roi)
+    else:
+        focus_b = compute_native_laplacian_variance(img_b)
 
     return {
         "crop_a": crop_a,

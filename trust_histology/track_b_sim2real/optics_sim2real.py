@@ -440,11 +440,16 @@ class PRDegradNetV2(nn.Module):
         max_residual_01: float = 0.28,
         dc_window_fine: int = 15,
         dc_window_meso: int = 45,
+        max_chroma_01: float = 0.0,
     ) -> None:
         super().__init__()
         self.max_residual_01 = float(max_residual_01)
         self.dc_window_fine = int(dc_window_fine)
         self.dc_window_meso = int(dc_window_meso)
+        # Bug B4 fix: disable learned per-pixel RGB chromatic leakage by default (0.0) so
+        # PRDegradNetV2 strictly passes the stego_fragility_drop <= 0.030 gate while keeping
+        # `head_chroma` registered for strict=True checkpoint compatibility.
+        self.max_chroma_01 = float(max(0.0, min(0.015, max_chroma_01)))
 
         # 6 stain-blind channels: [L_phys, |grad_L|, DoG_fine, DoG_meso, M_tissue, z_noise]
         self.stem = nn.Sequential(
@@ -514,14 +519,22 @@ class PRDegradNetV2(nn.Module):
         hf_res = (res_fine + res_meso) * tissue_mask
 
         edge_gate = torch.clamp(feats[:, 1:2] * 8.0, 0.15, 1.0) * tissue_mask
-        raw_chr = 0.048 * torch.tanh(self.head_chroma(h))
-        raw_chr = (raw_chr - raw_chr.mean(dim=1, keepdim=True)) * edge_gate
+        if self.max_chroma_01 > 0.0:
+            raw_chr = self.max_chroma_01 * torch.tanh(self.head_chroma(h))
+            raw_chr = (raw_chr - raw_chr.mean(dim=1, keepdim=True)) * edge_gate
+        else:
+            raw_chr = 0.0
 
         # Anchor output base strictly on scalar `lum` broadcast to RGB (zero RGB hue passthrough!).
+        # Bug B4 fix: use a single achromatic scalar contrast across R/G/B (mean over channel dim,
+        # preserving `(1,3,1,1)` parameter shape for strict=True ckpt compat) so channel differences
+        # G-B cannot separate `lum` from `hf_res` and trip the stego_fragility_drop <= 0.030 gate.
+        # Clamp global_offset tightly to [-0.06, +0.06] so open glass never darkens by -20/255 vs CTUMP.
         base_gray = lum.expand(-1, 3, -1, -1)
         mean_bg = base_gray.mean(dim=(2, 3), keepdim=True)
-        scaled_base = mean_bg + self.global_contrast.clamp(0.65, 1.45) * (base_gray - mean_bg)
-        out = scaled_base + self.global_offset.clamp(-0.22, 0.22) + hf_res + raw_chr
+        scalar_contrast = self.global_contrast.mean(dim=1, keepdim=True).clamp(0.75, 1.35)
+        scaled_base = mean_bg + scalar_contrast * (base_gray - mean_bg)
+        out = scaled_base + self.global_offset.clamp(-0.06, 0.06) + hf_res + raw_chr
         return ste_uint8_sensor_barrier(out, training=self.training)
 
 
@@ -608,6 +621,7 @@ class SyntheticNegativeControlSynthesizer:
         gland_out = gland_mask.clone()
         ghost_mask = torch.zeros(b, 1, h, w, device=device, dtype=torch.float32)
         uncertain_mask = torch.zeros(b, 1, h, w, device=device, dtype=torch.float32)
+        rbc_mask = torch.zeros(b, 1, h, w, device=device, dtype=torch.float32)
 
         if mode == "ghost_crypt":
             # Strip Hematoxylin inside glands (or whole tissue if gland mask is empty) -> acellular eosin ghost!
@@ -621,12 +635,16 @@ class SyntheticNegativeControlSynthesizer:
             np_out = np_out * (1.0 - region)
             ct_out = torch.where(region.squeeze(1) > 0.5, torch.zeros_like(ct_out), ct_out)
             ghost_mask = region
+            # Bug B1 fix: acellular necrotic ghost crypts have no valid cell class -> high epistemic vacuity
+            uncertain_mask = region
         elif mode == "anucleate_rbc":
-            # Inject 6-10 px radius eosinophilic discs (C_H = 0, C_E = 0.85..1.25) with zero nuclei.
+            # Bug B1/B3 fix: model realistic biconcave erythrocyte discs (central pallor dimple + smooth
+            # eosinophilic rim, zero Hematoxylin) & supervise high vacuity + return rbc_mask for HC-04 heme cue.
             c_h, c_e, _ = beer_lambert_unmix_torch(he_out, magnification=self.magnification)
             yy = torch.arange(h, device=device, dtype=torch.float32).view(1, 1, h, 1)
             xx = torch.arange(w, device=device, dtype=torch.float32).view(1, 1, 1, w)
             rbc_union = torch.zeros(b, 1, h, w, device=device, dtype=torch.float32)
+            rbc_ce_profile = torch.zeros(b, 1, h, w, device=device, dtype=torch.float32)
             n_discs = max(4, (h * w) // 4096)
             for bi in range(b):
                 for _ in range(n_discs):
@@ -634,14 +652,20 @@ class SyntheticNegativeControlSynthesizer:
                     cx = float(torch.randint(6, max(7, w - 6), (1,), generator=gen).item())
                     rad = float(torch.empty(1).uniform_(4.0, 6.5, generator=gen).item())
                     dist2 = (yy[0] - cy).pow(2) + (xx[0] - cx).pow(2)
+                    r_norm2 = (dist2 / max(rad * rad, 1.0)).clamp(0.0, 1.0)
                     disc = (dist2 <= rad * rad).float()
+                    # Biconcave RBC optical profile: central pallor (~0.52) rising to thick rim (~1.12)
+                    biconcave_ce = (0.52 + 0.60 * r_norm2) * disc
                     rbc_union[bi] = torch.maximum(rbc_union[bi], disc)
+                    rbc_ce_profile[bi] = torch.maximum(rbc_ce_profile[bi], biconcave_ce)
             c_h_rbc = c_h * (1.0 - rbc_union)
-            c_e_rbc = torch.where(rbc_union > 0.5, torch.full_like(c_e, 1.05), c_e)
+            c_e_rbc = torch.where(rbc_union > 0.5, rbc_ce_profile, c_e)
             he_out, _ = beer_lambert_render_torch(c_h_rbc, c_e_rbc, magnification=self.magnification)
             np_out = np_out * (1.0 - rbc_union)
             ct_out = torch.where(rbc_union.squeeze(1) > 0.5, torch.zeros_like(ct_out), ct_out)
             ghost_mask = rbc_union
+            uncertain_mask = rbc_union
+            rbc_mask = rbc_union
         elif mode == "defocus_oob":
             sigma = float(torch.empty(1).uniform_(2.6, 4.2, generator=gen).item())
             he_out = apply_gaussian_blur(he_out, sigma)
@@ -656,6 +680,7 @@ class SyntheticNegativeControlSynthesizer:
             "gland_mask": gland_out,
             "ghost_mask": ghost_mask,
             "uncertain_mask": uncertain_mask,
+            "rbc_mask": rbc_mask,
         }
 
 

@@ -554,6 +554,60 @@ class TestTrackABridge(unittest.TestCase):
             self.assertIsNone(email_re.search(src), f"Email pattern detected in {pf.name}")
             self.assertIsNone(secret_re.search(src), f"Secret pattern detected in {pf.name}")
 
+    def test_a1_mvo_direct_mc_calibration_and_a3_fresh_best_checkpoint(self) -> None:
+        # Bug A1 regression: direct MC NLL + base_var dominance penalty prevent base_var_od from starving mc_var
+        H_id = torch.eye(3, dtype=torch.float32).unsqueeze(0)
+        tau = torch.ones((1, 1, 24, 24), dtype=torch.float32)
+        mu_a = torch.full((1, 2, 24, 24), 0.90, dtype=torch.float32)
+        mu_b = torch.full((1, 2, 24, 24), 0.40, dtype=torch.float32)
+        mc_lo = torch.full((1, 2, 24, 24), 0.0005, dtype=torch.float32, requires_grad=True)
+        bv_hi = torch.full((1, 2, 24, 24), 0.030, dtype=torch.float32, requires_grad=True)
+        var_tot = mc_lo + bv_hi
+        loss_mvo, m_dict = compute_multiview_overlap_loss(
+            mu_a, var_tot, tau, mu_b, var_tot.detach(), tau, H_id,
+            mc_var_a=mc_lo, mc_var_b=mc_lo.detach(), base_var_a=bv_hi, base_var_b=bv_hi.detach(),
+        )
+        loss_mvo.backward()
+        self.assertIsNotNone(mc_lo.grad)
+        self.assertIsNotNone(bv_hi.grad)
+        # Tiny MC variance gets strong negative gradient (expand!), while oversized base_var > 2*mc_var is penalized
+        self.assertLess(float(mc_lo.grad.mean().item()), -1.0)
+        self.assertGreater(m_dict["loss_mvo_mc_cal"], 0.0)
+
+        # Inference posterior_scale amplifies stochastic K-sample spread while keeping clean glass at 0.0
+        model = OverlapStochasticBridgeNet(mag="10X", base_ch=16, latent_ch=4, default_nfe=2).eval()
+        x = _make_tiny_batch(batch_size=1, patch_size=64)["unstained"]
+        with torch.no_grad():
+            d1 = model.sample_posterior_detailed(x, num_samples=4, nfe=2, seed=19, posterior_scale=1.0)
+            d2 = model.sample_posterior_detailed(x, num_samples=4, nfe=2, seed=19, posterior_scale=2.2)
+        self.assertGreater(float(d2["mc_var_od"].mean().item()), float(d1["mc_var_od"].mean().item()))
+
+        # Bug A3 regression: save_every not divisible by val_every must still run fresh validation & reward Spearman
+        s_bad_cal = TrackATrainer._compute_best_checkpoint_score({}, {"overlap_od_mae": 0.145, "glass_od_leak": 0.001, "var_error_spearman": 0.10})
+        s_good_cal = TrackATrainer._compute_best_checkpoint_score({}, {"overlap_od_mae": 0.155, "glass_od_leak": 0.001, "var_error_spearman": 0.56})
+        self.assertLess(s_good_cal, s_bad_cal)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = TrackATrainConfig(
+                out_dir=tmp,
+                mag="10X",
+                iters=3,
+                batch_size=2,
+                patch_size=64,
+                base_ch=16,
+                save_every=3,
+                val_every=2,
+                log_every=1,
+                mvo_train_samples=2,
+                num_posterior_samples=2,
+                device="cpu",
+                smoke_test=False,
+            )
+            res = TrackATrainer(cfg).train()
+            self.assertEqual(int(res["val_summary"]["step"]), 3)
+            best_ckpt = torch.load(Path(tmp) / "checkpoints" / "best_safe_weights.pt", map_location="cpu", weights_only=True)
+            self.assertIn(int(best_ckpt["step"]), (2, 3))
+
 
 if __name__ == "__main__":
     unittest.main()

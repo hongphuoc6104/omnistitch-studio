@@ -36,6 +36,7 @@ __all__ = [
     "build_physical_unstained_tensor",
     "compute_califuse_jsd",
     "compute_native_laplacian_variance",
+    "evaluate_track_c_checkpoint",
     "render_cividis_deferral_contour",
     "run_track_c_cli",
     "warp_tensor_homography_3x3",
@@ -66,6 +67,7 @@ _SYMBOL_TO_MODULE: Dict[str, str] = {
     "TrackCConfig": ".trainer",
     "TrackCTrainer": ".trainer",
     "run_track_c_cli": ".trainer",
+    "evaluate_track_c_checkpoint": ".eval_checkpoint",
 }
 
 

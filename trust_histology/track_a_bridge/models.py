@@ -882,7 +882,7 @@ class _UncertaintyScaleHead(nn.Module):
         with torch.amp.autocast(device_type=_device_type(feat), enabled=False):
             raw = self.out_conv(self.out_norm(feat.float()))
             tau = cond["tau_gate"].float()
-            sigma_lat = F.softplus(raw[:, 0:2]).clamp(0.015, 0.85) * tau
+            sigma_lat = F.softplus(raw[:, 0:2]).clamp(0.04, 0.85) * tau
             base_var_od = F.softplus(raw[:, 2:4]).clamp(1e-4, 0.50) * tau
             return sigma_lat, base_var_od
 
@@ -1159,12 +1159,14 @@ class OverlapStochasticBridgeNet(nn.Module):
         step_eps_list: Optional[List[torch.Tensor]] = None,
         sigma_lat: Optional[torch.Tensor] = None,
         deterministic: bool = False,
+        posterior_scale: float = 1.0,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Integrate Shortcut Stochastic Bridge in FP32 `(C_H, C_E)` space in `nfe` steps (`1..4`).
 
         Returns `(c1_eff, sigma_lat, base_var_od)` in FP32.
         """
         steps = max(1, int(self.default_nfe if nfe is None else nfe))
+        p_scale = float(max(0.0, posterior_scale))
         c0_dry = cond["c0_dry"].float()
         tau = cond["tau_gate"].float()
         bsz, _, h, w = c0_dry.shape
@@ -1183,9 +1185,11 @@ class OverlapStochasticBridgeNet(nn.Module):
                 if z_latent is not None
                 else self.sample_latent(bsz, (h, w), device=c0_dry.device)
             )
+            if p_scale != 1.0:
+                z_use = z_use * p_scale
             eps0 = torch.randn_like(c0_dry) if init_eps is None else init_eps.to(c0_dry.device, dtype=torch.float32)
             # Reparameterized stochastic initialization scaled directly by sigma_lat (differentiable!)
-            c_t = F.relu(c0_dry + 0.12 * sigma_lat.float() * eps0) * tau
+            c_t = F.relu(c0_dry + (0.24 * p_scale) * sigma_lat.float() * eps0) * tau
 
         dt = 1.0 / float(steps)
         for idx in range(steps):
@@ -1202,12 +1206,12 @@ class OverlapStochasticBridgeNet(nn.Module):
                 c_next = c_t.float() + dt * tau * v_k.float()
                 if (not deterministic) and (idx < steps - 1) and (self.bridge_sigma > 0.0):
                     t_next = float(idx + 1) * dt
-                    diff_amp = self.bridge_sigma * math.sqrt(max(0.0, dt * t_next * (1.0 - t_next)))
+                    diff_amp = self.bridge_sigma * p_scale * math.sqrt(max(0.0, dt * t_next * (1.0 - t_next)))
                     if step_eps_list is not None and idx < len(step_eps_list):
                         eps_k = step_eps_list[idx].to(c_t.device, dtype=torch.float32)
                     else:
                         eps_k = torch.randn_like(c_next)
-                    c_next = c_next + diff_amp * (0.5 + sigma_lat.float()) * eps_k * tau
+                    c_next = c_next + diff_amp * (0.5 + 1.5 * sigma_lat.float()) * eps_k * tau
                 c_t = F.relu(c_next) * tau
 
         mg_lock = (1.0 - cond["m_glass"].float().clamp(0.0, 1.0)).clamp(0.0, 1.0)
@@ -1223,6 +1227,7 @@ class OverlapStochasticBridgeNet(nn.Module):
         m_tissue: Optional[torch.Tensor] = None,
         seed: Optional[int] = None,
         slide_hw: Optional[Tuple[int, int]] = None,
+        posterior_scale: float = 1.0,
     ) -> Dict[str, torch.Tensor]:
         """Draw `K = num_samples` posterior H&E realizations in 1-to-2 NFE steps (batched).
 
@@ -1278,6 +1283,7 @@ class OverlapStochasticBridgeNet(nn.Module):
             step_eps_list=step_eps,
             sigma_lat=sigma_lat_k,
             deterministic=False,
+            posterior_scale=posterior_scale,
         )
 
         with torch.amp.autocast(device_type=_device_type(xin), enabled=False):
@@ -1333,6 +1339,7 @@ class OverlapStochasticBridgeNet(nn.Module):
         out = {
             "mean_he_rgb": mean_he_rgb,
             "od_epistemic_variance_map": od_epistemic_variance_map,
+            "mc_var_od": (mc_var * tau),
             "hallucination_risk_score": hallucination_risk_score,
             "hallucination_risk_map": hallucination_risk_map,
             "mean_conc": mean_conc,
@@ -1357,6 +1364,7 @@ class OverlapStochasticBridgeNet(nn.Module):
         m_tissue: Optional[torch.Tensor] = None,
         seed: Optional[int] = None,
         slide_hw: Optional[Tuple[int, int]] = None,
+        posterior_scale: float = 1.0,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Draw `K=4..8` posterior H&E realizations in 1-to-2 NFE steps per sample.
 
@@ -1370,6 +1378,7 @@ class OverlapStochasticBridgeNet(nn.Module):
             m_tissue=m_tissue,
             seed=seed,
             slide_hw=slide_hw,
+            posterior_scale=posterior_scale,
         )
         return (
             res["mean_he_rgb"],

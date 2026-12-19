@@ -34,7 +34,7 @@ from .models import (
     RARE_GRANULOCYTE_INDICES,
     warp_feature_homography_3x3,
 )
-from .optics_sim2real import STRAY_LIGHT_OD_CEILING
+from .optics_sim2real import CTUMP_OPTICS_PROFILES, STRAY_LIGHT_OD_CEILING
 
 
 def compute_2d_fft_log_psd_loss(
@@ -159,10 +159,11 @@ def stage1_gen_hinge_loss(fake_preds: Sequence[torch.Tensor]) -> torch.Tensor:
 class HeteroscedasticBeerLambertODLoss(nn.Module):
     """Calibrated heteroscedastic Gaussian NLL in `(C_H, C_E)` OD space + glass & stray-light locks."""
 
-    def __init__(self, glass_weight: float = 2.0, ceiling_weight: float = 1.0) -> None:
+    def __init__(self, glass_weight: float = 2.0, ceiling_weight: float = 1.0, magnification: str = "10X") -> None:
         super().__init__()
         self.glass_weight = float(glass_weight)
         self.ceiling_weight = float(ceiling_weight)
+        self.magnification = magnification.upper().strip()
 
     def forward(
         self,
@@ -191,9 +192,17 @@ class HeteroscedasticBeerLambertODLoss(nn.Module):
         # Blank glass neutrality lock: force OD -> 0 on open slide glass.
         loss_glass = ((mu_ch.pow(2) + mu_ce.pow(2)) * m_glass).sum() / m_glass.sum().clamp(min=1.0)
 
-        # Stray-light OD saturation ceiling [1.860, 1.667, 1.860].
+        # Stray-light OD saturation ceiling [1.860, 1.667, 1.860]: evaluate on un-saturated
+        # ideal OD (mu_ch * v_h + mu_ce * v_e) as well as virt_od so gradients actually pull
+        # extreme concentrations back below the physical stray-light ceiling.
+        prof = CTUMP_OPTICS_PROFILES.get(self.magnification, CTUMP_OPTICS_PROFILES["10X"])
+        v_h = torch.tensor(prof["v_h"], device=virt_od.device, dtype=torch.float32)
+        v_e = torch.tensor(prof["v_e"], device=virt_od.device, dtype=torch.float32)
+        v_h = (v_h / v_h.norm().clamp(min=1e-6)).view(1, 3, 1, 1)
+        v_e = (v_e / v_e.norm().clamp(min=1e-6)).view(1, 3, 1, 1)
+        ideal_od = mu_ch.float() * v_h + mu_ce.float() * v_e
         ceil = torch.tensor(STRAY_LIGHT_OD_CEILING, device=virt_od.device, dtype=torch.float32).view(1, 3, 1, 1)
-        loss_ceil = F.relu(virt_od.float() - ceil).pow(2).mean()
+        loss_ceil = F.relu(torch.maximum(virt_od.float(), ideal_od) - ceil).pow(2).mean()
 
         total = loss_nll + 1.5 * loss_l1 + self.glass_weight * loss_glass + self.ceiling_weight * loss_ceil
         return {
@@ -272,10 +281,16 @@ class HoVerNeXtInstanceLoss(nn.Module):
         loss_bnd = F.binary_cross_entropy_with_logits(inst_bnd_logit.float(), t_bnd)
 
         # Explicit anti-phantom penalty on acellular Ghost Crypts & Anucleate RBC controls!
+        # Bug B3 fix: use non-saturating BCE-with-logits instead of weak np_prob^2 MSE whose
+        # gradient vanishes near np_prob -> 1.0 (which allowed 45.8% RBC phantom FP).
         if ghost_mask is not None and float(ghost_mask.sum().item()) > 0.5:
             gm = ghost_mask.float().clamp(0.0, 1.0)
-            np_prob = torch.sigmoid(inst_np_logit.float())
-            loss_phantom = (np_prob.pow(2) * gm).sum() / gm.sum().clamp(min=1.0)
+            bce_zero = F.binary_cross_entropy_with_logits(
+                inst_np_logit.float(),
+                torch.zeros_like(gm),
+                reduction="none",
+            )
+            loss_phantom = (bce_zero * gm).sum() / gm.sum().clamp(min=1.0)
         else:
             loss_phantom = torch.tensor(0.0, device=inst_np_logit.device)
 
@@ -298,11 +313,24 @@ class EvidentialDirichletLoss(nn.Module):
       `vacuity u_cell = K / S -> 1.0` instead of overconfident hallucination!
     """
 
-    def __init__(self, num_classes: int = 6, kl_weight: float = 0.15, uncertain_weight: float = 1.5) -> None:
+    def __init__(
+        self,
+        num_classes: int = 6,
+        kl_weight: float = 0.15,
+        uncertain_weight: float = 1.5,
+        bg_vacuity_weight: float = 0.35,
+        rare_class_weights: Optional[Sequence[float]] = (1.0, 1.2, 2.0, 1.5, 3.0, 3.0),
+    ) -> None:
         super().__init__()
         self.num_classes = int(num_classes)
         self.kl_weight = float(kl_weight)
         self.uncertain_weight = float(uncertain_weight)
+        self.bg_vacuity_weight = float(bg_vacuity_weight)
+        if rare_class_weights is not None and len(rare_class_weights) == self.num_classes:
+            w = torch.tensor([float(v) for v in rare_class_weights], dtype=torch.float32)
+        else:
+            w = torch.ones(self.num_classes, dtype=torch.float32)
+        self.register_buffer("class_weights", w, persistent=False)
 
     @staticmethod
     def _kl_dirichlet_uniform(alpha: torch.Tensor) -> torch.Tensor:
@@ -336,22 +364,34 @@ class EvidentialDirichletLoss(nn.Module):
             ece = (y_oh * (torch.digamma(s) - torch.digamma(alpha))).sum(dim=1, keepdim=True)
             alpha_tilde = y_oh + (1.0 - y_oh) * alpha
             kl = self._kl_dirichlet_uniform(alpha_tilde)
-            fg_f = fg.unsqueeze(1).float()
-            loss_edl = ((ece + self.kl_weight * float(anneal_factor) * kl) * fg_f).sum() / fg_f.sum().clamp(min=1.0)
+            cw = self.class_weights.to(device=alpha.device, dtype=torch.float32)
+            pix_w = cw[cls_idx].unsqueeze(1) * fg.unsqueeze(1).float()
+            loss_edl = ((ece + self.kl_weight * float(anneal_factor) * kl) * pix_w).sum() / pix_w.sum().clamp(min=1.0)
         else:
             loss_edl = torch.tensor(0.0, device=alpha.device)
 
         if uncertain_mask is not None and float(uncertain_mask.sum().item()) > 0.5:
             um = uncertain_mask.float().clamp(0.0, 1.0)
-            # Push vacuity u_cell -> 1.0 (zero spurious evidence) on physically unrecoverable defocus!
+            # Push vacuity u_cell -> 1.0 (zero spurious evidence) on physically unrecoverable defocus/ghost/RBC!
             loss_unc = ((1.0 - ct_vacuity.float()).pow(2) * um).sum() / um.sum().clamp(min=1.0)
         else:
             loss_unc = torch.tensor(0.0, device=alpha.device)
 
+        # Bug B1 fix: supervise acellular background (ct_label == 0: stroma, glass, un-nucleated regions)
+        # toward high epistemic vacuity so ct_vacuity cleanly separates real nuclei from background!
+        bg = (ct_label == 0).unsqueeze(1).float()
+        if uncertain_mask is not None:
+            bg = bg * (1.0 - uncertain_mask.float().clamp(0.0, 1.0))
+        if self.bg_vacuity_weight > 0.0 and float(bg.sum().item()) > 0.5:
+            loss_bg_unc = ((1.0 - ct_vacuity.float()).pow(2) * bg).sum() / bg.sum().clamp(min=1.0)
+        else:
+            loss_bg_unc = torch.tensor(0.0, device=alpha.device)
+
         return {
-            "edl_total": loss_edl + self.uncertain_weight * loss_unc,
+            "edl_total": loss_edl + self.uncertain_weight * loss_unc + self.bg_vacuity_weight * loss_bg_unc,
             "edl_cls": loss_edl,
             "edl_unc": loss_unc,
+            "edl_bg_unc": loss_bg_unc,
         }
 
 
@@ -397,18 +437,24 @@ class DifferentiableBettiGlandLoss(nn.Module):
 
     @staticmethod
     def _soft_cubical_euler_density(prob: torch.Tensor) -> torch.Tensor:
-        """Differentiable normalized 2D cubical Euler characteristic `(V - E + F) / (H*W)`."""
-        # Vertices: pixels; Edges: horizontal + vertical adjacent pairs; Faces: 2x2 squares.
-        v = prob.mean(dim=(1, 2, 3))
-        e_h = (prob[:, :, :, :-1] * prob[:, :, :, 1:]).mean(dim=(1, 2, 3))
-        e_v = (prob[:, :, :-1, :] * prob[:, :, 1:, :]).mean(dim=(1, 2, 3))
+        """Exact normalized 2D cubical Euler characteristic `(V - E_h - E_v + F) / (H * W)`.
+
+        Bug B5 fix: divides V, E_h, E_v, and F by the IDENTICAL `H * W` denominator (instead of
+        `.mean()` over mismatched sizes `HW`, `H(W-1)`, `(H-1)W`, `(H-1)(W-1)`), eliminating the
+        `-2.43e-5` bias on binary `256x256` rings and yielding exact `chi / (H*W)`.
+        """
+        h, w = prob.shape[-2], prob.shape[-1]
+        area = float(max(1, h * w))
+        v = prob.sum(dim=(1, 2, 3))
+        e_h = (prob[:, :, :, :-1] * prob[:, :, :, 1:]).sum(dim=(1, 2, 3))
+        e_v = (prob[:, :, :-1, :] * prob[:, :, 1:, :]).sum(dim=(1, 2, 3))
         faces = (
             prob[:, :, :-1, :-1]
             * prob[:, :, :-1, 1:]
             * prob[:, :, 1:, :-1]
             * prob[:, :, 1:, 1:]
-        ).mean(dim=(1, 2, 3))
-        return v - e_h - e_v + faces
+        ).sum(dim=(1, 2, 3))
+        return (v - e_h - e_v + faces) / area
 
     def forward(
         self,
@@ -424,9 +470,14 @@ class DifferentiableBettiGlandLoss(nn.Module):
         p_wall = probs[:, 2:3]
 
         # 1. Enclosure barrier: a lumen boundary pixel must touch an epithelial wall.
+        # Bug B5 fix: normalize by lumen_rim mass (not whole HxW image) so barrier has real gradient.
         dilated_lumen = F.max_pool2d(F.pad(p_lumen, (1, 1, 1, 1), mode="reflect"), kernel_size=3, stride=1)
         lumen_rim = (dilated_lumen - p_lumen).clamp(min=0.0)
-        loss_enclosure = (lumen_rim * (1.0 - p_wall)).mean()
+        rim_sum = lumen_rim.sum()
+        if float(rim_sum.detach().item()) > 1e-4:
+            loss_enclosure = (lumen_rim * (1.0 - p_wall)).sum() / rim_sum.clamp(min=1.0)
+        else:
+            loss_enclosure = (lumen_rim * (1.0 - p_wall)).mean()
 
         # 2. Multi-threshold soft cubical Euler filtration matching on gland wall (beta_0 - beta_1!).
         loss_euler = torch.tensor(0.0, device=gland_logits.device)
@@ -705,11 +756,17 @@ def calibrate_patient_cluster_conformal(
         raise ValueError("Need at least 1 calibration patient cluster.")
 
     all_s = np.concatenate([np.asarray(s, dtype=np.float64).ravel() for s in patient_scores])
+    if all_s.size == 0 or not bool(np.isfinite(all_s).all()):
+        raise ValueError("patient_scores must be non-empty and finite")
     cand_taus = np.unique(np.concatenate([[0.0], np.quantile(all_s, np.linspace(0.0, 1.0, 201))]))
 
-    best_tau = 0.0
+    # Reject-all default strictly below every score: with too few patients
+    # (max_loss / (n + 1) > alpha) no threshold is certifiable, and the old `0.0` default silently
+    # ACCEPTED every zero-score tile while reporting an uncertified bound.
+    best_tau = min(-1e9, float(np.nextafter(float(np.min(all_s)), -np.inf)) - 1.0)
     best_emp_risk = 0.0
     best_cov = 0.0
+    feasible = False
 
     for tau in cand_taus:
         cluster_risks = []
@@ -722,15 +779,26 @@ def calibrate_patient_cluster_conformal(
             cluster_covs.append(float(np.mean(acc)))
         crc_upper = (float(np.sum(cluster_risks)) + max_loss) / float(n_patients + 1)
         if crc_upper <= alpha + 1e-12:
+            feasible = True
             best_tau = float(tau)
             best_emp_risk = float(np.mean(cluster_risks))
             best_cov = float(np.mean(cluster_covs))
 
-    # Compute Risk-Coverage Area (AURC) across sorted scores.
+    # Compute exact tie-averaged Risk-Coverage Area (AURC) across sorted scores.
     all_e = np.concatenate([np.clip(np.asarray(e, dtype=np.float64).ravel(), 0.0, max_loss) for e in patient_errors])
-    order = np.argsort(all_s)
-    sorted_e = all_e[order]
-    cum_risk = np.cumsum(sorted_e) / np.arange(1, len(sorted_e) + 1)
+    order = np.argsort(all_s, kind="mergesort")
+    s_sorted = all_s[order]
+    sorted_e = all_e[order].copy()
+    i = 0
+    n_tot = len(sorted_e)
+    while i < n_tot:
+        j = i + 1
+        while j < n_tot and s_sorted[j] == s_sorted[i]:
+            j += 1
+        if j - i > 1:
+            sorted_e[i:j] = float(np.mean(sorted_e[i:j]))
+        i = j
+    cum_risk = np.cumsum(sorted_e) / np.arange(1, n_tot + 1, dtype=np.float64)
     aurc = float(np.mean(cum_risk))
 
     return {
@@ -740,4 +808,6 @@ def calibrate_patient_cluster_conformal(
         "accepted_coverage": best_cov,
         "aurc": aurc,
         "n_calibration_patients": float(n_patients),
+        "feasible": float(feasible),
+        "min_achievable_alpha": float(max_loss / float(n_patients + 1)),
     }

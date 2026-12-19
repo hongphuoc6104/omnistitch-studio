@@ -531,6 +531,121 @@ class TestTrackCFoundation(unittest.TestCase):
         self.assertGreater(tail_mean["z_shared_std"], 0.75)
         self.assertGreater(tail_mean["stride8_std"], 0.40)
 
+    def test_track_c_crc_fixes_eval_checkpoint_haar_bias_abmil_guard_and_lapvar_parity(self) -> None:
+        from trust_histology.data.cohort_loader import compute_native_laplacian_variance as lap_cohort
+        from trust_histology.track_c_foundation import HaarDeGritStem, evaluate_track_c_checkpoint
+        from trust_histology.track_c_foundation.conformal_gate import compute_selective_risk_coverage_metrics
+        from trust_histology.track_c_foundation.trainer import _DirectoryOrSyntheticBatchSource
+
+        # 1. Unified ksize=3 Laplacian parity with cohort_loader (AGENTS.md §2.2)
+        rng = np.random.default_rng(2026)
+        img_hwc = rng.uniform(0.1, 0.9, size=(64, 64, 3)).astype(np.float32)
+        v_coh = lap_cohort(img_hwc)
+        v_tc = float(compute_native_laplacian_variance(torch.from_numpy(img_hwc).permute(2, 0, 1).unsqueeze(0)).item())
+        self.assertLess(abs(v_tc - v_coh) / max(v_coh, 1e-6), 1e-4)
+
+        # 2. HaarDeGritStem prior-initializes HH attenuation < 0.30 and LL > 0.65 (zero ckpt schema break)
+        stem = HaarDeGritStem(in_channels=5, out_channels=32).eval()
+        _, fgate = stem(torch.zeros(1, 5, 32, 32))
+        self.assertGreater(float(fgate[:, 0::4].mean().item()), 0.65)
+        self.assertLess(float(fgate[:, 3::4].mean().item()), 0.30)
+
+        # 3. WholeStripGatedABMIL rejects 3D (B, N, 1) tile_uncertainties silent broadcasting
+        mil = WholeStripGatedABMIL(embed_dim=32, attn_dim=16, num_classes=3)
+        with self.assertRaises(ValueError):
+            mil(torch.randn(2, 10, 32), tile_uncertainties=torch.zeros(2, 10, 1))
+
+        # 4. CalifuseConformalGate: tie-averaged AURC, infeasible alpha guard, and teacher_logits=None mode
+        rc1 = compute_selective_risk_coverage_metrics([0.5, 0.5, 0.5, 0.5], [0.0, 0.0, 1.0, 1.0])
+        rc2 = compute_selective_risk_coverage_metrics([0.5, 0.5, 0.5, 0.5], [1.0, 1.0, 0.0, 0.0])
+        self.assertAlmostEqual(rc1["aurc"], rc2["aurc"], places=8)
+
+        gate = CalifuseConformalGate(w_jsd=0.0, w_orth=0.60, w_disp=0.40, subspace_dim=4)
+        z_fit = torch.randn(16, 32)
+        gate.fit_ood_subspace(z_fit)
+        sc_t = gate.compute_nonconformity_score(
+            z_shared=torch.randn(8, 32),
+            teacher_logits=None,
+            z_counterfactual_view=torch.randn(8, 32),
+            teacher_embeddings={"kaiko_vitb8": torch.randn(8, 32)},
+            teacher_embeddings_cf={"kaiko_vitb8": torch.randn(8, 32)},
+        )
+        self.assertEqual(tuple(sc_t.shape), (8,))
+        # 5 patients with alpha=0.10 < 1/6=0.1667 -> infeasible, vacuous_zero_coverage=True, risk_bound_satisfied=False
+        cal_inf = gate.calibrate_patient_clusters(
+            scores=[0.1, 0.2, 0.3, 0.4, 0.5],
+            errors=[0.0, 0.0, 0.1, 0.2, 0.3],
+            patient_ids=["P1", "P2", "P3", "P4", "P5"],
+            alpha=0.10,
+        )
+        self.assertFalse(bool(cal_inf["feasible"]))
+        self.assertTrue(bool(cal_inf["vacuous_zero_coverage"]))
+        held_inf = gate.evaluate_heldout_patients([0.1, 0.2], [0.0, 0.0], ["P6", "P7"])
+        self.assertFalse(bool(held_inf["risk_bound_satisfied"]))
+
+        # 5. Periodic val_every + read-only eval_checkpoint CLI (patient-disjoint, post-DELTA symmetric, no ckpt overwrite)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            out_dir = Path(tmpdir) / "train_out"
+            cfg = TrackCConfig(
+                out_dir=str(out_dir),
+                variant="tiny",
+                teachers=("kaiko_vitb8", "ctranspath"),
+                pretrained_teachers=False,
+                crop_size=64,
+                batch_size=4,
+                iters=2,
+                val_every=1,
+                save_every=1,
+                smoke_test=True,
+                seed=2026,
+            )
+            trainer = TrackCTrainer(cfg, device=torch.device("cpu"))
+            res = trainer.train()
+            step1_summary = out_dir / "val_conformal_step_000001.json"
+            self.assertTrue(step1_summary.is_file())
+            self.assertTrue(bool(res["conformal_summary"]["score_fit_patient_disjoint"]))  # type: ignore[index]
+            self.assertTrue(bool(res["conformal_summary"]["post_delta_symmetric"]))  # type: ignore[index]
+            self.assertEqual(res["conformal_summary"]["jsd_mode"], "disabled_untrained_classifiers")  # type: ignore[index]
+
+            ckpt_path = out_dir / "checkpoint_latest.pt"
+            orig_bytes = ckpt_path.read_bytes()
+            eval_dir = Path(tmpdir) / "eval_out"
+            eval_res = evaluate_track_c_checkpoint(
+                [
+                    "--checkpoint", str(ckpt_path),
+                    "--out-dir", str(eval_dir),
+                    "--device", "cpu",
+                    "--batch-size", "4",
+                    "--num-val-batches", "2",
+                    "--conformal-alpha", "0.35",
+                    "--no-pretrained-teachers",
+                    "--allow-mock-teachers",
+                    "--allow-synthetic",
+                    "--eval-test",
+                ]
+            )
+            self.assertTrue((eval_dir / "val_conformal_summary.json").is_file())
+            self.assertEqual(ckpt_path.read_bytes(), orig_bytes)
+            self.assertIn("heldout_test", eval_res)
+            self.assertTrue(bool(eval_res["score_fit_patient_disjoint"]))
+
+            # 6. Manifest `patients` / `hash_to_split` schema support (no silent leak fallback!)
+            data_root = Path(tmpdir) / "manifest_test"
+            (data_root / "HE" / "case_a").mkdir(parents=True)
+            (data_root / "HE" / "case_b").mkdir(parents=True)
+            Image.fromarray(np.full((64, 64, 3), 150, dtype=np.uint8)).save(data_root / "HE" / "case_a" / "im.png")
+            Image.fromarray(np.full((64, 64, 3), 150, dtype=np.uint8)).save(data_root / "HE" / "case_b" / "im.png")
+            ha = hashlib.sha256(b"case_a").hexdigest()[:12]
+            hb = hashlib.sha256(b"case_b").hexdigest()[:12]
+            m_h2s = Path(tmpdir) / "h2s_manifest.json"
+            m_h2s.write_text(json.dumps({"hash_to_split": {ha: "train", hb: "val"}}), encoding="utf-8")
+            src_val = _DirectoryOrSyntheticBatchSource(
+                TrackCConfig(data_root=str(data_root), patient_manifest=str(m_h2s), smoke_test=False),
+                split="val",
+            )
+            self.assertEqual(len(src_val.he_files), 1)
+            self.assertEqual(src_val.he_files[0][1], hb)
+
 
 if __name__ == "__main__":
     unittest.main()

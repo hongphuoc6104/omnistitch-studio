@@ -175,7 +175,9 @@ def compute_native_laplacian_variance(
         if x.shape[1] == 3
         else x
     )
-    kernel = gray.new_tensor([[[[0.0, 1.0, 0.0], [1.0, -4.0, 1.0], [0.0, 1.0, 0.0]]]])
+    # Unified OpenCV ksize=3 2D Laplacian kernel matching cohort_loader.py & track_b optics_sim2real.py
+    # (`d^2/dx^2 + d^2/dy^2` Sobel-3x3 = [[2,0,2],[0,-8,0],[2,0,2]], zero 14.5x scale mismatch).
+    kernel = gray.new_tensor([[[[2.0, 0.0, 2.0], [0.0, -8.0, 0.0], [2.0, 0.0, 2.0]]]])
     lap = F.conv2d(F.pad(gray, (1, 1, 1, 1), mode="reflect"), kernel)
 
     if mask is None:
@@ -272,9 +274,17 @@ class HaarDeGritStem(nn.Module):
         self.register_buffer("haar_bank", bank.repeat(self.in_channels, 1, 1, 1))
 
         sub_ch = 4 * self.in_channels
+        gate_conv = nn.Conv2d(sub_ch, sub_ch, kernel_size=1, bias=True)
+        with torch.no_grad():
+            # Prior-initialize frequency gate to preserve LL (+1.0 -> 0.73), keep directional
+            # LH/HL neutral (0.0 -> 0.50), and attenuate isotropic HH dry Mie grit (-1.5 -> 0.18).
+            # Preserves exact state_dict keys/shapes for full checkpoint compatibility.
+            gate_conv.bias.zero_()
+            gate_conv.bias[0::4] = 1.0
+            gate_conv.bias[3::4] = -1.5
         self.freq_gate = nn.Sequential(
             PixelLayerNorm2d(sub_ch),
-            nn.Conv2d(sub_ch, sub_ch, kernel_size=1, bias=True),
+            gate_conv,
             nn.Sigmoid(),
         )
         self.fuse_s2 = nn.Sequential(
@@ -576,11 +586,30 @@ class WholeStripGatedABMIL(nn.Module):
         squeeze_batch = False
         if bag_embeddings.ndim == 2:
             bag = bag_embeddings.unsqueeze(0)
-            unc = tile_uncertainties.unsqueeze(0) if tile_uncertainties is not None else None
+            if tile_uncertainties is not None:
+                if tile_uncertainties.ndim != 1 or tile_uncertainties.shape[0] != bag_embeddings.shape[0]:
+                    raise ValueError(
+                        f"Expected 1D tile_uncertainties ({bag_embeddings.shape[0]},) for 2D bag, "
+                        f"got {tuple(tile_uncertainties.shape)}"
+                    )
+                unc = tile_uncertainties.unsqueeze(0)
+            else:
+                unc = None
             squeeze_batch = True
         elif bag_embeddings.ndim == 3:
             bag = bag_embeddings
-            unc = tile_uncertainties
+            if tile_uncertainties is not None:
+                if (
+                    tile_uncertainties.ndim != 2
+                    or tile_uncertainties.shape != bag_embeddings.shape[:2]
+                ):
+                    raise ValueError(
+                        f"Expected 2D tile_uncertainties {tuple(bag_embeddings.shape[:2])} for 3D bag, "
+                        f"got {tuple(tile_uncertainties.shape)}"
+                    )
+                unc = tile_uncertainties
+            else:
+                unc = None
         else:
             raise ValueError(f"Expected 2D or 3D bag tensor, got {tuple(bag_embeddings.shape)}")
 

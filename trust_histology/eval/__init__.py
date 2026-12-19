@@ -36,6 +36,60 @@ _EXPORTS: Dict[str, Tuple[str, str]] = {
         ".hallucination_conformal",
         "render_non_occluding_cividis_contours",
     ),
+    "BenchmarkConfig": (".benchmark_vs_baseline0", "BenchmarkConfig"),
+    "discover_default_eval_assets": (
+        ".benchmark_vs_baseline0",
+        "discover_default_eval_assets",
+    ),
+    "build_overlap_benchmark_pairs": (
+        ".benchmark_vs_baseline0",
+        "build_overlap_benchmark_pairs",
+    ),
+    "extract_real_he_reference_crops": (
+        ".benchmark_vs_baseline0",
+        "extract_real_he_reference_crops",
+    ),
+    "build_bigr_glass_ratio_pair": (
+        ".benchmark_vs_baseline0",
+        "build_bigr_glass_ratio_pair",
+    ),
+    "build_negative_control_probes": (
+        ".benchmark_vs_baseline0",
+        "build_negative_control_probes",
+    ),
+    "apply_dry_mie_grit_perturbation": (
+        ".benchmark_vs_baseline0",
+        "apply_dry_mie_grit_perturbation",
+    ),
+    "compute_wasserstein1_quantiles": (
+        ".benchmark_vs_baseline0",
+        "compute_wasserstein1_quantiles",
+    ),
+    "compute_rankme": (".benchmark_vs_baseline0", "compute_rankme"),
+    "evaluate_axis1_optical_stain_fidelity": (
+        ".benchmark_vs_baseline0",
+        "evaluate_axis1_optical_stain_fidelity",
+    ),
+    "evaluate_axis2_overlap_selective_risk": (
+        ".benchmark_vs_baseline0",
+        "evaluate_axis2_overlap_selective_risk",
+    ),
+    "evaluate_axis3_negative_controls": (
+        ".benchmark_vs_baseline0",
+        "evaluate_axis3_negative_controls",
+    ),
+    "evaluate_axis4_foundation_representation": (
+        ".benchmark_vs_baseline0",
+        "evaluate_axis4_foundation_representation",
+    ),
+    "run_head_to_head_benchmark": (
+        ".benchmark_vs_baseline0",
+        "run_head_to_head_benchmark",
+    ),
+    "format_head_to_head_table": (
+        ".benchmark_vs_baseline0",
+        "format_head_to_head_table",
+    ),
 }
 
 __all__ = list(_EXPORTS.keys())

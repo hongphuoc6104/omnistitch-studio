@@ -622,6 +622,97 @@ class TestTrackBSim2Real(unittest.TestCase):
             max_diff = max(float((rg - sg).abs().max().item()) for rg, sg in zip(ref_grads, split_grads))
             self.assertLess(max_diff, 1e-5)
 
+    def test_b1_b2_b3_b4_b5_bugfix_regressions(self) -> None:
+        """Regression suite for Track B bugs B1 (vacuity), B2 (glass gate), B3 (BCE RBC), B4 (stego), B5 (Euler/CRC)."""
+        # B1: Ghost crypt & anucleate RBC set uncertain_mask > 0; EDL supervises background & uncertain vacuity -> 1
+        sample = generate_procedural_gi_sample(patch_size=64, magnification="10X")
+        he = torch.from_numpy(sample["he_rgb_01"]).unsqueeze(0)
+        np_m = torch.from_numpy(sample["np_mask"]).unsqueeze(0)
+        ct_m = torch.from_numpy(sample["ct_label"]).unsqueeze(0)
+        gl_m = torch.from_numpy(sample["gland_mask"]).unsqueeze(0)
+        synth = SyntheticNegativeControlSynthesizer("10X")
+        nc_ghost = synth.apply(he, np_m, ct_m, gl_m, mode="ghost_crypt", seed=11)
+        nc_rbc = synth.apply(he, np_m, ct_m, gl_m, mode="anucleate_rbc", seed=11)
+        self.assertGreater(float(nc_ghost["uncertain_mask"].sum().item()), 0.0)
+        self.assertGreater(float(nc_rbc["uncertain_mask"].sum().item()), 0.0)
+        self.assertGreater(float(nc_rbc["rbc_mask"].sum().item()), 0.0)
+
+        edl = EvidentialDirichletLoss(num_classes=6, bg_vacuity_weight=0.35)
+        ct_alpha = torch.full((1, 6, 16, 16), 2.0, requires_grad=True)
+        ct_vac = 6.0 / ct_alpha.sum(dim=1, keepdim=True)
+        bg_only_lbl = torch.zeros((1, 16, 16), dtype=torch.long)
+        edl_out = edl(ct_alpha, ct_vac, bg_only_lbl)
+        self.assertGreater(float(edl_out["edl_bg_unc"].item()), 0.10)
+        edl_out["edl_total"].backward()
+        # Positive dL/dalpha pushes evidence DOWN -> vacuity UP toward 1.0 on background
+        self.assertGreater(float(ct_alpha.grad.mean().item()), 0.0)
+
+        # B2: Clean-glass OD suppression gate forces blank MKTV8 gray glass to exact 0.000 OD
+        net = BioSim2RealPanopticNet(base_ch=16, num_cell_classes=6, magnification="10X").eval()
+        glass = torch.full((1, 3, 64, 64), 0.72, dtype=torch.float32)
+        with torch.no_grad():
+            out_gl = net(glass, apply_glass_gate=True)
+        self.assertEqual(float(out_gl["stain_mu_ch"].max().item()), 0.0)
+        self.assertEqual(float(out_gl["stain_mu_ce"].max().item()), 0.0)
+        # Ideal OD ceiling penalty is active (non-zero) on extreme concentrations
+        od_loss = HeteroscedasticBeerLambertODLoss(magnification="10X")
+        hi_c = torch.full((1, 1, 8, 8), 2.8)
+        lo_lv = torch.zeros((1, 1, 8, 8))
+        res_od = od_loss(hi_c, hi_c, lo_lv, lo_lv, torch.full((1, 3, 8, 8), 1.5), hi_c, hi_c, torch.ones((1, 1, 8, 8)))
+        self.assertGreater(float(res_od["od_ceil"].item()), 0.1)
+
+        # B3: HoVerNeXtInstanceLoss uses non-saturating BCE on ghost_mask (strong gradient even at p=0.95)
+        inst_loss = HoVerNeXtInstanceLoss(phantom_weight=3.0)
+        hi_logit = torch.full((1, 1, 16, 16), 3.0, requires_grad=True)  # sigmoid(3) ~ 0.953
+        zeros = torch.zeros((1, 1, 16, 16))
+        hv_z = torch.zeros((1, 2, 16, 16))
+        gm_all = torch.ones((1, 1, 16, 16))
+        l_ph = inst_loss(hi_logit, hv_z, zeros, zeros, zeros, hv_z, ghost_mask=gm_all)["inst_phantom"]
+        l_ph.backward()
+        # BCE gradient at logit=+3 is sigmoid(3) / N ~ 0.953 / 256 (vs MSE ~0.08/256!)
+        self.assertGreater(float(hi_logit.grad.sum().item()), 0.90)
+
+        # B4: PRDegradNetV2 with skewed per-channel global_contrast still passes stego gate (<= 0.030)
+        deg = PRDegradNetV2(hidden_dim=16, num_blocks=2).eval()
+        with torch.no_grad():
+            deg.global_contrast.copy_(torch.tensor([[[[0.95]], [[1.05]], [[0.78]]]]))
+        phys = MKTV8ForwardPhysics("10X")(he, torch.from_numpy(sample["tissue_mask"]).unsqueeze(0), randomize_optics=False)
+        with torch.no_grad():
+            sim_tho = deg(phys["tho_phys_01"], phys["tissue_mask"], noise_z=torch.zeros((1, 1, 64, 64)))
+        stego = run_steganography_audit(
+            sim_tho[0].permute(1, 2, 0).numpy(),
+            phys["c_h"][0, 0].numpy(),
+            phys["c_e"][0, 0].numpy(),
+            phys["tissue_mask"][0, 0].numpy(),
+        )
+        self.assertEqual(stego["passed_gate"], 1.0)
+        self.assertLessEqual(stego["stego_fragility_drop"], 0.030)
+
+        # B5: Exact Betti Euler denominator (zero ring bias) & CRC infeasible/tie-averaged AURC
+        solid = torch.zeros((1, 1, 64, 64))
+        solid[:, :, 16:48, 16:48] = 1.0
+        ring = solid.clone()
+        ring[:, :, 24:40, 24:40] = 0.0
+        self.assertAlmostEqual(
+            float(DifferentiableBettiGlandLoss._soft_cubical_euler_density(solid).item()),
+            1.0 / (64.0 * 64.0),
+            places=8,
+        )
+        self.assertAlmostEqual(
+            float(DifferentiableBettiGlandLoss._soft_cubical_euler_density(ring).item()),
+            0.0,
+            places=8,
+        )
+        # Infeasible CRC (3 patients, alpha=0.10 < 1/4=0.25) -> reject-all tau < min(s) & tie-invariant AURC
+        s_tied_a = [np.array([0.5, 0.5, 0.5]), np.array([0.5, 0.5, 0.5]), np.array([0.5, 0.5, 0.5])]
+        e_a = [np.array([0.0, 0.0, 1.0]), np.array([0.0, 1.0, 0.0]), np.array([1.0, 0.0, 0.0])]
+        e_b = [arr[::-1] for arr in e_a]
+        crc_a = calibrate_patient_cluster_conformal(s_tied_a, e_a, alpha=0.10)
+        crc_b = calibrate_patient_cluster_conformal(s_tied_a, e_b, alpha=0.10)
+        self.assertEqual(crc_a["feasible"], 0.0)
+        self.assertLess(crc_a["tau_hat"], 0.5)
+        self.assertAlmostEqual(crc_a["aurc"], crc_b["aurc"], places=8)
+
 
 if __name__ == "__main__":
     unittest.main()

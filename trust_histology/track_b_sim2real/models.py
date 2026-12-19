@@ -30,7 +30,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .optics_sim2real import PixelLayerNorm2d, beer_lambert_render_torch
+from .optics_sim2real import PixelLayerNorm2d, beer_lambert_render_torch, estimate_adaptive_tissue_mask
 
 
 LIZARD_CLASS_NAMES: Tuple[str, ...] = (
@@ -314,6 +314,7 @@ class BioSim2RealPanopticNet(nn.Module):
         x_tho_01: torch.Tensor,
         neighbor_memory: Optional[torch.Tensor] = None,
         i0_ref: Optional[torch.Tensor] = None,
+        apply_glass_gate: bool = True,
     ) -> Dict[str, torch.Tensor]:
         x = x_tho_01.float().clamp(0.0, 1.0)
         h_in, w_in = x.shape[-2:]
@@ -358,6 +359,13 @@ class BioSim2RealPanopticNet(nn.Module):
         od_params = self.stain_od_head(st_feat).float()
         mu_ch = F.softplus(od_params[:, 0:1]).clamp(max=2.8)
         mu_ce = F.softplus(od_params[:, 1:2]).clamp(max=2.8)
+        if apply_glass_gate:
+            # Bug B2 fix (zero new params, strict=True ckpt compatible): force clean open slide
+            # glass (m_tis < 0.06) to exact 0.000 OD while leaving tissue (m_tis >= 0.30) untouched.
+            m_tis_in = estimate_adaptive_tissue_mask(x).detach()
+            glass_gate = ((m_tis_in - 0.06) / 0.24).clamp(0.0, 1.0)
+            mu_ch = mu_ch * glass_gate
+            mu_ce = mu_ce * glass_gate
         logvar_ch = od_params[:, 2:3].clamp(-6.0, 2.0)
         logvar_ce = od_params[:, 3:4].clamp(-6.0, 2.0)
         stain_aleatoric_std = torch.sqrt(0.5 * (torch.exp(logvar_ch) + torch.exp(logvar_ce)) + 1e-8)

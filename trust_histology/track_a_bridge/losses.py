@@ -633,6 +633,12 @@ def compute_multiview_overlap_loss(
     var_eps: float = 1e-4,
     cal_weight: float = 0.25,
     var_equiv_weight: float = 0.15,
+    mc_var_a: Optional[torch.Tensor] = None,
+    mc_var_b: Optional[torch.Tensor] = None,
+    base_var_a: Optional[torch.Tensor] = None,
+    base_var_b: Optional[torch.Tensor] = None,
+    mc_cal_weight: float = 0.45,
+    base_dominance_weight: float = 0.20,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """Multi-View Physical Overlap Equivariance & Posterior Contraction Loss (`L_mvo`) in FP32.
 
@@ -694,7 +700,32 @@ def compute_multiview_overlap_loss(
         log_vb = torch.log(var_bf + float(var_eps))
         l_var_eq = ((log_va - log_vb).abs() * m_ov).sum() / denom
 
-        l_cal = l_nll + float(var_equiv_weight) * l_var_eq
+        # 4. Direct MC posterior variance calibration & anti-shortcut guard (Bug A1):
+        # Prevents deterministic `base_var_od` from absorbing 98% of variance (68.85x gradient
+        # shortcut) while starving stochastic `sigma_lat` / `mc_var` to ~0.0005.
+        l_mc_cal = mu_af.new_tensor(0.0)
+        mc_share = 0.0
+        if mc_var_a is not None and mc_var_b is not None:
+            mc_aw, _ = warp_perspective_3x3_torch(mc_var_a.float().clamp(min=0.0), H_a_to_b, out_hw=out_hw, border_margin_px=1.0)
+            mc_bf = mc_var_b.float().clamp(min=0.0)
+            mc_pair = (mc_aw.clamp(min=0.0) + mc_bf + float(var_eps)).clamp(min=float(var_eps), max=4.0)
+            mc_nll = 0.5 * (target_var / mc_pair + torch.log(mc_pair) - 1.0 - torch.log(target_var))
+            l_mc_nll = (mc_nll * m_ov).sum() / denom
+            l_mc_cal = float(mc_cal_weight) * l_mc_nll
+            if base_var_a is not None and base_var_b is not None:
+                bv_aw, _ = warp_perspective_3x3_torch(
+                    base_var_a.float().clamp(min=0.0), H_a_to_b, out_hw=out_hw, border_margin_px=1.0
+                )
+                bv_bf = base_var_b.float().clamp(min=0.0)
+                bv_pair = bv_aw.clamp(min=0.0) + bv_bf
+                # Penalize base_var_od exceeding 2x the stochastic MC variance so MC carries real dispersion
+                l_base_dom = (F.relu(bv_pair - 2.0 * mc_pair.detach()).pow(2) * m_ov).sum() / denom
+                l_mc_cal = l_mc_cal + float(base_dominance_weight) * l_base_dom
+            mc_mean = float((((0.5 * (mc_aw.detach() + mc_bf.detach())) * m_ov).sum() / denom).item())
+            tot_mean = max(1e-8, float((((0.5 * (var_a_w.detach() + var_bf.detach())) * m_ov).sum() / denom).item()))
+            mc_share = mc_mean / tot_mean
+
+        l_cal = l_nll + float(var_equiv_weight) * l_var_eq + l_mc_cal
         loss_mvo = l_mean + float(cal_weight) * l_cal
 
         od_mae = float(((diff.detach().abs() * m_ov).sum() / denom).item())
@@ -704,9 +735,11 @@ def compute_multiview_overlap_loss(
             "loss_mvo": round(float(loss_mvo.detach().item()), 5),
             "loss_mvo_mean": round(float(l_mean.detach().item()), 5),
             "loss_mvo_cal": round(float(l_cal.detach().item()), 5),
+            "loss_mvo_mc_cal": round(float(l_mc_cal.detach().item()), 5),
             "mvo_valid_frac": round(valid_frac, 5),
             "mvo_od_mae": round(od_mae, 5),
             "mvo_mean_var": round(mean_var, 6),
+            "mvo_mc_var_share": round(mc_share, 5),
         }
 
 
