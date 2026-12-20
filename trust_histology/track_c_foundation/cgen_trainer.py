@@ -1523,6 +1523,24 @@ class DryBridgeCGenTrainer:
         torch.save(payload, tmp)
         tmp.replace(path)
 
+        # Also atomically persist an EMA-only slim checkpoint (~150 MB < 200 MB) so the
+        # read-only HTTP watchdog can mirror periodic milestones locally without Drive mounted.
+        ema_sd = (
+            {k: v.detach().cpu() for k, v in self.ema.shadow.items()}
+            if self.ema.initialized
+            else payload["model_state_dict"]
+        )
+        slim_payload = {
+            "step": int(self.step_count),
+            "phase": self._active_phase,
+            "model_state_dict": ema_sd,
+            "config_json": payload["config_json"],
+        }
+        slim_path = path.parent / "checkpoint_ema_slim.pt"
+        slim_tmp = slim_path.with_suffix(".tmp.pt")
+        torch.save(slim_payload, slim_tmp)
+        slim_tmp.replace(slim_path)
+
     def load_checkpoint(self, path: Path) -> Dict[str, Any]:
         ckpt = torch.load(path, map_location=self.device, weights_only=True)
         self.model.load_state_dict(ckpt["model_state_dict"], strict=True)
