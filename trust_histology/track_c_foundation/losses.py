@@ -47,57 +47,59 @@ def warp_tensor_homography_3x3(
     if h_mat.shape[0] != bsz:
         raise ValueError(f"Batch size mismatch: feat={bsz} vs homography={h_mat.shape[0]}")
 
-    # To sample frame A at each target pixel (x_b, y_b) of frame B, invert H_{A->B} in FP32
-    h_b_to_a = torch.linalg.inv(h_mat.float())  # (B, 3, 3)
+    # To sample frame A at each target pixel (x_b, y_b) of frame B, invert H_{A->B} strictly in FP32
+    dev_type = feat.device.type if feat.device.type in ("cuda", "cpu") else "cpu"
+    with torch.amp.autocast(device_type=dev_type, enabled=False):
+        h_b_to_a = torch.linalg.inv(h_mat.float())  # (B, 3, 3)
 
-    ys = torch.arange(height, device=feat.device, dtype=torch.float32) + 0.5
-    xs = torch.arange(width, device=feat.device, dtype=torch.float32) + 0.5
-    grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
-    ones = torch.ones_like(grid_x)
-    homog_b = torch.stack([grid_x, grid_y, ones], dim=-1).view(1, height * width, 3)  # (1, HW, 3)
+        ys = torch.arange(height, device=feat.device, dtype=torch.float32) + 0.5
+        xs = torch.arange(width, device=feat.device, dtype=torch.float32) + 0.5
+        grid_y, grid_x = torch.meshgrid(ys, xs, indexing="ij")
+        ones = torch.ones_like(grid_x)
+        homog_b = torch.stack([grid_x, grid_y, ones], dim=-1).view(1, height * width, 3)  # (1, HW, 3)
 
-    pts_a = torch.matmul(homog_b, h_b_to_a.transpose(1, 2))  # (B, HW, 3)
-    denom = pts_a[..., 2:3]
-    safe_denom = torch.where(
-        denom.abs() < 1e-6,
-        torch.full_like(denom, 1e-6),
-        denom,
-    )
-    xa = pts_a[..., 0:1] / safe_denom
-    ya = pts_a[..., 1:2] / safe_denom
+        pts_a = torch.matmul(homog_b, h_b_to_a.transpose(1, 2))  # (B, HW, 3)
+        denom = pts_a[..., 2:3]
+        safe_denom = torch.where(
+            denom.abs() < 1e-6,
+            torch.full_like(denom, 1e-6),
+            denom,
+        )
+        xa = pts_a[..., 0:1] / safe_denom
+        ya = pts_a[..., 1:2] / safe_denom
 
-    # Convert pixel-center coordinates [0, W] x [0, H] -> normalized [-1, 1] (`align_corners=False`)
-    norm_x = (2.0 * xa / float(width)) - 1.0
-    norm_y = (2.0 * ya / float(height)) - 1.0
-    sample_grid = torch.cat([norm_x, norm_y], dim=-1).view(bsz, height, width, 2)
+        # Convert pixel-center coordinates [0, W] x [0, H] -> normalized [-1, 1] (`align_corners=False`)
+        norm_x = (2.0 * xa / float(width)) - 1.0
+        norm_y = (2.0 * ya / float(height)) - 1.0
+        sample_grid = torch.cat([norm_x, norm_y], dim=-1).view(bsz, height, width, 2)
 
-    warped_feat = F.grid_sample(
-        feat.float(),
-        sample_grid,
-        mode="bilinear",
-        padding_mode="zeros",
-        align_corners=False,
-    ).to(feat.dtype)
+        warped_feat = F.grid_sample(
+            feat.float(),
+            sample_grid,
+            mode="bilinear",
+            padding_mode="zeros",
+            align_corners=False,
+        ).to(feat.dtype)
 
-    base_valid = (
-        valid_mask.float()
-        if valid_mask is not None
-        else torch.ones((bsz, 1, height, width), device=feat.device, dtype=torch.float32)
-    )
-    warped_valid = F.grid_sample(
-        base_valid,
-        sample_grid,
-        mode="bilinear",
-        padding_mode="zeros",
-        align_corners=False,
-    )
-    in_bounds = (
-        (sample_grid[..., 0] >= -1.0)
-        & (sample_grid[..., 0] <= 1.0)
-        & (sample_grid[..., 1] >= -1.0)
-        & (sample_grid[..., 1] <= 1.0)
-    ).float().unsqueeze(1)
-    return warped_feat, (warped_valid * in_bounds).clamp(0.0, 1.0)
+        base_valid = (
+            valid_mask.float()
+            if valid_mask is not None
+            else torch.ones((bsz, 1, height, width), device=feat.device, dtype=torch.float32)
+        )
+        warped_valid = F.grid_sample(
+            base_valid,
+            sample_grid,
+            mode="bilinear",
+            padding_mode="zeros",
+            align_corners=False,
+        )
+        in_bounds = (
+            (sample_grid[..., 0] >= -1.0)
+            & (sample_grid[..., 0] <= 1.0)
+            & (sample_grid[..., 1] >= -1.0)
+            & (sample_grid[..., 1] <= 1.0)
+        ).float().unsqueeze(1)
+        return warped_feat, (warped_valid * in_bounds).clamp(0.0, 1.0)
 
 
 class MatryoshkaMultiTeacherLoss(nn.Module):

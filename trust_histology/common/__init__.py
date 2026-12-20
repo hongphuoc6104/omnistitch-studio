@@ -8,6 +8,7 @@ from .foundation_r3gan import (
     PatchSampleMLP,
     R3GANFoundationLossEngine,
     SymBlurPool4,
+    _select_cuda_amp_dtype,
     compute_multilayer_patchnce,
     ensure_spectral_norm_initialized,
     estimate_batch_native_i0,
@@ -15,6 +16,7 @@ from .foundation_r3gan import (
 )
 
 __all__ = [
+    "_select_cuda_amp_dtype",
     "SymBlurPool4",
     "ensure_spectral_norm_initialized",
     "estimate_batch_native_i0",

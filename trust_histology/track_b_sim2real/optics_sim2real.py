@@ -336,32 +336,34 @@ def beer_lambert_unmix_torch(
     Uses smooth offset optical density `softplus_25(-log10((I + delta) / (I0 + delta)))`
     so gradient magnitudes stay bounded (`<= 8.69`) inside dark folds while blank glass stays near 0.
     """
-    x = he_rgb_01.float().clamp(0.0, 1.0)
-    V, V_pinv, default_i0 = _get_stain_matrices(magnification, x.device, torch.float32)
-    if i0 is None:
-        # Estimate per-frame bright reference (95th percentile clipped to realistic glass band).
-        flat = x.flatten(2)
-        q95 = torch.quantile(flat, 0.95, dim=2).view(x.shape[0], 3, 1, 1)
-        i0_ref = torch.maximum(q95, default_i0 * 0.90).clamp(0.50, 0.99)
-    else:
-        i0_ref = i0.float().clamp(0.45, 1.0)
+    dev_type = he_rgb_01.device.type if he_rgb_01.device.type in ("cuda", "cpu") else "cpu"
+    with torch.amp.autocast(device_type=dev_type, enabled=False):
+        x = he_rgb_01.float().clamp(0.0, 1.0)
+        V, V_pinv, default_i0 = _get_stain_matrices(magnification, x.device, torch.float32)
+        if i0 is None:
+            # Estimate per-frame bright reference (95th percentile clipped to realistic glass band).
+            flat = x.flatten(2)
+            q95 = torch.quantile(flat, 0.95, dim=2).view(x.shape[0], 3, 1, 1)
+            i0_ref = torch.maximum(q95, default_i0 * 0.90).clamp(0.50, 0.99)
+        else:
+            i0_ref = i0.float().clamp(0.45, 1.0)
 
-    raw_od = -torch.log10((x + delta_od) / (i0_ref + delta_od))
-    od = F.softplus(25.0 * raw_od) / 25.0  # (B, 3, H, W)
-    # Solve non-negative concentrations via projected least squares + one Gauss-Seidel refinement
-    # (exact 2-variable NNLS projection for non-orthogonal H/E vectors).
-    conc = torch.einsum("kc,bchw->bkhw", V_pinv, od)
-    c_h = conc[:, 0:1].clamp(min=0.0)
-    c_e = conc[:, 1:2].clamp(min=0.0)
-    # Refine when one component was clipped to 0 so the remaining component minimizes ||d - c*v||^2.
-    dot_h = torch.einsum("c,bchw->bhw", V[:, 0], od).unsqueeze(1).clamp(min=0.0)
-    dot_e = torch.einsum("c,bchw->bhw", V[:, 1], od).unsqueeze(1).clamp(min=0.0)
-    c_h = torch.where(c_e <= 1e-6, dot_h, c_h)
-    c_e = torch.where(c_h <= 1e-6, dot_e, c_e)
+        raw_od = -torch.log10((x + delta_od) / (i0_ref + delta_od))
+        od = F.softplus(25.0 * raw_od) / 25.0  # (B, 3, H, W)
+        # Solve non-negative concentrations via projected least squares + one Gauss-Seidel refinement
+        # (exact 2-variable NNLS projection for non-orthogonal H/E vectors).
+        conc = torch.einsum("kc,bchw->bkhw", V_pinv, od)
+        c_h = conc[:, 0:1].clamp(min=0.0)
+        c_e = conc[:, 1:2].clamp(min=0.0)
+        # Refine when one component was clipped to 0 so the remaining component minimizes ||d - c*v||^2.
+        dot_h = torch.einsum("c,bchw->bhw", V[:, 0], od).unsqueeze(1).clamp(min=0.0)
+        dot_e = torch.einsum("c,bchw->bhw", V[:, 1], od).unsqueeze(1).clamp(min=0.0)
+        c_h = torch.where(c_e <= 1e-6, dot_h, c_h)
+        c_e = torch.where(c_h <= 1e-6, dot_e, c_e)
 
-    recon_od = c_h * V[:, 0].view(1, 3, 1, 1) + c_e * V[:, 1].view(1, 3, 1, 1)
-    residual_od = (od - recon_od).norm(dim=1, keepdim=True)
-    return c_h, c_e, residual_od
+        recon_od = c_h * V[:, 0].view(1, 3, 1, 1) + c_e * V[:, 1].view(1, 3, 1, 1)
+        residual_od = (od - recon_od).norm(dim=1, keepdim=True)
+        return c_h, c_e, residual_od
 
 
 def beer_lambert_render_torch(
@@ -372,24 +374,26 @@ def beer_lambert_render_torch(
     apply_stray_light_ceiling: bool = True,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Differentiable FP32 rendering `(C_H, C_E) -> (he_rgb_01, observed_od)` with stray-light physics."""
-    ch = c_h.float().clamp(min=0.0, max=3.5)
-    ce = c_e.float().clamp(min=0.0, max=3.5)
-    V, _, default_i0 = _get_stain_matrices(magnification, ch.device, torch.float32)
-    i0_ref = default_i0 if i0 is None else i0.float().clamp(0.45, 1.0)
+    dev_type = c_h.device.type if c_h.device.type in ("cuda", "cpu") else "cpu"
+    with torch.amp.autocast(device_type=dev_type, enabled=False):
+        ch = c_h.float().clamp(min=0.0, max=3.5)
+        ce = c_e.float().clamp(min=0.0, max=3.5)
+        V, _, default_i0 = _get_stain_matrices(magnification, ch.device, torch.float32)
+        i0_ref = default_i0 if i0 is None else i0.float().clamp(0.45, 1.0)
 
-    ideal_od = ch * V[:, 0].view(1, 3, 1, 1) + ce * V[:, 1].view(1, 3, 1, 1)
-    transmittance = torch.pow(10.0, -ideal_od)
+        ideal_od = ch * V[:, 0].view(1, 3, 1, 1) + ce * V[:, 1].view(1, 3, 1, 1)
+        transmittance = torch.pow(10.0, -ideal_od)
 
-    if apply_stray_light_ceiling:
-        gamma = torch.tensor(STRAY_LIGHT_GAMMA, device=ch.device, dtype=torch.float32).view(1, 3, 1, 1)
-        obs_t = (transmittance + gamma) / (1.0 + gamma)
-        obs_od = -torch.log10(obs_t.clamp(min=1e-6))
-    else:
-        obs_t = transmittance
-        obs_od = ideal_od
+        if apply_stray_light_ceiling:
+            gamma = torch.tensor(STRAY_LIGHT_GAMMA, device=ch.device, dtype=torch.float32).view(1, 3, 1, 1)
+            obs_t = (transmittance + gamma) / (1.0 + gamma)
+            obs_od = -torch.log10(obs_t.clamp(min=1e-6))
+        else:
+            obs_t = transmittance
+            obs_od = ideal_od
 
-    rgb = (i0_ref * obs_t).clamp(0.0, 1.0)
-    return rgb, obs_od
+        rgb = (i0_ref * obs_t).clamp(0.0, 1.0)
+        return rgb, obs_od
 
 
 class PixelLayerNorm2d(nn.Module):

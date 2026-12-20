@@ -37,10 +37,13 @@ import copy
 from dataclasses import asdict, dataclass
 import json
 import math
+import os
 from pathlib import Path
 import random
 import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import numpy as np
 import torch
@@ -51,6 +54,8 @@ from ..common.foundation_r3gan import (
     OrthogonalPathologyProjectedDiscriminator,
     PatchSampleMLP,
     R3GANFoundationLossEngine,
+    _select_cuda_amp_dtype,
+    _temporarily_freeze_disc,
     compute_multilayer_patchnce,
     ensure_spectral_norm_initialized,
     estimate_batch_native_i0,
@@ -73,6 +78,7 @@ from .models import (
 from .trainer import (
     TrackCConfig,
     _DirectoryOrSyntheticBatchSource,
+    _host_ram_gib,
     sample_projective_homography_3x3,
     set_deterministic_seed,
 )
@@ -532,18 +538,20 @@ class CGenCrossModalPatchNCELoss(nn.Module):
 
             q_sel = torch.stack(sel_q_list, dim=0)  # (B, N, Cq)
             k_sel = torch.stack(sel_k_list, dim=0)  # (B, N, Ck)
-            q_proj = F.normalize(self.q_mlp.mlps[idx](q_sel), p=2, dim=-1, eps=1e-6)
-            k_proj = F.normalize(self.k_mlp.mlps[idx](k_sel), p=2, dim=-1, eps=1e-6)
-            logits = torch.bmm(q_proj, k_proj.transpose(1, 2)) / self.temperature  # (B, N, N)
-            targets = torch.arange(n_samp, device=q_map.device).unsqueeze(0).expand(bsz, -1)
-            nce_losses.append(F.cross_entropy(logits.reshape(-1, n_samp), targets.reshape(-1)))
+            with torch.amp.autocast(device_type=_dev_type(q_map), enabled=False):
+                q_proj = F.normalize(self.q_mlp.mlps[idx](q_sel.float()).float(), p=2, dim=-1, eps=1e-6)
+                k_proj = F.normalize(self.k_mlp.mlps[idx](k_sel.float()).float(), p=2, dim=-1, eps=1e-6)
+                logits = torch.bmm(q_proj, k_proj.transpose(1, 2)) / self.temperature  # (B, N, N)
+                targets = torch.arange(n_samp, device=q_map.device).unsqueeze(0).expand(bsz, -1)
+                nce_losses.append(F.cross_entropy(logits.reshape(-1, n_samp), targets.reshape(-1)))
 
-        nce_val = torch.stack(nce_losses).mean() if nce_losses else aligned_q[0].new_tensor(0.0)
-        ssim_val = aligned_q[0].new_tensor(0.0)
-        mt_od = m_tissue_od if m_tissue_od is not None else m_tissue
-        if d_dry is not None and od_total_pred is not None and mt_od is not None and self.w_od_ssim > 0.0:
-            ssim_val = self._od_lsesim_loss(d_dry, od_total_pred, mt_od)
-        total = nce_val + self.w_od_ssim * ssim_val
+        with torch.amp.autocast(device_type=_dev_type(aligned_q[0]), enabled=False):
+            nce_val = torch.stack(nce_losses).mean() if nce_losses else aligned_q[0].new_tensor(0.0, dtype=torch.float32)
+            ssim_val = aligned_q[0].new_tensor(0.0, dtype=torch.float32)
+            mt_od = m_tissue_od if m_tissue_od is not None else m_tissue
+            if d_dry is not None and od_total_pred is not None and mt_od is not None and self.w_od_ssim > 0.0:
+                ssim_val = self._od_lsesim_loss(d_dry, od_total_pred, mt_od)
+            total = nce_val + self.w_od_ssim * ssim_val
         return total, {
             "loss_xnce": float(nce_val.detach().item()),
             "loss_od_lsesim": float(ssim_val.detach().item()),
@@ -618,26 +626,29 @@ class CGenREPAVFAlignmentLoss(nn.Module):
         ref_mrl_embs: Optional[Mapping[str, torch.Tensor]] = None,
     ) -> Tuple[torch.Tensor, Dict[str, float]]:
         dev = next(iter(dec_taps.values())).device
+        dev_type = dev.type if dev.type in ("cuda", "cpu") else "cpu"
         vf_terms: List[torch.Tensor] = []
         for key, proj in self.repa_projs.items():
             if key in dec_taps and key in ref_enc_taps:
                 p_feat = proj(dec_taps[key])
-                vf_terms.append(self._pairwise_ssm_margin_loss(p_feat, ref_enc_taps[key], self.margin_m2))
-        l_vf = torch.stack(vf_terms).mean() if vf_terms else torch.zeros((), device=dev, dtype=torch.float32)
+                with torch.amp.autocast(device_type=dev_type, enabled=False):
+                    vf_terms.append(self._pairwise_ssm_margin_loss(p_feat, ref_enc_taps[key], self.margin_m2))
+        with torch.amp.autocast(device_type=dev_type, enabled=False):
+            l_vf = torch.stack(vf_terms).mean() if vf_terms else torch.zeros((), device=dev, dtype=torch.float32)
 
-        mrl_terms: List[torch.Tensor] = []
-        mrl_cos_vals: List[float] = []
-        if fake_pfm_embs and ref_mrl_embs:
-            for t_key, f_emb in fake_pfm_embs.items():
-                if t_key in ref_mrl_embs:
-                    fu = F.normalize(f_emb.float(), p=2, dim=-1, eps=1e-6)
-                    ru = F.normalize(ref_mrl_embs[t_key].detach().float(), p=2, dim=-1, eps=1e-6)
-                    cos_v = (fu * ru).sum(dim=-1)
-                    mrl_terms.append((1.0 - cos_v).mean())
-                    mrl_cos_vals.append(float(cos_v.mean().detach().item()))
-        l_mrl_cyc = torch.stack(mrl_terms).mean() if mrl_terms else torch.zeros((), device=dev, dtype=torch.float32)
+            mrl_terms: List[torch.Tensor] = []
+            mrl_cos_vals: List[float] = []
+            if fake_pfm_embs and ref_mrl_embs:
+                for t_key, f_emb in fake_pfm_embs.items():
+                    if t_key in ref_mrl_embs:
+                        fu = F.normalize(f_emb.float(), p=2, dim=-1, eps=1e-6)
+                        ru = F.normalize(ref_mrl_embs[t_key].detach().float(), p=2, dim=-1, eps=1e-6)
+                        cos_v = (fu * ru).sum(dim=-1)
+                        mrl_terms.append((1.0 - cos_v).mean())
+                        mrl_cos_vals.append(float(cos_v.mean().detach().item()))
+            l_mrl_cyc = torch.stack(mrl_terms).mean() if mrl_terms else torch.zeros((), device=dev, dtype=torch.float32)
 
-        total = self.w_vf_struct * l_vf + self.w_mrl_cycle * l_mrl_cyc
+            total = self.w_vf_struct * l_vf + self.w_mrl_cycle * l_mrl_cyc
         return total, {
             "loss_repa_vf": float(l_vf.detach().item()),
             "loss_mrl_cycle": float(l_mrl_cyc.detach().item()),
@@ -723,18 +734,20 @@ def compute_l2sp_anchor_loss(
 ) -> torch.Tensor:
     """Compute `L2-SP` weight-space drift penalty `||phi_unfrz - phi_12k||_2^2` on unfrozen encoder."""
     dev = next(model.encoder.parameters()).device
-    acc = torch.zeros((), device=dev, dtype=torch.float32)
-    n_elems = 0
-    for name, p in model.encoder.named_parameters():
-        if not p.requires_grad or name.startswith("stem.freq_gate."):
-            continue
-        if name in parent_encoder_params:
-            ref = parent_encoder_params[name].to(device=dev, dtype=torch.float32)
-            acc = acc + (p.float() - ref).pow(2).sum()
-            n_elems += int(p.numel())
-    if n_elems == 0:
-        return acc
-    return acc / float(n_elems)
+    dev_type = dev.type if dev.type in ("cuda", "cpu") else "cpu"
+    with torch.amp.autocast(device_type=dev_type, enabled=False):
+        acc = torch.zeros((), device=dev, dtype=torch.float32)
+        n_elems = 0
+        for name, p in model.encoder.named_parameters():
+            if not p.requires_grad or name.startswith("stem.freq_gate."):
+                continue
+            if name in parent_encoder_params:
+                ref = parent_encoder_params[name].to(device=dev, dtype=torch.float32)
+                acc = acc + (p.float() - ref).pow(2).sum()
+                n_elems += int(p.numel())
+        if n_elems == 0:
+            return acc
+        return acc / float(n_elems)
 
 
 # =============================================================================
@@ -904,6 +917,8 @@ class DryBridgeCGenConfig:
     mock_disc_backbone: bool = False
     crop_size: int = 256
     batch_size: int = 8
+    grad_accum_steps: int = 1
+    use_amp: bool = True
     total_steps: int = 5000
     burn_in_steps: int = 250
     lp_end_steps: int = 2500
@@ -953,6 +968,26 @@ class DryBridgeCGenTrainer:
         if self.device.type == "cuda":
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
+
+        # Cap OpenCV thread arenas cleanly on Standard 12.7 GiB Host-RAM VMs
+        self.host_ram_gib = _host_ram_gib()
+        if self.host_ram_gib < 24.0:
+            try:
+                import cv2  # type: ignore
+
+                cv2.setNumThreads(1)
+            except Exception:
+                pass
+
+        if self.cfg.use_amp and self.device.type == "cuda":
+            self.amp_dtype, self.use_grad_scaler = _select_cuda_amp_dtype(self.device)
+            self.use_amp = self.amp_dtype != torch.float32
+        else:
+            self.amp_dtype = torch.float32
+            self.use_grad_scaler = False
+            self.use_amp = False
+        self.scaler_g = torch.amp.GradScaler("cuda", enabled=bool(self.use_grad_scaler))
+        self.scaler_fm = torch.amp.GradScaler("cuda", enabled=bool(self.use_grad_scaler))
 
         for t_key in cfg.teachers:
             if str(t_key).strip().lower() in BANNED_EVAL_TEACHERS:
@@ -1017,6 +1052,7 @@ class DryBridgeCGenTrainer:
             r3_ramp=max(20, cfg.lp_end_steps),
             swd_num_proj=32 if cfg.smoke_test else 128,
             swd_num_quantiles=64 if cfg.smoke_test else 256,
+            use_amp=bool(cfg.use_amp),
         )
 
         # Infer projected PFM tap channels dynamically once for Cross-Modal `PatchNCE` (`s8, s16`)
@@ -1156,7 +1192,8 @@ class DryBridgeCGenTrainer:
         # Reuse `disc`'s frozen backbone without detaching `fake_m11` so G receives NCE gradients
         split_out: Mapping[str, Any] = {}
         if hasattr(self.disc, "forward_split"):
-            split_out = self.disc.forward_split(fake_m11, return_tokens=True, stochastic=False)
+            with _temporarily_freeze_disc(self.disc):
+                split_out = self.disc.forward_split(fake_m11, return_tokens=True, stochastic=False)
             raw_maps = split_out.get("kaiko_tokens") or split_out.get("feat_maps_detached") or []
         else:
             raw_maps = []
@@ -1178,12 +1215,21 @@ class DryBridgeCGenTrainer:
         real_he_01: torch.Tensor,
         homography_a_to_b_3x3: torch.Tensor,
         step: int,
+        micro_step: int = 0,
+        accum_steps: int = 1,
     ) -> Dict[str, float]:
-        """Execute one `LP-FT` step (Phase 0 burn-in, Phase 1 `LP`, or Phase 2 `FT`)."""
+        """Execute one `LP-FT` step (or micro-step when ``accum_steps > 1``)."""
         phase = self._phase_for_step(step)
         self._switch_phase(phase)
-        use_amp = self.device.type == "cuda" and torch.cuda.is_bf16_supported()
-        amp_dtype = torch.bfloat16 if use_amp else torch.float32
+        accum = max(1, int(accum_steps))
+        m_idx = max(0, min(int(micro_step), accum - 1))
+        is_first_micro = m_idx == 0
+        is_last_micro = m_idx == (accum - 1)
+        inv_accum = 1.0 / float(accum)
+
+        use_amp = bool(self.use_amp and self.device.type == "cuda")
+        amp_dtype = self.amp_dtype if use_amp else torch.float32
+        use_scaler = bool(self.use_grad_scaler)
 
         real_he_01 = real_he_01.to(self.device).clamp(0.0, 1.0)
         real_m11 = real_he_01 * 2.0 - 1.0
@@ -1198,7 +1244,10 @@ class DryBridgeCGenTrainer:
         m_tis_real = real_opt["m_tissue"]
         m_glass_real = real_opt["m_glass"]
 
-        metrics: Dict[str, float] = {"step": float(step), "phase_id": float(["phase0_burnin", "phase1_lp", "phase2_ft"].index(phase))}
+        metrics: Dict[str, float] = {
+            "step": float(step),
+            "phase_id": float(["phase0_burnin", "phase1_lp", "phase2_ft"].index(phase)),
+        }
 
         # ------------------------------------------------------------------
         # Step A: Discriminator step (`RpGAN` + Split-Space Lazy `R1/R2`)
@@ -1213,12 +1262,20 @@ class DryBridgeCGenTrainer:
             )
             fake_det_m11 = out_a_det["fake_he_m11"].detach()
 
-        d_logs = self.r3gan_engine.d_step(real_m11, fake_det_m11, step=step, grad_clip=5.0)
+        d_logs = self.r3gan_engine.d_step(
+            real_m11,
+            fake_det_m11,
+            step=step,
+            grad_clip=5.0,
+            micro_step=m_idx,
+            accum_steps=accum,
+        )
         metrics.update({f"d_{k}" if not k.startswith("d_") else k: float(v) for k, v in d_logs.items()})
 
         # Phase 0 (`burn-in`): warm up `D` and Cross-Modal `PatchNCE` MLPs `F_m` ONLY (`E+D` 100% frozen)
         if phase == "phase0_burnin":
-            self.opt_fm.zero_grad(set_to_none=True)
+            if is_first_micro:
+                self.opt_fm.zero_grad(set_to_none=True)
             with torch.amp.autocast(device_type=self.device.type, dtype=amp_dtype, enabled=use_amp):
                 pfm_taps_det, enc_k_det, m_tis_det_c = self._extract_pfm_spatial_taps_and_crop_enc(
                     fake_det_m11,
@@ -1232,30 +1289,36 @@ class DryBridgeCGenTrainer:
                     m_tissue=m_tis_det_c,
                     detach_keys=True,
                 )
-            xnce_val.backward()
-            torch.nn.utils.clip_grad_norm_(self.xnce_loss.parameters(), max_norm=2.0)
-            self.opt_fm.step()
+            xnce_scaled = xnce_val.float() * inv_accum
+            if use_scaler:
+                self.scaler_fm.scale(xnce_scaled).backward()
+                if is_last_micro:
+                    self.scaler_fm.unscale_(self.opt_fm)
+                    torch.nn.utils.clip_grad_norm_(self.xnce_loss.parameters(), max_norm=2.0)
+                    self.scaler_fm.step(self.opt_fm)
+                    self.scaler_fm.update()
+            else:
+                xnce_scaled.backward()
+                if is_last_micro:
+                    torch.nn.utils.clip_grad_norm_(self.xnce_loss.parameters(), max_norm=2.0)
+                    self.opt_fm.step()
             metrics.update(xnce_logs)
             metrics["loss_g_total"] = float(xnce_val.detach().item())
             return metrics
+
+        del out_a_det, fake_det_m11
 
         # ------------------------------------------------------------------
         # Step B: Generator (+ selective Phase-2 encoder) step
         # ------------------------------------------------------------------
         assert self.opt_g is not None
-        self.opt_g.zero_grad(set_to_none=True)
-        self.opt_fm.zero_grad(set_to_none=True)
+        if is_first_micro:
+            self.opt_g.zero_grad(set_to_none=True)
+            self.opt_fm.zero_grad(set_to_none=True)
 
         rae_sig = self._rae_sigma_for_step(step)
         with torch.no_grad(), torch.amp.autocast(device_type=self.device.type, dtype=amp_dtype, enabled=use_amp):
             ref_out = self.frozen_ref_encoder(unst_a_in)
-            # Extract frozen `12k` s16/s8 references via helper
-            ref_u, _, _, _ = (
-                ref_out["tissue_mask"],
-                ref_out["stride4_feat"],
-                ref_out["stride8_feat"],
-                ref_out["z_shared"],
-            )
             ref_s8 = ref_out["stride8_feat"].detach()
             ref_s16 = self.frozen_ref_encoder.stages[2](
                 self.frozen_ref_encoder.downsamples[1](ref_s8)
@@ -1354,19 +1417,21 @@ class DryBridgeCGenTrainer:
                 homography_a_to_b_3x3=homography_a_to_b_3x3.to(self.device),
             )
 
+        # Keep all loss reductions & Phase-2 anchors strictly in FP32
+        with torch.amp.autocast(device_type=_dev_type(fake_m11), enabled=False):
             total_g = (
-                loss_adv_swd
-                + self.cfg.lambda_xnce * loss_xnce
-                + self.cfg.lambda_repa * loss_repa
-                + self.cfg.lambda_chrom * loss_chrom
-                + self.cfg.lambda_fold * loss_fold
-                + self.cfg.lambda_mvo * loss_mvo
+                loss_adv_swd.float()
+                + self.cfg.lambda_xnce * loss_xnce.float()
+                + self.cfg.lambda_repa * loss_repa.float()
+                + self.cfg.lambda_chrom * loss_chrom.float()
+                + self.cfg.lambda_fold * loss_fold.float()
+                + self.cfg.lambda_mvo * loss_mvo.float()
             )
 
             # 6. Phase-2 Selective FT Anchors: `L_Haar-HH`, `L2-SP`, `12k MRL Replay`, `z_shared` Equiv
             if phase == "phase2_ft":
                 loss_hh, hh_logs = HaarDeGritStem.compute_hh_attenuation_loss(
-                    out_a["freq_gate"], rho_max=0.35, gamma_ll=0.60
+                    out_a["freq_gate"].float(), rho_max=0.35, gamma_ll=0.60
                 )
                 loss_l2sp = compute_l2sp_anchor_loss(self.model, self.parent_encoder_params)
                 anc_terms: List[torch.Tensor] = []
@@ -1378,38 +1443,56 @@ class DryBridgeCGenTrainer:
                         cv = (cu * ru).sum(dim=-1)
                         anc_terms.append((1.0 - cv).mean())
                         anc_cos_vals.append(float(cv.mean().detach().item()))
-                loss_mrl_anc = torch.stack(anc_terms).mean() if anc_terms else total_g.new_tensor(0.0)
+                loss_mrl_anc = (
+                    torch.stack(anc_terms).mean()
+                    if anc_terms
+                    else total_g.new_tensor(0.0, dtype=torch.float32)
+                )
                 za = F.normalize(out_a["z_shared"].float(), p=2, dim=-1, eps=1e-6)
                 zb = F.normalize(out_b["z_shared"].float(), p=2, dim=-1, eps=1e-6)
                 loss_enc_eq = (1.0 - (za * zb).sum(dim=-1)).mean()
 
                 total_g = (
                     total_g
-                    + self.cfg.lambda_haar_hh * loss_hh
-                    + self.cfg.lambda_l2sp * loss_l2sp
-                    + self.cfg.lambda_mrl_anchor * loss_mrl_anc
-                    + self.cfg.lambda_enc_equiv * loss_enc_eq
+                    + self.cfg.lambda_haar_hh * loss_hh.float()
+                    + self.cfg.lambda_l2sp * loss_l2sp.float()
+                    + self.cfg.lambda_mrl_anchor * loss_mrl_anc.float()
+                    + self.cfg.lambda_enc_equiv * loss_enc_eq.float()
                 )
                 metrics.update(hh_logs)
                 metrics["loss_l2sp"] = float(loss_l2sp.detach().item())
                 metrics["mrl_replay_cos"] = float(np.mean(anc_cos_vals)) if anc_cos_vals else 1.0
                 metrics["loss_enc_equiv"] = float(loss_enc_eq.detach().item())
 
-        total_g.backward()
+        total_g_scaled = total_g * inv_accum
         trainable_g = [p for p in self.model.parameters() if p.requires_grad]
-        if trainable_g:
-            torch.nn.utils.clip_grad_norm_(trainable_g, max_norm=2.0)
-        torch.nn.utils.clip_grad_norm_(
-            list(self.xnce_loss.parameters()) + list(self.repa_loss.parameters()), max_norm=2.0
-        )
-        self.opt_g.step()
-        self.opt_fm.step()
+        fm_params = list(self.xnce_loss.parameters()) + list(self.repa_loss.parameters())
+        if use_scaler:
+            self.scaler_g.scale(total_g_scaled).backward()
+            if is_last_micro:
+                self.scaler_g.unscale_(self.opt_g)
+                self.scaler_g.unscale_(self.opt_fm)
+                if trainable_g:
+                    torch.nn.utils.clip_grad_norm_(trainable_g, max_norm=2.0)
+                torch.nn.utils.clip_grad_norm_(fm_params, max_norm=2.0)
+                self.scaler_g.step(self.opt_g)
+                self.scaler_g.step(self.opt_fm)
+                self.scaler_g.update()
+        else:
+            total_g_scaled.backward()
+            if is_last_micro:
+                if trainable_g:
+                    torch.nn.utils.clip_grad_norm_(trainable_g, max_norm=2.0)
+                torch.nn.utils.clip_grad_norm_(fm_params, max_norm=2.0)
+                self.opt_g.step()
+                self.opt_fm.step()
 
-        # Warm-start-safe fixed EMA (`HIGH-04`)
-        if step == self.cfg.ema_start_step:
-            self.ema.sync_from(self.model)
-        elif step > self.cfg.ema_start_step:
-            self.ema.update(self.model)
+        # Warm-start-safe fixed EMA (`HIGH-04`) once per logical optimizer step
+        if is_last_micro:
+            if step == self.cfg.ema_start_step:
+                self.ema.sync_from(self.model)
+            elif step > self.cfg.ema_start_step:
+                self.ema.update(self.model)
 
         metrics.update(adv_logs)
         metrics.update(xnce_logs)
@@ -1423,7 +1506,7 @@ class DryBridgeCGenTrainer:
     def save_checkpoint(self, path: Path) -> None:
         """Save strictly `weights_only=True`-safe pure-tensor checkpoint."""
         path.parent.mkdir(parents=True, exist_ok=True)
-        payload = {
+        payload: Dict[str, Any] = {
             "step": int(self.step_count),
             "phase": self._active_phase,
             "model_state_dict": {k: v.detach().cpu() for k, v in self.model.state_dict().items()},
@@ -1433,6 +1516,9 @@ class DryBridgeCGenTrainer:
             "repa_state_dict": {k: v.detach().cpu() for k, v in self.repa_loss.state_dict().items()},
             "config_json": json.dumps(asdict(self.cfg)),
         }
+        if self.use_grad_scaler:
+            payload["scaler_g"] = self.scaler_g.state_dict()
+            payload["scaler_fm"] = self.scaler_fm.state_dict()
         tmp = path.with_suffix(".tmp.pt")
         torch.save(payload, tmp)
         tmp.replace(path)
@@ -1448,6 +1534,10 @@ class DryBridgeCGenTrainer:
             self.repa_loss.load_state_dict(ckpt["repa_state_dict"], strict=True)
         if "disc_bundle" in ckpt:
             self.r3gan_engine.load_state_dict_bundle(ckpt["disc_bundle"])
+        if self.use_grad_scaler and "scaler_g" in ckpt and isinstance(ckpt["scaler_g"], Mapping):
+            self.scaler_g.load_state_dict(dict(ckpt["scaler_g"]))
+        if self.use_grad_scaler and "scaler_fm" in ckpt and isinstance(ckpt["scaler_fm"], Mapping):
+            self.scaler_fm.load_state_dict(dict(ckpt["scaler_fm"]))
         self.step_count = int(ckpt.get("step", 0))
         return ckpt
 
@@ -1470,36 +1560,58 @@ class DryBridgeCGenTrainer:
         val_source = _DirectoryOrSyntheticBatchSource(src_cfg, split="val")
 
         total_steps = int(self.cfg.total_steps)
+        accum = max(1, int(self.cfg.grad_accum_steps))
         last_metrics: Dict[str, float] = {}
         t0 = time.time()
+        print(
+            f"[TrackC-Hybrid] device={self.device} amp={self.amp_dtype} scaler={self.use_grad_scaler} "
+            f"bs={self.cfg.batch_size} grad_accum={accum} eff_bs={self.cfg.batch_size * accum} "
+            f"ram_gib={self.host_ram_gib:.1f} cache_gib={train_source._cache.max_bytes / (1024 ** 3):.1f} "
+            f"train_unst={len(train_source.unstained_files)} train_he={len(train_source.he_files)}",
+            flush=True,
+        )
 
         with metrics_path.open("a", encoding="utf-8") as log_f:
             while self.step_count < total_steps:
                 self.step_count += 1
-                batch = train_source.next_batch(self.device)
-                he_crops: torch.Tensor = batch["he_crops"]  # type: ignore[assignment]
-                # Prefer real unstained CTUMP slides when available, paired via exact 3x3 overlap transform
-                if batch["serial_dry"] is not None:
-                    unst_a: torch.Tensor = batch["serial_dry"]  # type: ignore[assignment]
-                    h_3x3 = sample_projective_homography_3x3(
-                        unst_a.shape[0], unst_a.shape[-2], unst_a.shape[-1], device=self.device
-                    )
-                    warped_u, valid_u = warp_tensor_homography_3x3(unst_a, h_3x3)
-                    gain_j = 0.90 + 0.18 * torch.rand((unst_a.shape[0], 1, 1, 1), device=self.device)
-                    border_g = (0.71 * gain_j).clamp(0.0, 1.0).expand_as(unst_a)
-                    unst_b = torch.where(valid_u > 0.5, (warped_u * gain_j).clamp(0.0, 1.0), border_g)
-                else:
-                    unst_a = batch["dry_view_a"]  # type: ignore[assignment]
-                    unst_b = batch["dry_view_b"]  # type: ignore[assignment]
-                    h_3x3 = batch["homography_3x3"]  # type: ignore[assignment]
+                micro_metrics: List[Dict[str, float]] = []
+                for micro_idx in range(accum):
+                    batch = train_source.next_batch(self.device)
+                    he_crops: torch.Tensor = batch["he_crops"]  # type: ignore[assignment]
+                    # Prefer real unstained CTUMP slides when available, paired via exact 3x3 overlap transform
+                    if batch["serial_dry"] is not None:
+                        unst_a: torch.Tensor = batch["serial_dry"]  # type: ignore[assignment]
+                        h_3x3 = sample_projective_homography_3x3(
+                            unst_a.shape[0], unst_a.shape[-2], unst_a.shape[-1], device=self.device
+                        )
+                        warped_u, valid_u = warp_tensor_homography_3x3(unst_a, h_3x3)
+                        gain_j = 0.90 + 0.18 * torch.rand((unst_a.shape[0], 1, 1, 1), device=self.device)
+                        border_g = (0.71 * gain_j).clamp(0.0, 1.0).expand_as(unst_a)
+                        unst_b = torch.where(valid_u > 0.5, (warped_u * gain_j).clamp(0.0, 1.0), border_g)
+                    else:
+                        unst_a = batch["dry_view_a"]  # type: ignore[assignment]
+                        unst_b = batch["dry_view_b"]  # type: ignore[assignment]
+                        h_3x3 = batch["homography_3x3"]  # type: ignore[assignment]
 
-                step_m = self.train_step(
-                    unst_a_01=unst_a,
-                    unst_b_01=unst_b,
-                    real_he_01=he_crops,
-                    homography_a_to_b_3x3=h_3x3,
-                    step=self.step_count,
-                )
+                    m_i = self.train_step(
+                        unst_a_01=unst_a,
+                        unst_b_01=unst_b,
+                        real_he_01=he_crops,
+                        homography_a_to_b_3x3=h_3x3,
+                        step=self.step_count,
+                        micro_step=micro_idx,
+                        accum_steps=accum,
+                    )
+                    micro_metrics.append(m_i)
+
+                step_m = {
+                    k: float(np.mean([m[k] for m in micro_metrics if k in m]))
+                    for k in micro_metrics[-1]
+                }
+                step_m["step"] = float(self.step_count)
+                step_m["phase_id"] = micro_metrics[-1]["phase_id"]
+                step_m["grad_accum_steps"] = float(accum)
+                step_m["effective_batch_size"] = float(self.cfg.batch_size * accum)
                 step_m["elapsed_sec"] = round(time.time() - t0, 3)
                 last_metrics = step_m
 
@@ -1747,6 +1859,7 @@ def build_cgen_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-pretrained-teachers", action="store_true")
     p.add_argument("--crop-size", type=int, default=256)
     p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument("--grad-accum-steps", type=int, default=1)
     p.add_argument("--total-steps", type=int, default=5000)
     p.add_argument("--burn-in-steps", type=int, default=250)
     p.add_argument("--lp-end-steps", type=int, default=2500)
@@ -1777,6 +1890,7 @@ def run_cgen_cli(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
         mock_disc_backbone=bool(args.smoke_test or args.no_pretrained_teachers),
         crop_size=64 if args.smoke_test and args.crop_size == 256 else args.crop_size,
         batch_size=2 if args.smoke_test and args.batch_size == 8 else args.batch_size,
+        grad_accum_steps=max(1, int(args.grad_accum_steps)),
         total_steps=3 if args.smoke_test and args.total_steps == 5000 else args.total_steps,
         burn_in_steps=1 if args.smoke_test and args.burn_in_steps == 250 else args.burn_in_steps,
         lp_end_steps=2 if args.smoke_test and args.lp_end_steps == 2500 else args.lp_end_steps,

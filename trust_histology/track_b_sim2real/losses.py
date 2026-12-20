@@ -41,6 +41,10 @@ from .optics_sim2real import (
 )
 
 
+def _dev_type(t: torch.Tensor) -> str:
+    return t.device.type if t.device.type in ("cuda", "cpu") else "cpu"
+
+
 def compute_2d_fft_log_psd_loss(
     synth_01: torch.Tensor,
     real_01: torch.Tensor,
@@ -48,43 +52,46 @@ def compute_2d_fft_log_psd_loss(
     num_angular_bins: int = 8,
 ) -> torch.Tensor:
     """Match radial AND angular 2D log power spectral density to real CTUMP dry scatter + chatter."""
-    lum_s = 0.299 * synth_01[:, 0] + 0.587 * synth_01[:, 1] + 0.114 * synth_01[:, 2]
-    lum_r = 0.299 * real_01[:, 0] + 0.587 * real_01[:, 1] + 0.114 * real_01[:, 2]
-    lum_s = lum_s - lum_s.mean(dim=(-2, -1), keepdim=True)
-    lum_r = lum_r - lum_r.mean(dim=(-2, -1), keepdim=True)
+    with torch.amp.autocast(device_type=_dev_type(synth_01), enabled=False):
+        s_f = synth_01.float()
+        r_f = real_01.float()
+        lum_s = 0.299 * s_f[:, 0] + 0.587 * s_f[:, 1] + 0.114 * s_f[:, 2]
+        lum_r = 0.299 * r_f[:, 0] + 0.587 * r_f[:, 1] + 0.114 * r_f[:, 2]
+        lum_s = lum_s - lum_s.mean(dim=(-2, -1), keepdim=True)
+        lum_r = lum_r - lum_r.mean(dim=(-2, -1), keepdim=True)
 
-    psd_s = torch.log1p(torch.fft.fftshift(torch.fft.fft2(lum_s.float()), dim=(-2, -1)).abs().pow(2)).mean(dim=0)
-    psd_r = torch.log1p(torch.fft.fftshift(torch.fft.fft2(lum_r.float()), dim=(-2, -1)).abs().pow(2)).mean(dim=0)
+        psd_s = torch.log1p(torch.fft.fftshift(torch.fft.fft2(lum_s), dim=(-2, -1)).abs().pow(2)).mean(dim=0)
+        psd_r = torch.log1p(torch.fft.fftshift(torch.fft.fft2(lum_r), dim=(-2, -1)).abs().pow(2)).mean(dim=0)
 
-    h, w = psd_s.shape
-    yy = torch.linspace(-1.0, 1.0, h, device=synth_01.device)
-    xx = torch.linspace(-1.0, 1.0, w, device=synth_01.device)
-    gy, gx = torch.meshgrid(yy, xx, indexing="ij")
-    rad = torch.sqrt(gx * gx + gy * gy)
-    ang = torch.atan2(gy, gx)  # [-pi, pi]
+        h, w = psd_s.shape
+        yy = torch.linspace(-1.0, 1.0, h, device=synth_01.device)
+        xx = torch.linspace(-1.0, 1.0, w, device=synth_01.device)
+        gy, gx = torch.meshgrid(yy, xx, indexing="ij")
+        rad = torch.sqrt(gx * gx + gy * gy)
+        ang = torch.atan2(gy, gx)  # [-pi, pi]
 
-    r_edges = torch.linspace(0.03, 1.0, num_radial_bins + 1, device=synth_01.device)
-    rad_loss = torch.tensor(0.0, device=synth_01.device)
-    valid_r = 0
-    for i in range(num_radial_bins):
-        ring = (rad >= r_edges[i]) & (rad < r_edges[i + 1])
-        if int(ring.sum().item()) > 4:
-            rad_loss = rad_loss + F.l1_loss(psd_s[ring].mean(), psd_r[ring].mean())
-            rad_loss = rad_loss + 0.4 * F.l1_loss(psd_s[ring].std(), psd_r[ring].std())
-            valid_r += 1
+        r_edges = torch.linspace(0.03, 1.0, num_radial_bins + 1, device=synth_01.device)
+        rad_loss = torch.tensor(0.0, device=synth_01.device, dtype=torch.float32)
+        valid_r = 0
+        for i in range(num_radial_bins):
+            ring = (rad >= r_edges[i]) & (rad < r_edges[i + 1])
+            if int(ring.sum().item()) > 4:
+                rad_loss = rad_loss + F.l1_loss(psd_s[ring].mean(), psd_r[ring].mean())
+                rad_loss = rad_loss + 0.4 * F.l1_loss(psd_s[ring].std(), psd_r[ring].std())
+                valid_r += 1
 
-    # Angular anisotropy loss in mid-high frequency band [0.15, 0.85] (captures microtome streaks).
-    a_edges = torch.linspace(-np.pi, np.pi, num_angular_bins + 1, device=synth_01.device)
-    ang_loss = torch.tensor(0.0, device=synth_01.device)
-    valid_a = 0
-    mid_band = (rad >= 0.15) & (rad <= 0.85)
-    for i in range(num_angular_bins):
-        wedge = mid_band & (ang >= a_edges[i]) & (ang < a_edges[i + 1])
-        if int(wedge.sum().item()) > 4:
-            ang_loss = ang_loss + F.l1_loss(psd_s[wedge].mean(), psd_r[wedge].mean())
-            valid_a += 1
+        # Angular anisotropy loss in mid-high frequency band [0.15, 0.85] (captures microtome streaks).
+        a_edges = torch.linspace(-np.pi, np.pi, num_angular_bins + 1, device=synth_01.device)
+        ang_loss = torch.tensor(0.0, device=synth_01.device, dtype=torch.float32)
+        valid_a = 0
+        mid_band = (rad >= 0.15) & (rad <= 0.85)
+        for i in range(num_angular_bins):
+            wedge = mid_band & (ang >= a_edges[i]) & (ang < a_edges[i + 1])
+            if int(wedge.sum().item()) > 4:
+                ang_loss = ang_loss + F.l1_loss(psd_s[wedge].mean(), psd_r[wedge].mean())
+                valid_a += 1
 
-    return rad_loss / max(valid_r, 1) + 0.5 * ang_loss / max(valid_a, 1)
+        return rad_loss / max(valid_r, 1) + 0.5 * ang_loss / max(valid_a, 1)
 
 
 def _safe_quantile_1d(vals: torch.Tensor, q: torch.Tensor, max_elems: int = 8192) -> torch.Tensor:
@@ -132,35 +139,36 @@ def compute_stage1_contrast_loss(
     real_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Match Stage-1 multi-scale high-pass scattering std & 32-quantile dry-OD against real CTUMP THO."""
-    s = synth_01.float().clamp(0.0, 1.0)
-    r = real_01.float().clamp(0.0, 1.0)
-    lum_s = 0.299 * s[:, 0:1] + 0.587 * s[:, 1:2] + 0.114 * s[:, 2:3]
-    lum_r = 0.299 * r[:, 0:1] + 0.587 * r[:, 1:2] + 0.114 * r[:, 2:3]
+    with torch.amp.autocast(device_type=_dev_type(synth_01), enabled=False):
+        s = synth_01.float().clamp(0.0, 1.0)
+        r = real_01.float().clamp(0.0, 1.0)
+        lum_s = 0.299 * s[:, 0:1] + 0.587 * s[:, 1:2] + 0.114 * s[:, 2:3]
+        lum_r = 0.299 * r[:, 0:1] + 0.587 * r[:, 1:2] + 0.114 * r[:, 2:3]
 
-    ms = torch.ones_like(lum_s) if synth_mask is None else synth_mask.float().clamp(0.0, 1.0)
-    mr = torch.ones_like(lum_r) if real_mask is None else real_mask.float().clamp(0.0, 1.0)
-    ms_den = ms.sum().clamp(min=1.0)
-    mr_den = mr.sum().clamp(min=1.0)
+        ms = torch.ones_like(lum_s) if synth_mask is None else synth_mask.float().clamp(0.0, 1.0)
+        mr = torch.ones_like(lum_r) if real_mask is None else real_mask.float().clamp(0.0, 1.0)
+        ms_den = ms.sum().clamp(min=1.0)
+        mr_den = mr.sum().clamp(min=1.0)
 
-    hp_loss = torch.tensor(0.0, device=s.device, dtype=torch.float32)
-    for sigma in (1.2, 3.5):
-        hp_s = lum_s - apply_gaussian_blur(lum_s, sigma)
-        hp_r = lum_r - apply_gaussian_blur(lum_r, sigma)
-        mu_s = (hp_s * ms).sum() / ms_den
-        mu_r = (hp_r * mr).sum() / mr_den
-        std_s = torch.sqrt(((hp_s - mu_s).pow(2) * ms).sum() / ms_den + 1e-6)
-        std_r = torch.sqrt(((hp_r - mu_r).pow(2) * mr).sum() / mr_den + 1e-6)
-        hp_loss = hp_loss + F.l1_loss(std_s, std_r)
+        hp_loss = torch.tensor(0.0, device=s.device, dtype=torch.float32)
+        for sigma in (1.2, 3.5):
+            hp_s = lum_s - apply_gaussian_blur(lum_s, sigma)
+            hp_r = lum_r - apply_gaussian_blur(lum_r, sigma)
+            mu_s = (hp_s * ms).sum() / ms_den
+            mu_r = (hp_r * mr).sum() / mr_den
+            std_s = torch.sqrt(((hp_s - mu_s).pow(2) * ms).sum() / ms_den + 1e-6)
+            std_r = torch.sqrt(((hp_r - mu_r).pow(2) * mr).sum() / mr_den + 1e-6)
+            hp_loss = hp_loss + F.l1_loss(std_s, std_r)
 
-    od_s = F.relu(-torch.log10(((lum_s + 0.02) / (0.755 + 0.02)).clamp(min=1e-4)))
-    od_r = F.relu(-torch.log10(((lum_r + 0.02) / (0.755 + 0.02)).clamp(min=1e-4)))
-    sel_s = ms > 0.35
-    sel_r = mr > 0.35
-    vals_s = od_s[sel_s] if int(sel_s.sum().item()) >= 16 else od_s.reshape(-1)
-    vals_r = od_r[sel_r] if int(sel_r.sum().item()) >= 16 else od_r.reshape(-1)
-    qs = torch.linspace(0.02, 0.98, 32, device=s.device, dtype=torch.float32)
-    w1_od = F.l1_loss(_safe_quantile_1d(vals_s, qs), _safe_quantile_1d(vals_r, qs))
-    return hp_loss + w1_od
+        od_s = F.relu(-torch.log10(((lum_s + 0.02) / (0.755 + 0.02)).clamp(min=1e-4)))
+        od_r = F.relu(-torch.log10(((lum_r + 0.02) / (0.755 + 0.02)).clamp(min=1e-4)))
+        sel_s = ms > 0.35
+        sel_r = mr > 0.35
+        vals_s = od_s[sel_s] if int(sel_s.sum().item()) >= 16 else od_s.reshape(-1)
+        vals_r = od_r[sel_r] if int(sel_r.sum().item()) >= 16 else od_r.reshape(-1)
+        qs = torch.linspace(0.02, 0.98, 32, device=s.device, dtype=torch.float32)
+        w1_od = F.l1_loss(_safe_quantile_1d(vals_s, qs), _safe_quantile_1d(vals_r, qs))
+        return hp_loss + w1_od
 
 
 class MultiScale2DChromaticPatchSWDLoss(nn.Module):
@@ -475,6 +483,25 @@ class RealDomainNuclearSelfTrainingLoss(nn.Module):
         self.max_nuclear_frac = float(max_nuclear_frac)
 
     def forward(
+        self,
+        out_a: Dict[str, torch.Tensor],
+        out_b: Dict[str, torch.Tensor],
+        H_a_to_b: torch.Tensor,
+        x_tho_a_01: torch.Tensor,
+        tissue_mask_a: torch.Tensor,
+        delta_heme_perp_a: Optional[torch.Tensor] = None,
+    ) -> Dict[str, torch.Tensor]:
+        with torch.amp.autocast(device_type=_dev_type(x_tho_a_01), enabled=False):
+            return self._forward_fp32(
+                out_a=out_a,
+                out_b=out_b,
+                H_a_to_b=H_a_to_b,
+                x_tho_a_01=x_tho_a_01,
+                tissue_mask_a=tissue_mask_a,
+                delta_heme_perp_a=delta_heme_perp_a,
+            )
+
+    def _forward_fp32(
         self,
         out_a: Dict[str, torch.Tensor],
         out_b: Dict[str, torch.Tensor],
@@ -814,21 +841,22 @@ class TissueStratifiedPatchSWDLoss(nn.Module):
         pred_mask: Optional[torch.Tensor] = None,
         target_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        p_s = self._sample_patches(pred_01, pred_mask)
-        p_t = self._sample_patches(target_01, target_mask)
-        n = min(p_s.shape[0], p_t.shape[0])
-        if n < 8:
-            return torch.tensor(0.0, device=pred_01.device)
-        p_s = p_s[:n]
-        p_t = p_t[:n]
+        with torch.amp.autocast(device_type=_dev_type(pred_01), enabled=False):
+            p_s = self._sample_patches(pred_01, pred_mask)
+            p_t = self._sample_patches(target_01, target_mask)
+            n = min(p_s.shape[0], p_t.shape[0])
+            if n < 8:
+                return torch.tensor(0.0, device=pred_01.device, dtype=torch.float32)
+            p_s = p_s[:n]
+            p_t = p_t[:n]
 
-        d = p_s.shape[1]
-        proj = torch.randn(d, self.num_projections, device=pred_01.device)
-        proj = proj / proj.norm(dim=0, keepdim=True).clamp(min=1e-6)
+            d = p_s.shape[1]
+            proj = torch.randn(d, self.num_projections, device=pred_01.device, dtype=torch.float32)
+            proj = proj / proj.norm(dim=0, keepdim=True).clamp(min=1e-6)
 
-        s_proj = torch.sort(p_s @ proj, dim=0).values
-        t_proj = torch.sort(p_t @ proj, dim=0).values
-        return F.l1_loss(s_proj, t_proj)
+            s_proj = torch.sort(p_s @ proj, dim=0).values
+            t_proj = torch.sort(p_t @ proj, dim=0).values
+            return F.l1_loss(s_proj, t_proj)
 
 
 def stage1_critic_hinge_loss(
@@ -868,42 +896,43 @@ class HeteroscedasticBeerLambertODLoss(nn.Module):
         target_ce: torch.Tensor,
         tissue_mask: torch.Tensor,
     ) -> Dict[str, torch.Tensor]:
-        m_tis = tissue_mask.float().clamp(0.0, 1.0)
-        m_glass = (1.0 - m_tis).clamp(0.0, 1.0)
+        with torch.amp.autocast(device_type=_dev_type(mu_ch), enabled=False):
+            m_tis = tissue_mask.float().clamp(0.0, 1.0)
+            m_glass = (1.0 - m_tis).clamp(0.0, 1.0)
 
-        inv_var_h = torch.exp(-logvar_ch.float())
-        inv_var_e = torch.exp(-logvar_ce.float())
-        nll_h = 0.5 * (inv_var_h * (mu_ch.float() - target_ch.float()).pow(2) + logvar_ch.float())
-        nll_e = 0.5 * (inv_var_e * (mu_ce.float() - target_ce.float()).pow(2) + logvar_ce.float())
-        # Shift by +3.5 so printed NLL stays comfortably non-negative while keeping exact gradients.
-        nll_map = nll_h + nll_e + 3.5
-        denom = m_tis.sum().clamp(min=1.0)
-        loss_nll = (nll_map * m_tis).sum() / denom
-        loss_l1 = ((mu_ch - target_ch).abs() + (mu_ce - target_ce).abs()).mul(m_tis).sum() / denom
+            inv_var_h = torch.exp(-logvar_ch.float())
+            inv_var_e = torch.exp(-logvar_ce.float())
+            nll_h = 0.5 * (inv_var_h * (mu_ch.float() - target_ch.float()).pow(2) + logvar_ch.float())
+            nll_e = 0.5 * (inv_var_e * (mu_ce.float() - target_ce.float()).pow(2) + logvar_ce.float())
+            # Shift by +3.5 so printed NLL stays comfortably non-negative while keeping exact gradients.
+            nll_map = nll_h + nll_e + 3.5
+            denom = m_tis.sum().clamp(min=1.0)
+            loss_nll = (nll_map * m_tis).sum() / denom
+            loss_l1 = ((mu_ch.float() - target_ch.float()).abs() + (mu_ce.float() - target_ce.float()).abs()).mul(m_tis).sum() / denom
 
-        # Blank glass neutrality lock: force OD -> 0 on open slide glass.
-        loss_glass = ((mu_ch.pow(2) + mu_ce.pow(2)) * m_glass).sum() / m_glass.sum().clamp(min=1.0)
+            # Blank glass neutrality lock: force OD -> 0 on open slide glass.
+            loss_glass = ((mu_ch.float().pow(2) + mu_ce.float().pow(2)) * m_glass).sum() / m_glass.sum().clamp(min=1.0)
 
-        # Stray-light OD saturation ceiling [1.860, 1.667, 1.860]: evaluate on un-saturated
-        # ideal OD (mu_ch * v_h + mu_ce * v_e) as well as virt_od so gradients actually pull
-        # extreme concentrations back below the physical stray-light ceiling.
-        prof = CTUMP_OPTICS_PROFILES.get(self.magnification, CTUMP_OPTICS_PROFILES["10X"])
-        v_h = torch.tensor(prof["v_h"], device=virt_od.device, dtype=torch.float32)
-        v_e = torch.tensor(prof["v_e"], device=virt_od.device, dtype=torch.float32)
-        v_h = (v_h / v_h.norm().clamp(min=1e-6)).view(1, 3, 1, 1)
-        v_e = (v_e / v_e.norm().clamp(min=1e-6)).view(1, 3, 1, 1)
-        ideal_od = mu_ch.float() * v_h + mu_ce.float() * v_e
-        ceil = torch.tensor(STRAY_LIGHT_OD_CEILING, device=virt_od.device, dtype=torch.float32).view(1, 3, 1, 1)
-        loss_ceil = F.relu(torch.maximum(virt_od.float(), ideal_od) - ceil).pow(2).mean()
+            # Stray-light OD saturation ceiling [1.860, 1.667, 1.860]: evaluate on un-saturated
+            # ideal OD (mu_ch * v_h + mu_ce * v_e) as well as virt_od so gradients actually pull
+            # extreme concentrations back below the physical stray-light ceiling.
+            prof = CTUMP_OPTICS_PROFILES.get(self.magnification, CTUMP_OPTICS_PROFILES["10X"])
+            v_h = torch.tensor(prof["v_h"], device=virt_od.device, dtype=torch.float32)
+            v_e = torch.tensor(prof["v_e"], device=virt_od.device, dtype=torch.float32)
+            v_h = (v_h / v_h.norm().clamp(min=1e-6)).view(1, 3, 1, 1)
+            v_e = (v_e / v_e.norm().clamp(min=1e-6)).view(1, 3, 1, 1)
+            ideal_od = mu_ch.float() * v_h + mu_ce.float() * v_e
+            ceil = torch.tensor(STRAY_LIGHT_OD_CEILING, device=virt_od.device, dtype=torch.float32).view(1, 3, 1, 1)
+            loss_ceil = F.relu(torch.maximum(virt_od.float(), ideal_od) - ceil).pow(2).mean()
 
-        total = loss_nll + 1.5 * loss_l1 + self.glass_weight * loss_glass + self.ceiling_weight * loss_ceil
-        return {
-            "od_total": total,
-            "od_nll": loss_nll,
-            "od_l1": loss_l1,
-            "od_glass": loss_glass,
-            "od_ceil": loss_ceil,
-        }
+            total = loss_nll + 1.5 * loss_l1 + self.glass_weight * loss_glass + self.ceiling_weight * loss_ceil
+            return {
+                "od_total": total,
+                "od_nll": loss_nll,
+                "od_l1": loss_l1,
+                "od_glass": loss_glass,
+                "od_ceil": loss_ceil,
+            }
 
 
 def _soft_dice_loss(logits: torch.Tensor, targets: torch.Tensor, eps: float = 1e-5) -> torch.Tensor:
@@ -937,6 +966,24 @@ class HoVerNeXtInstanceLoss(nn.Module):
         return (err * focus_mask).sum() / focus_mask.sum().clamp(min=1.0)
 
     def forward(
+        self,
+        inst_np_logit: torch.Tensor,
+        inst_hv: torch.Tensor,
+        inst_seed_logit: torch.Tensor,
+        inst_bnd_logit: torch.Tensor,
+        target_np: torch.Tensor,
+        target_hv: torch.Tensor,
+        target_seed: Optional[torch.Tensor] = None,
+        target_bnd: Optional[torch.Tensor] = None,
+        ghost_mask: Optional[torch.Tensor] = None,
+    ) -> Dict[str, torch.Tensor]:
+        with torch.amp.autocast(device_type=_dev_type(inst_np_logit), enabled=False):
+            return self._forward_fp32(
+                inst_np_logit, inst_hv, inst_seed_logit, inst_bnd_logit,
+                target_np, target_hv, target_seed, target_bnd, ghost_mask,
+            )
+
+    def _forward_fp32(
         self,
         inst_np_logit: torch.Tensor,
         inst_hv: torch.Tensor,
@@ -1036,6 +1083,19 @@ class EvidentialDirichletLoss(nn.Module):
         return (lgamma_s - lgamma_k - sum_lgamma_a + term).clamp(min=0.0)
 
     def forward(
+        self,
+        ct_alpha: torch.Tensor,
+        ct_vacuity: torch.Tensor,
+        ct_label: torch.Tensor,
+        uncertain_mask: Optional[torch.Tensor] = None,
+        anneal_factor: float = 1.0,
+    ) -> Dict[str, torch.Tensor]:
+        with torch.amp.autocast(device_type=_dev_type(ct_alpha), enabled=False):
+            return self._forward_fp32(
+                ct_alpha, ct_vacuity, ct_label, uncertain_mask=uncertain_mask, anneal_factor=anneal_factor
+            )
+
+    def _forward_fp32(
         self,
         ct_alpha: torch.Tensor,
         ct_vacuity: torch.Tensor,
@@ -1153,6 +1213,14 @@ class DifferentiableBettiGlandLoss(nn.Module):
         gland_logits: torch.Tensor,
         target_gland: torch.Tensor,
     ) -> Dict[str, torch.Tensor]:
+        with torch.amp.autocast(device_type=_dev_type(gland_logits), enabled=False):
+            return self._forward_fp32(gland_logits, target_gland)
+
+    def _forward_fp32(
+        self,
+        gland_logits: torch.Tensor,
+        target_gland: torch.Tensor,
+    ) -> Dict[str, torch.Tensor]:
         # target_gland: (B, 3, H, W) = [interior, lumen, wall]
         t = target_gland.float().clamp(0.0, 1.0)
         loss_seg = F.binary_cross_entropy_with_logits(gland_logits.float(), t) + _soft_dice_loss(gland_logits, t)
@@ -1198,24 +1266,25 @@ class MATCHTopoConsistencyLoss(nn.Module):
         out_pass1: Dict[str, torch.Tensor],
         out_pass2: Dict[str, torch.Tensor],
     ) -> torch.Tensor:
-        np1 = torch.sigmoid(out_pass1["inst_np_logit"].float())
-        np2 = torch.sigmoid(out_pass2["inst_np_logit"].float())
-        gl1 = torch.sigmoid(out_pass1["gland_logits"].float())
-        gl2 = torch.sigmoid(out_pass2["gland_logits"].float())
+        with torch.amp.autocast(device_type=_dev_type(out_pass1["inst_np_logit"]), enabled=False):
+            np1 = torch.sigmoid(out_pass1["inst_np_logit"].float())
+            np2 = torch.sigmoid(out_pass2["inst_np_logit"].float())
+            gl1 = torch.sigmoid(out_pass1["gland_logits"].float())
+            gl2 = torch.sigmoid(out_pass2["gland_logits"].float())
 
-        # Pixel + soft Euler topology persistence across two stochastic dropout/photometric passes.
-        l_pix = F.mse_loss(np1, np2) + F.mse_loss(gl1, gl2)
-        e1 = DifferentiableBettiGlandLoss._soft_cubical_euler_density(gl1[:, 2:3])
-        e2 = DifferentiableBettiGlandLoss._soft_cubical_euler_density(gl2[:, 2:3])
-        l_topo = F.l1_loss(e1, e2) * 10.0
-        # Semantic cell-type JS-like symmetric KL consistency.
-        p1 = out_pass1["ct_prob"].float().clamp(1e-5, 1.0)
-        p2 = out_pass2["ct_prob"].float().clamp(1e-5, 1.0)
-        l_ct = 0.5 * (
-            (p1 * (p1.log() - p2.log())).sum(dim=1).mean()
-            + (p2 * (p2.log() - p1.log())).sum(dim=1).mean()
-        )
-        return l_pix + 0.5 * l_topo + 0.25 * l_ct
+            # Pixel + soft Euler topology persistence across two stochastic dropout/photometric passes.
+            l_pix = F.mse_loss(np1, np2) + F.mse_loss(gl1, gl2)
+            e1 = DifferentiableBettiGlandLoss._soft_cubical_euler_density(gl1[:, 2:3])
+            e2 = DifferentiableBettiGlandLoss._soft_cubical_euler_density(gl2[:, 2:3])
+            l_topo = F.l1_loss(e1, e2) * 10.0
+            # Semantic cell-type JS-like symmetric KL consistency.
+            p1 = out_pass1["ct_prob"].float().clamp(1e-5, 1.0)
+            p2 = out_pass2["ct_prob"].float().clamp(1e-5, 1.0)
+            l_ct = 0.5 * (
+                (p1 * (p1.log() - p2.log())).sum(dim=1).mean()
+                + (p2 * (p2.log() - p1.log())).sum(dim=1).mean()
+            )
+            return l_pix + 0.5 * l_topo + 0.25 * l_ct
 
 
 class MultiViewOverlapEquivarianceLoss(nn.Module):
@@ -1291,47 +1360,48 @@ class MultiViewOverlapEquivarianceLoss(nn.Module):
         out_b: Dict[str, torch.Tensor],
         H_a_to_b: torch.Tensor,
     ) -> Dict[str, torch.Tensor]:
-        # Warp B's predictions into A's coordinate frame via exact 3x3 projective homography.
-        np_a = torch.sigmoid(out_a["inst_np_logit"].float())
-        np_b_w, valid = warp_feature_homography_3x3(torch.sigmoid(out_b["inst_np_logit"].float()), H_a_to_b)
+        with torch.amp.autocast(device_type=_dev_type(out_a["inst_np_logit"]), enabled=False):
+            # Warp B's predictions into A's coordinate frame via exact 3x3 projective homography.
+            np_a = torch.sigmoid(out_a["inst_np_logit"].float())
+            np_b_w, valid = warp_feature_homography_3x3(torch.sigmoid(out_b["inst_np_logit"].float()), H_a_to_b)
 
-        hv_a = out_a["inst_hv"].float()
-        hv_b_raw, _ = warp_feature_homography_3x3(out_b["inst_hv"].float(), H_a_to_b)
-        hv_b_w = self._project_hv_covariant_3x3(hv_b_raw, H_a_to_b)
+            hv_a = out_a["inst_hv"].float()
+            hv_b_raw, _ = warp_feature_homography_3x3(out_b["inst_hv"].float(), H_a_to_b)
+            hv_b_w = self._project_hv_covariant_3x3(hv_b_raw, H_a_to_b)
 
-        od_a = torch.cat([out_a["stain_mu_ch"].float(), out_a["stain_mu_ce"].float()], dim=1)
-        od_b = torch.cat([out_b["stain_mu_ch"].float(), out_b["stain_mu_ce"].float()], dim=1)
-        od_b_w, _ = warp_feature_homography_3x3(od_b, H_a_to_b)
+            od_a = torch.cat([out_a["stain_mu_ch"].float(), out_a["stain_mu_ce"].float()], dim=1)
+            od_b = torch.cat([out_b["stain_mu_ch"].float(), out_b["stain_mu_ce"].float()], dim=1)
+            od_b_w, _ = warp_feature_homography_3x3(od_b, H_a_to_b)
 
-        ct_a = out_a["ct_prob"].float().clamp(1e-5, 1.0)
-        ct_b_w, _ = warp_feature_homography_3x3(out_b["ct_prob"].float(), H_a_to_b)
-        ct_b_w = ct_b_w.clamp(1e-5, 1.0)
+            ct_a = out_a["ct_prob"].float().clamp(1e-5, 1.0)
+            ct_b_w, _ = warp_feature_homography_3x3(out_b["ct_prob"].float(), H_a_to_b)
+            ct_b_w = ct_b_w.clamp(1e-5, 1.0)
 
-        denom = valid.sum().clamp(min=1.0)
-        diff_np = ((np_a - np_b_w).abs() * valid).sum() / denom
-        fg_hv_w = torch.maximum(np_a, np_b_w).detach().clamp(min=0.05) * valid
-        diff_hv = ((hv_a - hv_b_w).pow(2).sum(dim=1, keepdim=True) * fg_hv_w).sum() / fg_hv_w.sum().clamp(min=1.0)
+            denom = valid.sum().clamp(min=1.0)
+            diff_np = ((np_a - np_b_w).abs() * valid).sum() / denom
+            fg_hv_w = torch.maximum(np_a, np_b_w).detach().clamp(min=0.05) * valid
+            diff_hv = ((hv_a - hv_b_w).pow(2).sum(dim=1, keepdim=True) * fg_hv_w).sum() / fg_hv_w.sum().clamp(min=1.0)
 
-        diff_od_map = (od_a - od_b_w).abs().mean(dim=1, keepdim=True)
-        diff_od = (diff_od_map * valid).sum() / denom
-        kl_ct = ((ct_a * (ct_a.log() - ct_b_w.log())).sum(dim=1, keepdim=True) * valid).sum() / denom
+            diff_od_map = (od_a - od_b_w).abs().mean(dim=1, keepdim=True)
+            diff_od = (diff_od_map * valid).sum() / denom
+            kl_ct = ((ct_a * (ct_a.log() - ct_b_w.log())).sum(dim=1, keepdim=True) * valid).sum() / denom
 
-        # Heteroscedastic Gaussian overlap NLL calibrating stain_aleatoric_std against cross-view OD discrepancy.
-        std_a = out_a["stain_aleatoric_std"].float()
-        std_b_w, _ = warp_feature_homography_3x3(out_b["stain_aleatoric_std"].float(), H_a_to_b)
-        var_sum = (std_a.pow(2) + std_b_w.pow(2) + 1e-4).clamp(min=1e-4)
-        nll_map = 0.5 * (diff_od_map.detach().pow(2) / var_sum + torch.log(var_sum)) + 4.6
-        cal_loss = (nll_map * valid).sum() / denom
+            # Heteroscedastic Gaussian overlap NLL calibrating stain_aleatoric_std against cross-view OD discrepancy.
+            std_a = out_a["stain_aleatoric_std"].float()
+            std_b_w, _ = warp_feature_homography_3x3(out_b["stain_aleatoric_std"].float(), H_a_to_b)
+            var_sum = (std_a.pow(2) + std_b_w.pow(2) + 1e-4).clamp(min=1e-4)
+            nll_map = 0.5 * (diff_od_map.detach().pow(2) / var_sum + torch.log(var_sum)) + 4.6
+            cal_loss = (nll_map * valid).sum() / denom
 
-        return {
-            "mvo_total": diff_np + 0.5 * diff_hv + 1.5 * diff_od + 0.5 * kl_ct + 0.25 * cal_loss,
-            "mvo_np": diff_np,
-            "mvo_hv": diff_hv,
-            "mvo_od": diff_od,
-            "mvo_ct": kl_ct,
-            "mvo_cal": cal_loss,
-            "delta_overlap_mean": diff_od.detach(),
-        }
+            return {
+                "mvo_total": diff_np + 0.5 * diff_hv + 1.5 * diff_od + 0.5 * kl_ct + 0.25 * cal_loss,
+                "mvo_np": diff_np,
+                "mvo_hv": diff_hv,
+                "mvo_od": diff_od,
+                "mvo_ct": kl_ct,
+                "mvo_cal": cal_loss,
+                "delta_overlap_mean": diff_od.detach(),
+            }
 
 
 def compute_four_way_panoptic_audit(

@@ -175,6 +175,24 @@ def sample_projective_homography_3x3(
     return torch.stack(mats, dim=0)
 
 
+def _host_ram_gib() -> float:
+    """Return total host RAM in GiB (used to guard 12.7 GiB Standard T4 VMs against RAM OOM)."""
+    try:
+        import psutil
+
+        return float(psutil.virtual_memory().total) / float(1024 ** 3)
+    except Exception:
+        pass
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemTotal:"):
+                kb = float(line.split()[1])
+                return kb / float(1024 * 1024)
+    except Exception:
+        pass
+    return 16.0
+
+
 class _TrackCBoundedUInt8Cache:
     """Thread-safe bounded LRU `uint8` RGB frame cache for high-core GPU hosts."""
 
@@ -184,8 +202,12 @@ class _TrackCBoundedUInt8Cache:
             try:
                 import psutil
 
-                avail = int(psutil.virtual_memory().available)
-                if avail >= 120 * (1024 ** 3):
+                vmem = psutil.virtual_memory()
+                avail = int(vmem.available)
+                total = int(getattr(vmem, "total", avail))
+                if total < 24 * (1024 ** 3):
+                    max_bytes = 0
+                elif avail >= 120 * (1024 ** 3):
                     max_bytes = min(96 * (1024 ** 3), int(avail * 0.56))
                 elif avail >= 24 * (1024 ** 3):
                     max_bytes = min(48 * (1024 ** 3), int(avail * 0.28))
@@ -375,7 +397,8 @@ class _DirectoryOrSyntheticBatchSource:
         seeds = [random.randint(0, 2**31 - 1) for _ in chosen]
         if len(chosen) >= 6 and not self.cfg.smoke_test:
             if self._pool is None:
-                n_w = min(32, max(2, os.cpu_count() or 4))
+                max_w = 4 if _host_ram_gib() < 24.0 else 32
+                n_w = min(max_w, max(2, os.cpu_count() or 2))
                 self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=n_w)
             futs = [
                 self._pool.submit(self._load_random_crop_np, p, crop_size, s)

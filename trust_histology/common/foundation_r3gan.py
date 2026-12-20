@@ -32,7 +32,10 @@ from collections import OrderedDict
 from contextlib import contextmanager
 import logging
 import math
+import os
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
+
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
 import torch
 import torch.nn as nn
@@ -62,6 +65,7 @@ IMAGENET_STD: Tuple[float, float, float] = (0.229, 0.224, 0.225)
 __all__ = [
     "BANNED_BACKBONES",
     "SUPPORTED_BACKBONES",
+    "_select_cuda_amp_dtype",
     "SymBlurPool4",
     "ensure_spectral_norm_initialized",
     "estimate_batch_native_i0",
@@ -209,6 +213,49 @@ def _init_disc_weights(module: nn.Module, std: float = 0.02) -> None:
 
 def _device_type(t: torch.Tensor) -> str:
     return t.device.type if t.device.type in ("cuda", "cpu") else "cpu"
+
+
+def _select_cuda_amp_dtype(
+    device: Optional[Union[torch.device, str]] = None,
+    *,
+    capability: Optional[Tuple[int, int]] = None,
+) -> Tuple[torch.dtype, bool]:
+    """Auto-select native CUDA AMP dtype and whether ``GradScaler`` is required.
+
+    Returns ``(amp_dtype, use_grad_scaler)``:
+      - ``major >= 8`` (Ampere / Ada / Hopper / Blackwell): ``(torch.bfloat16, False)``
+      - ``major < 8`` (Turing Tesla T4 ``SM=7.5``, Volta): ``(torch.float16, True)``
+      - Non-CUDA or CUDA unavailable (when ``capability`` is not explicitly overridden):
+        ``(torch.float32, False)``
+    """
+    if capability is not None:
+        major = int(capability[0])
+        if major >= 8:
+            return torch.bfloat16, False
+        return torch.float16, True
+
+    dev = (
+        torch.device(device)
+        if device is not None
+        else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    )
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return torch.float32, False
+
+    major, _minor = torch.cuda.get_device_capability(dev)
+    if int(major) >= 8:
+        return torch.bfloat16, False
+    return torch.float16, True
+
+
+def _is_cuda_fp16_autocast_active() -> bool:
+    """Return True when CUDA autocast is active with ``torch.float16``."""
+    try:
+        if torch.is_autocast_enabled("cuda"):
+            return torch.get_autocast_dtype("cuda") == torch.float16
+    except (TypeError, RuntimeError, AttributeError):
+        pass
+    return False
 
 
 def _is_any_autocast_enabled() -> bool:
@@ -1192,6 +1239,7 @@ class R3GANFoundationLossEngine:
         gamma_feat_range: Tuple[float, float] = (0.15, 0.45),
         swd_num_proj: int = 128,
         swd_num_quantiles: int = 256,
+        use_amp: bool = True,
     ) -> None:
         self.disc = disc
         self.lr_d = float(lr_d)
@@ -1201,6 +1249,7 @@ class R3GANFoundationLossEngine:
         self.r3_ramp = max(1, int(r3_ramp))
         self.gamma_pix_range = (float(gamma_pix_range[0]), float(gamma_pix_range[1]))
         self.gamma_feat_range = (float(gamma_feat_range[0]), float(gamma_feat_range[1]))
+        self.use_amp = bool(use_amp)
 
         if hasattr(disc, "trainable_parameters"):
             trainable = list(disc.trainable_parameters())
@@ -1210,6 +1259,13 @@ class R3GANFoundationLossEngine:
             raise ValueError("R3GANFoundationLossEngine received discriminator with zero trainable parameters")
 
         self._trainable_params: List[nn.Parameter] = trainable
+        self._amp_device_type: str = self._trainable_params[0].device.type
+        if self.use_amp:
+            self.amp_dtype, self.use_grad_scaler = _select_cuda_amp_dtype(self._trainable_params[0].device)
+        else:
+            self.amp_dtype, self.use_grad_scaler = torch.float32, False
+        self.scaler_d = torch.amp.GradScaler("cuda", enabled=bool(self.use_grad_scaler))
+
         self.opt_d = torch.optim.Adam(self._trainable_params, lr=self.lr_d, betas=self.betas)
 
         c = float(self.reg_every) / float(self.reg_every + 1) if self.reg_every > 1 else 1.0
@@ -1300,14 +1356,40 @@ class R3GANFoundationLossEngine:
             "gp_total": float(gp_total.detach().item()),
         }
 
+    def _sync_amp_state(self, device: torch.device) -> Tuple[bool, torch.dtype, bool]:
+        """Refresh hardware AMP dtype / GradScaler if discriminator moved to a new device type."""
+        if device.type != self._amp_device_type:
+            self._amp_device_type = device.type
+            if self.use_amp:
+                self.amp_dtype, self.use_grad_scaler = _select_cuda_amp_dtype(device)
+            else:
+                self.amp_dtype, self.use_grad_scaler = torch.float32, False
+            self.scaler_d = torch.amp.GradScaler("cuda", enabled=bool(self.use_grad_scaler))
+        amp_enabled = bool(self.use_amp and device.type == "cuda" and self.amp_dtype != torch.float32)
+        return amp_enabled, self.amp_dtype, bool(amp_enabled and self.use_grad_scaler)
+
     def d_step(
         self,
         real_m11: torch.Tensor,
         fake_m11_detached: torch.Tensor,
         step: int,
         grad_clip: float = 5.0,
+        *,
+        micro_step: int = 0,
+        accum_steps: int = 1,
     ) -> Dict[str, float]:
-        """Execute 1 RpGAN D-step on ``opt_d`` + lazy Split-Space R1/R2 on ``opt_d_reg``."""
+        """Execute 1 RpGAN D-step on ``opt_d`` + lazy Split-Space R1/R2 on ``opt_d_reg``.
+
+        Runs non-reg forward passes in native CUDA AMP (``FP16 + GradScaler`` on ``SM < 8``,
+        ``BF16`` on ``SM >= 8``) while executing lazy ``R1/R2`` second-order ``autograd.grad``
+        strictly in ``FP32`` (``autocast(enabled=False)``) so gradients never underflow.
+        Supports gradient accumulation via ``micro_step`` / ``accum_steps``.
+        """
+        accum = max(1, int(accum_steps))
+        m_idx = max(0, min(int(micro_step), accum - 1))
+        is_first_micro = m_idx == 0
+        is_last_micro = m_idx == (accum - 1)
+
         self.disc.train(True)
         for p in self._trainable_params:
             p.requires_grad_(True)
@@ -1317,10 +1399,13 @@ class R3GANFoundationLossEngine:
         real_det = real_m11.detach()
         fake_det = fake_m11_detached.detach()
         bsz = int(real_det.shape[0])
+        dev_type = _device_type(real_det)
+        amp_enabled, amp_dtype, use_scaler = self._sync_amp_state(real_det.device)
 
-        # Synchronized batched forward (1 frozen ViT pass for [real, fake])
+        # Synchronized batched forward (1 frozen ViT pass for [real, fake] in native AMP)
         both_in = torch.cat([real_det, fake_det], dim=0)
-        pack = self.disc.forward_split(both_in, return_tokens=True, stochastic=True)
+        with torch.amp.autocast(device_type=dev_type, dtype=amp_dtype, enabled=amp_enabled):
+            pack = self.disc.forward_split(both_in, return_tokens=True, stochastic=True)
         d_real = [o[:bsz].float() for o in pack["logits"]]
         d_fake = [o[bsz:].float() for o in pack["logits"]]
         real_feats_det = [f[:bsz].detach() for f in pack["feat_maps_detached"]]
@@ -1334,15 +1419,35 @@ class R3GANFoundationLossEngine:
         self._cache_real_kaiko_tokens_detached = [t[:bsz].detach() for t in pack["kaiko_tokens"]]
         self._cache_real_view_meta = dict(pack["view_meta"]) if isinstance(pack["view_meta"], Mapping) else None
 
-        # 1a) RpGAN step on opt_d
-        loss_d = rpgan_d_loss(d_real, d_fake)
-        self.opt_d.zero_grad(set_to_none=True)
-        loss_d.backward()
-        if float(grad_clip) > 0.0:
-            torch.nn.utils.clip_grad_norm_(self._trainable_params, max_norm=float(grad_clip))
-        self.opt_d.step()
+        # 1a) RpGAN step on opt_d (FP32 loss reduction + FP16 GradScaler on SM < 8)
+        with torch.amp.autocast(device_type=dev_type, enabled=False):
+            loss_d = rpgan_d_loss(d_real, d_fake)
+            loss_d_scaled = loss_d / float(accum)
 
-        # 1b) Decoupled lazy Split-Space R1/R2 on opt_d_reg every reg_every steps
+        if is_first_micro:
+            self.opt_d.zero_grad(set_to_none=True)
+        if use_scaler:
+            self.scaler_d.scale(loss_d_scaled).backward()
+            if is_last_micro:
+                if float(grad_clip) > 0.0:
+                    self.scaler_d.unscale_(self.opt_d)
+                    torch.nn.utils.clip_grad_norm_(self._trainable_params, max_norm=float(grad_clip))
+                self.scaler_d.step(self.opt_d)
+                self.scaler_d.update()
+        else:
+            loss_d_scaled.backward()
+            if is_last_micro:
+                if float(grad_clip) > 0.0:
+                    torch.nn.utils.clip_grad_norm_(self._trainable_params, max_norm=float(grad_clip))
+                self.opt_d.step()
+
+        d_real_mean = float(torch.stack([r.detach().mean() for r in d_real]).mean().item())
+        d_fake_mean = float(torch.stack([f.detach().mean() for f in d_fake]).mean().item())
+        loss_d_val = float(loss_d.detach().item())
+        # Release 2*B RpGAN forward activations before lazy FP32 R1/R2 to minimize peak VRAM!
+        del both_in, pack, d_real, d_fake, loss_d, loss_d_scaled
+
+        # 1b) Decoupled lazy Split-Space R1/R2 on opt_d_reg strictly in FP32 every reg_every steps
         reg_applied = 0.0
         g_pix = r3gan_gamma_schedule(step, self.r3_burn_in, self.r3_ramp, self.gamma_pix_range)
         g_feat = r3gan_gamma_schedule(step, self.r3_burn_in, self.r3_ramp, self.gamma_feat_range)
@@ -1355,21 +1460,20 @@ class R3GANFoundationLossEngine:
             "r2_feat": 0.0,
             "gp_total": 0.0,
         }
-        if int(step) % self.reg_every == 0:
-            gp_pen, gp_logs = self._split_space_r1_r2(
-                real_det, fake_det, real_feats_det, fake_feats_det, feat_heads, step=int(step)
-            )
-            self.opt_d_reg.zero_grad(set_to_none=True)
-            (float(self.reg_every) * gp_pen).backward()
-            if float(grad_clip) > 0.0:
-                torch.nn.utils.clip_grad_norm_(self._trainable_params, max_norm=float(grad_clip))
-            self.opt_d_reg.step()
+        if is_last_micro and int(step) % self.reg_every == 0:
+            with torch.amp.autocast(device_type=dev_type, enabled=False):
+                gp_pen, gp_logs = self._split_space_r1_r2(
+                    real_det.float(), fake_det.float(), real_feats_det, fake_feats_det, feat_heads, step=int(step)
+                )
+                self.opt_d_reg.zero_grad(set_to_none=True)
+                (float(self.reg_every) * gp_pen).backward()
+                if float(grad_clip) > 0.0:
+                    torch.nn.utils.clip_grad_norm_(self._trainable_params, max_norm=float(grad_clip))
+                self.opt_d_reg.step()
             reg_applied = 1.0
 
-        d_real_mean = float(torch.stack([r.detach().mean() for r in d_real]).mean().item())
-        d_fake_mean = float(torch.stack([f.detach().mean() for f in d_fake]).mean().item())
         return {
-            "loss_d": float(loss_d.detach().item()),
+            "loss_d": loss_d_val,
             "d_real_mean": d_real_mean,
             "d_fake_mean": d_fake_mean,
             "d_logit_gap": d_real_mean - d_fake_mean,
@@ -1414,8 +1518,9 @@ class R3GANFoundationLossEngine:
             with torch.no_grad():
                 if cache_hit:
                     pix_ref = self.disc.forward_pix_only(real_m11.detach(), stochastic=False)
+                    autocast_on = _is_any_autocast_enabled()
                     feat_ref = [
-                        head(f)
+                        head(f if autocast_on else f.float())
                         for head, f in zip(
                             self._cache_real_feat_heads, self._cache_real_feat_maps_detached
                         )
@@ -1453,13 +1558,25 @@ class R3GANFoundationLossEngine:
                 loss_swd_val = float(loss_swd_raw.detach().item())
 
                 if m_tis_fake_01 is not None and fake_m11.requires_grad and loss_swd_raw.requires_grad:
+                    # Scale SWD loss before autograd.grad under CUDA FP16 autocast so gradients through
+                    # the 12-layer frozen ViT never underflow FP16 subnormals, then divide back in FP32.
+                    swd_grad_scale = 256.0 if _is_cuda_fp16_autocast_active() else 1.0
                     g_swd = torch.autograd.grad(
-                        loss_swd_raw,
+                        loss_swd_raw * swd_grad_scale,
                         fake_m11,
-                        retain_graph=(l_adv_w > 0.0),
+                        retain_graph=(l_adv_w > 0.0 or swd_grad_scale > 1.0),
                         only_inputs=True,
                         allow_unused=True,
                     )[0]
+                    if swd_grad_scale > 1.0 and g_swd is not None and not bool(torch.isfinite(g_swd).all().item()):
+                        swd_grad_scale = 1.0
+                        g_swd = torch.autograd.grad(
+                            loss_swd_raw,
+                            fake_m11,
+                            retain_graph=(l_adv_w > 0.0),
+                            only_inputs=True,
+                            allow_unused=True,
+                        )[0]
                     if g_swd is not None:
                         m_px = m_tis_fake_01.detach().float().clamp(0.0, 1.0)
                         if m_px.ndim == 3:
@@ -1468,7 +1585,12 @@ class R3GANFoundationLossEngine:
                             m_px = F.interpolate(
                                 m_px, size=fake_m11.shape[-2:], mode="bilinear", align_corners=False
                             )
-                        g_clean = torch.nan_to_num(g_swd.detach().float(), nan=0.0, posinf=0.0, neginf=0.0)
+                        g_clean = torch.nan_to_num(
+                            g_swd.detach().float() / swd_grad_scale,
+                            nan=0.0,
+                            posinf=0.0,
+                            neginf=0.0,
+                        )
                         g_masked = g_clean * m_px
                         surrogate = (fake_m11.float() * g_masked).sum()
                         # Straight-through exact loss value with bit-exact 0.000000 gradient on glass
@@ -1492,7 +1614,7 @@ class R3GANFoundationLossEngine:
 
     def state_dict_bundle(self) -> Dict[str, Any]:
         """Serialize discriminator & both optimizers (``torch.load(..., weights_only=True)`` safe)."""
-        return {
+        bundle: Dict[str, Any] = {
             "disc": self.disc.state_dict(),
             "opt_d": self.opt_d.state_dict(),
             "opt_d_reg": self.opt_d_reg.state_dict(),
@@ -1506,6 +1628,9 @@ class R3GANFoundationLossEngine:
                 "gamma_feat_range": [float(self.gamma_feat_range[0]), float(self.gamma_feat_range[1])],
             },
         }
+        if self.use_grad_scaler:
+            bundle["scaler_d"] = self.scaler_d.state_dict()
+        return bundle
 
     def load_state_dict_bundle(self, bundle: Mapping[str, Any], strict: bool = True) -> None:
         """Restore discriminator & both optimizers from ``state_dict_bundle()``."""
@@ -1515,6 +1640,8 @@ class R3GANFoundationLossEngine:
             self.opt_d.load_state_dict(bundle["opt_d"])
         if "opt_d_reg" in bundle:
             self.opt_d_reg.load_state_dict(bundle["opt_d_reg"])
+        if self.use_grad_scaler and "scaler_d" in bundle and isinstance(bundle["scaler_d"], Mapping):
+            self.scaler_d.load_state_dict(dict(bundle["scaler_d"]))
         if hasattr(self.disc, "_lock_encoder_frozen"):
             self.disc._lock_encoder_frozen()
         self._clear_cache()

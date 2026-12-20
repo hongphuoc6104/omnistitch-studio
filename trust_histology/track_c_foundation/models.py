@@ -118,36 +118,38 @@ def build_physical_unstained_tensor(
     """
     if srgb_01.ndim != 4 or srgb_01.shape[1] != 3:
         raise ValueError(f"Expected sRGB input shape (B, 3, H, W), got {tuple(srgb_01.shape)}")
-    x_01 = torch.clamp(srgb_01.float(), 0.0, 1.0)
-    i_lin = srgb_to_linear(x_01)
+    dev_type = srgb_01.device.type if srgb_01.device.type in ("cuda", "cpu") else "cpu"
+    with torch.amp.autocast(device_type=dev_type, enabled=False):
+        x_01 = torch.clamp(srgb_01.float(), 0.0, 1.0)
+        i_lin = srgb_to_linear(x_01)
 
-    # Rec.601 luminance in linear space; estimate open-glass vignette envelope via coarse max-pool + blur
-    lum = 0.299 * x_01[:, 0:1] + 0.587 * x_01[:, 1:2] + 0.114 * x_01[:, 2:3]
-    h, w = lum.shape[-2:]
-    coarse_h = max(4, h // 8)
-    coarse_w = max(4, w // 8)
-    lum_coarse = F.adaptive_avg_pool2d(lum, (coarse_h, coarse_w))
-    env_coarse = F.max_pool2d(lum_coarse, kernel_size=5, stride=1, padding=2)
-    env_coarse = F.avg_pool2d(env_coarse, kernel_size=5, stride=1, padding=2)
-    l_bg_srgb = F.interpolate(env_coarse, size=(h, w), mode="bilinear", align_corners=False)
-    l_bg = torch.clamp(srgb_to_linear(l_bg_srgb), min=float(glass_floor), max=1.0)
+        # Rec.601 luminance in linear space; estimate open-glass vignette envelope via coarse max-pool + blur
+        lum = 0.299 * x_01[:, 0:1] + 0.587 * x_01[:, 1:2] + 0.114 * x_01[:, 2:3]
+        h, w = lum.shape[-2:]
+        coarse_h = max(4, h // 8)
+        coarse_w = max(4, w // 8)
+        lum_coarse = F.adaptive_avg_pool2d(lum, (coarse_h, coarse_w))
+        env_coarse = F.max_pool2d(lum_coarse, kernel_size=5, stride=1, padding=2)
+        env_coarse = F.avg_pool2d(env_coarse, kernel_size=5, stride=1, padding=2)
+        l_bg_srgb = F.interpolate(env_coarse, size=(h, w), mode="bilinear", align_corners=False)
+        l_bg = torch.clamp(srgb_to_linear(l_bg_srgb), min=float(glass_floor), max=1.0)
 
-    # Local scatter texture + transmittance drop jointly separate refractive tissue from gray glass
-    trans = torch.clamp(i_lin / (l_bg + float(eps)), 0.0, 1.5)
-    trans_drop = torch.clamp(1.0 - trans.mean(dim=1, keepdim=True), 0.0, 1.0)
-    local_mean = F.avg_pool2d(lum, kernel_size=7, stride=1, padding=3)
-    local_sq = F.avg_pool2d(lum * lum, kernel_size=7, stride=1, padding=3)
-    local_std = torch.sqrt(torch.clamp(local_sq - local_mean * local_mean, min=0.0) + 1e-8)
-    chroma = (x_01.max(dim=1, keepdim=True).values - x_01.min(dim=1, keepdim=True).values)
+        # Local scatter texture + transmittance drop jointly separate refractive tissue from gray glass
+        trans = torch.clamp(i_lin / (l_bg + float(eps)), 0.0, 1.5)
+        trans_drop = torch.clamp(1.0 - trans.mean(dim=1, keepdim=True), 0.0, 1.0)
+        local_mean = F.avg_pool2d(lum, kernel_size=7, stride=1, padding=3)
+        local_sq = F.avg_pool2d(lum * lum, kernel_size=7, stride=1, padding=3)
+        local_std = torch.sqrt(torch.clamp(local_sq - local_mean * local_mean, min=0.0) + 1e-8)
+        chroma = (x_01.max(dim=1, keepdim=True).values - x_01.min(dim=1, keepdim=True).values)
 
-    tis_signal = 3.2 * trans_drop + 8.0 * local_std + 2.5 * chroma
-    m_tis = torch.sigmoid(10.0 * (tis_signal - 0.16))
+        tis_signal = 3.2 * trans_drop + 8.0 * local_std + 2.5 * chroma
+        m_tis = torch.sigmoid(10.0 * (tis_signal - 0.16))
 
-    # Intrinsic HC-04 erythrocyte heme Q-band absorption cue (strong green absorption relative to red)
-    delta_heme = torch.clamp(trans[:, 0:1] - trans[:, 1:2], -1.0, 1.0)
+        # Intrinsic HC-04 erythrocyte heme Q-band absorption cue (strong green absorption relative to red)
+        delta_heme = torch.clamp(trans[:, 0:1] - trans[:, 1:2], -1.0, 1.0)
 
-    u_phys = torch.cat([trans - 1.0, delta_heme, m_tis], dim=1)
-    return u_phys, m_tis, delta_heme, l_bg
+        u_phys = torch.cat([trans - 1.0, delta_heme, m_tis], dim=1)
+        return u_phys, m_tis, delta_heme, l_bg
 
 
 def compute_native_laplacian_variance(

@@ -81,9 +81,13 @@ class GRN(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        gx = torch.linalg.vector_norm(x, ord=2, dim=(2, 3), keepdim=True)
-        nx = gx / (gx.mean(dim=1, keepdim=True) + self.eps)
-        return self.gamma * (x * nx) + self.beta + x
+        dev_type = x.device.type if x.device.type in ("cuda", "cpu") else "cpu"
+        with torch.amp.autocast(device_type=dev_type, enabled=False):
+            xf = x.float()
+            gx = torch.linalg.vector_norm(xf, ord=2, dim=(2, 3), keepdim=True)
+            nx = gx / (gx.mean(dim=1, keepdim=True) + self.eps)
+            out = self.gamma.float() * (xf * nx) + self.beta.float() + xf
+        return out.to(dtype=x.dtype)
 
 
 class ConvNeXtV2Block(nn.Module):
@@ -327,20 +331,22 @@ class BioSim2RealPanopticNet(nn.Module):
     ) -> Dict[str, torch.Tensor]:
         x = x_tho_01.float().clamp(0.0, 1.0)
         h_in, w_in = x.shape[-2:]
+        dev_type = x.device.type if x.device.type in ("cuda", "cpu") else "cpu"
 
-        # Wave-4 Sim2Real input canonicalizer (0 new parameters -> 100% strict=True ckpt compatible):
+        # Wave-4 Sim2Real input canonicalizer strictly in FP32 (0 new parameters -> 100% strict=True ckpt compat):
         # maps achromatic PRDegradNetV2 `x_sim` and warm Mie-scattered real dry `x_tho` onto the
         # same luminance manifold while preserving Mie-orthogonal hemoglobin Q-band cues (`HC-04`).
-        if harmonize_input:
-            x_enc, m_glass_in, d_heme_perp = harmonize_unstained_input_torch(
-                x, magnification=self.magnification
-            )
-            t_gate = (((1.0 - m_glass_in) - 0.25) / 0.45).clamp(0.0, 1.0)
-            g_tis_in = t_gate * t_gate * (3.0 - 2.0 * t_gate)
-        else:
-            x_enc = x
-            m_glass_in, g_tis_in = compute_local_clean_glass_mask(x)
-            d_heme_perp = compute_mie_orthogonal_heme_excess(x, magnification=self.magnification)
+        with torch.amp.autocast(device_type=dev_type, enabled=False):
+            if harmonize_input:
+                x_enc, m_glass_in, d_heme_perp = harmonize_unstained_input_torch(
+                    x, magnification=self.magnification
+                )
+                t_gate = (((1.0 - m_glass_in) - 0.25) / 0.45).clamp(0.0, 1.0)
+                g_tis_in = t_gate * t_gate * (3.0 - 2.0 * t_gate)
+            else:
+                x_enc = x
+                m_glass_in, g_tis_in = compute_local_clean_glass_mask(x)
+                d_heme_perp = compute_mie_orthogonal_heme_excess(x, magnification=self.magnification)
 
         f1, f2, f4, f8, ctx_token = self.encode(x_enc, neighbor_memory=neighbor_memory)
 
@@ -352,14 +358,15 @@ class BioSim2RealPanopticNet(nn.Module):
         inst_seed_logit = inst_raw[:, 3:4]
         inst_bnd_logit = inst_raw[:, 4:5]
 
-        # 2. Evidential Dirichlet 6-Class Branch (FP32 for numerical stability)
+        # 2. Evidential Dirichlet 6-Class Branch (strictly FP32 for numerical stability)
         d_ct = self.ct_up1(self.ct_up2(self.ct_up4(f8, f4), f2), f1)
-        ct_raw = self.ct_head(d_ct).float()
-        ct_evidence = F.softplus(ct_raw)
-        ct_alpha = ct_evidence + 1.0
-        ct_strength = ct_alpha.sum(dim=1, keepdim=True)
-        ct_prob = ct_alpha / ct_strength
-        ct_vacuity = float(self.num_cell_classes) / ct_strength  # in (0, 1], high = uncertain!
+        with torch.amp.autocast(device_type=dev_type, enabled=False):
+            ct_raw = self.ct_head(d_ct.float()).float()
+            ct_evidence = F.softplus(ct_raw)
+            ct_alpha = ct_evidence + 1.0
+            ct_strength = ct_alpha.sum(dim=1, keepdim=True)
+            ct_prob = ct_alpha / ct_strength
+            ct_vacuity = float(self.num_cell_classes) / ct_strength  # in (0, 1], high = uncertain!
 
         # 3. SAGE Gland & Lumen Branch
         d_gland = self.gland_up1(self.gland_up2(self.gland_up4(f8, f4), f2), f1)
@@ -380,37 +387,38 @@ class BioSim2RealPanopticNet(nn.Module):
             dim=1,
         )
         st_feat = self.stain_refine(torch.cat([d_st_up, panoptic_cues], dim=1))
-        od_params = self.stain_od_head(st_feat).float()
-        mu_ch = F.softplus(od_params[:, 0:1]).clamp(max=2.8)
-        mu_ce = F.softplus(od_params[:, 1:2]).clamp(max=2.8)
-        logvar_ch = od_params[:, 2:3].clamp(-6.0, 2.0)
-        logvar_ce = od_params[:, 3:4].clamp(-6.0, 2.0)
-        stain_aleatoric_std = torch.sqrt(0.5 * (torch.exp(logvar_ch) + torch.exp(logvar_ce)) + 1e-8)
+        with torch.amp.autocast(device_type=dev_type, enabled=False):
+            od_params = self.stain_od_head(st_feat.float()).float()
+            mu_ch = F.softplus(od_params[:, 0:1]).clamp(max=2.8)
+            mu_ce = F.softplus(od_params[:, 1:2]).clamp(max=2.8)
+            logvar_ch = od_params[:, 2:3].clamp(-6.0, 2.0)
+            logvar_ce = od_params[:, 3:4].clamp(-6.0, 2.0)
+            stain_aleatoric_std = torch.sqrt(0.5 * (torch.exp(logvar_ch) + torch.exp(logvar_ce)) + 1e-8)
 
-        if apply_glass_gate:
-            # Wave-4 local BIGR-safe clean-glass gate (0 new params, strict=True ckpt compatible):
-            # drives open slide glass to <0.005 OD leak (0.000 on clean glass) while preserving
-            # enclosed pale mucin lumina and tile-glass-fraction hue invariance (BIGR).
-            glass_gate = g_tis_in.detach()
-            mu_ch = mu_ch * glass_gate
-            mu_ce = mu_ce * glass_gate
-            stain_aleatoric_std = stain_aleatoric_std * (0.02 + 0.98 * glass_gate)
+            if apply_glass_gate:
+                # Wave-4 local BIGR-safe clean-glass gate (0 new params, strict=True ckpt compatible):
+                # drives open slide glass to <0.005 OD leak (0.000 on clean glass) while preserving
+                # enclosed pale mucin lumina and tile-glass-fraction hue invariance (BIGR).
+                glass_gate = g_tis_in.detach()
+                mu_ch = mu_ch * glass_gate
+                mu_ce = mu_ce * glass_gate
+                stain_aleatoric_std = stain_aleatoric_std * (0.02 + 0.98 * glass_gate)
 
-        # Standardize default rendering illumination to white-balanced clinical slide glass I0 ~ (0.969, 0.965, 0.973).
-        if i0_ref is None:
-            eff_i0 = torch.tensor(
-                CTUMP_WHITE_BALANCED_I0, device=x.device, dtype=torch.float32
-            ).view(1, 3, 1, 1)
-        else:
-            eff_i0 = i0_ref
+            # Standardize default rendering illumination to white-balanced clinical slide glass I0 ~ (0.969, 0.965, 0.973).
+            if i0_ref is None:
+                eff_i0 = torch.tensor(
+                    CTUMP_WHITE_BALANCED_I0, device=x.device, dtype=torch.float32
+                ).view(1, 3, 1, 1)
+            else:
+                eff_i0 = i0_ref
 
-        virt_he_01, virt_od = beer_lambert_render_torch(
-            mu_ch,
-            mu_ce,
-            magnification=self.magnification,
-            i0=eff_i0,
-            apply_stray_light_ceiling=True,
-        )
+            virt_he_01, virt_od = beer_lambert_render_torch(
+                mu_ch,
+                mu_ce,
+                magnification=self.magnification,
+                i0=eff_i0,
+                apply_stray_light_ceiling=True,
+            )
 
         out_dict: Dict[str, torch.Tensor] = {
             "inst_np_logit": inst_np_logit,
@@ -510,32 +518,34 @@ def warp_feature_homography_3x3(
     b, _, h_src, w_src = src.shape
     h_dst, w_dst = (h_src, w_src) if out_size is None else out_size
     device = src.device
-    H_f = H.to(device=device, dtype=torch.float32)
+    dev_type = device.type if device.type in ("cuda", "cpu") else "cpu"
+    with torch.amp.autocast(device_type=dev_type, enabled=False):
+        H_f = H.to(device=device, dtype=torch.float32)
 
-    yy = torch.arange(h_dst, device=device, dtype=torch.float32)
-    xx = torch.arange(w_dst, device=device, dtype=torch.float32)
-    gy, gx = torch.meshgrid(yy, xx, indexing="ij")
-    ones = torch.ones_like(gx)
-    coords = torch.stack([gx, gy, ones], dim=-1).view(1, h_dst * w_dst, 3).expand(b, -1, -1)
+        yy = torch.arange(h_dst, device=device, dtype=torch.float32)
+        xx = torch.arange(w_dst, device=device, dtype=torch.float32)
+        gy, gx = torch.meshgrid(yy, xx, indexing="ij")
+        ones = torch.ones_like(gx)
+        coords = torch.stack([gx, gy, ones], dim=-1).view(1, h_dst * w_dst, 3).expand(b, -1, -1)
 
-    proj = torch.bmm(coords, H_f.transpose(1, 2))  # (B, N, 3)
-    w_denom = proj[..., 2:3]
-    safe_w = torch.where(w_denom.abs() < 1e-6, torch.full_like(w_denom, 1e-6), w_denom)
-    x_src = proj[..., 0] / safe_w[..., 0]
-    y_src = proj[..., 1] / safe_w[..., 0]
+        proj = torch.bmm(coords, H_f.transpose(1, 2))  # (B, N, 3)
+        w_denom = proj[..., 2:3]
+        safe_w = torch.where(w_denom.abs() < 1e-6, torch.full_like(w_denom, 1e-6), w_denom)
+        x_src = proj[..., 0] / safe_w[..., 0]
+        y_src = proj[..., 1] / safe_w[..., 0]
 
-    # Normalize pixel coordinates to grid_sample [-1, 1] (align_corners=True).
-    norm_x = 2.0 * x_src / max(float(w_src - 1), 1.0) - 1.0
-    norm_y = 2.0 * y_src / max(float(h_src - 1), 1.0) - 1.0
-    grid = torch.stack([norm_x, norm_y], dim=-1).view(b, h_dst, w_dst, 2)
+        # Normalize pixel coordinates to grid_sample [-1, 1] (align_corners=True).
+        norm_x = 2.0 * x_src / max(float(w_src - 1), 1.0) - 1.0
+        norm_y = 2.0 * y_src / max(float(h_src - 1), 1.0) - 1.0
+        grid = torch.stack([norm_x, norm_y], dim=-1).view(b, h_dst, w_dst, 2)
 
-    valid = (
-        (norm_x >= -1.0)
-        & (norm_x <= 1.0)
-        & (norm_y >= -1.0)
-        & (norm_y <= 1.0)
-        & (w_denom[..., 0] > 1e-6)
-    ).float().view(b, 1, h_dst, w_dst)
+        valid = (
+            (norm_x >= -1.0)
+            & (norm_x <= 1.0)
+            & (norm_y >= -1.0)
+            & (norm_y <= 1.0)
+            & (w_denom[..., 0] > 1e-6)
+        ).float().view(b, 1, h_dst, w_dst)
 
-    warped = F.grid_sample(src.float(), grid, mode="bilinear", padding_mode="zeros", align_corners=True)
-    return warped.to(dtype=src.dtype), valid
+        warped = F.grid_sample(src.float(), grid, mode="bilinear", padding_mode="zeros", align_corners=True)
+        return warped.to(dtype=src.dtype), valid
